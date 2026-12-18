@@ -1,0 +1,38 @@
+--- a/arch/mips/pthread_arch.h
++++ b/arch/mips/pthread_arch.h
+@@ -1,5 +1,12 @@
++/* Linux no-MMU MIPS with AT_MIPS_NOMMU_TP (ALiLinux SDK): user code runs in kernel mode and the kernel keeps the
++ * running thread's TLS pointer in a word whose address comes in the auxv; reading it avoids the rdhwr trap on R1
++ * cores.  Without that entry (other kernels, qemu-user) __mips_tp_word stays 0 and rdhwr is used. */
++extern volatile uintptr_t *__mips_tp_word;
++
+ static inline uintptr_t __get_tp()
+ {
++	volatile uintptr_t *w = __mips_tp_word;
++	if (w) return *w;
+ 	register uintptr_t tp __asm__("$3");
+ #if __mips_isa_rev < 2
+ 	__asm__ (".word 0x7c03e83b" : "=r" (tp) );
+--- a/src/env/__init_tls.c
++++ b/src/env/__init_tls.c
+@@ -11,10 +11,20 @@
+ 
+ volatile int __thread_list_lock;
+ 
++#ifdef __mips__
++#define AT_MIPS_NOMMU_TP 0x4E54
++volatile uintptr_t *__mips_tp_word;
++#endif
++
+ int __init_tp(void *p)
+ {
+ 	pthread_t td = p;
+ 	td->self = td;
++#ifdef __mips__
++	if (!__mips_tp_word && libc.auxv)
++		for (size_t i=0; libc.auxv[i]; i+=2)
++			if (libc.auxv[i]==AT_MIPS_NOMMU_TP) __mips_tp_word = (void *)libc.auxv[i+1];
++#endif
+ 	int r = __set_thread_area(TP_ADJ(p));
+ 	if (r < 0) return -1;
+ 	if (!r) libc.can_do_threads = 1;

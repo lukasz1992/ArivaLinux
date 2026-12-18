@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lukasz M <lukasz1992m+alilinux@gmail.com>
+Date: Sun, 6 Dec 2026 21:00:42 +0100
+Subject: [PATCH] ALi C3503D platform and drivers in the build
+
+SoC platform Kconfig/Makefile entries, FD650 front panel, S3505/VE/demux media drivers, DVR ring, crypto rng IV fix, optional read-only MTD char device.
+---
+ arch/mips/Kbuild.platforms           |  1 +
+ arch/mips/Kconfig                    | 26 ++++++++++++++++++++++++++
+ arch/mips/include/asm/fb.h           |  8 ++++++++
+ arch/mips/kernel/setup.c             |  5 +++++
+ crypto/Kconfig                       |  2 --
+ drivers/auxdisplay/Kconfig           | 13 +++++++++++++
+ drivers/auxdisplay/Makefile          |  1 +
+ drivers/media/Kconfig                | 24 ++++++++++++++++++++++++
+ drivers/media/Makefile               |  3 +++
+ drivers/media/dvb-core/Kconfig       |  5 +++++
+ drivers/media/dvb-core/Makefile      |  1 +
+ drivers/media/dvb-core/dmxdev.h      |  2 +-
+ drivers/media/dvb-frontends/Kconfig  | 10 ++++++++++
+ drivers/media/dvb-frontends/Makefile |  2 ++
+ drivers/media/rc/Kconfig             |  8 ++++++++
+ drivers/media/rc/Makefile            |  1 +
+ drivers/mtd/Kconfig                  |  9 +++++++++
+ drivers/mtd/devices/Kconfig          |  8 ++++++++
+ drivers/mtd/devices/Makefile         |  1 +
+ drivers/mtd/mtdcore.c                |  8 +++++---
+ drivers/video/fbdev/Kconfig          | 23 +++++++++++++++++++++++
+ drivers/video/fbdev/Makefile         |  2 ++
+ sound/mips/Kconfig                   | 11 +++++++++++
+ sound/mips/Makefile                  |  2 ++
+ 24 files changed, 170 insertions(+), 6 deletions(-)
+
+diff --git a/arch/mips/Kbuild.platforms b/arch/mips/Kbuild.platforms
+index a96c81d1..cb8db102 100644
+--- a/arch/mips/Kbuild.platforms
++++ b/arch/mips/Kbuild.platforms
+@@ -1,4 +1,5 @@
+ # All platforms listed in alphabetic order
+ 
++platforms += ali-c3503d
+ platforms += alchemy
+ platforms += ar7
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index 28aa57c8..b22d1458 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -87,4 +87,29 @@ config MIPS_ALCHEMY
+ 	select COMMON_CLK
+ 
++config MIPS_ALI_C3503D
++	bool "ALi C3503D based set-top boxes"
++	select BOOT_RAW
++	select CEVT_R4K
++	select CSRC_R4K
++	select DMA_NONCOHERENT	# the 4Kc caches are not coherent with the USB/GE/DMA engines
++	select IRQ_MIPS_CPU
++	select MIPS_NOMMU
++	select CPU_NO_FPU
++	select SYS_HAS_CPU_MIPS32_R1
++	select SYS_HAS_EARLY_PRINTK
++	select SYS_SUPPORTS_32BIT_KERNEL
++	select SYS_SUPPORTS_LITTLE_ENDIAN
++	select ARCH_WANT_OPTIONAL_GPIOLIB
++	select GPIO_GENERIC if GPIOLIB
++	help
++	  ALi C3503D SoC (M36F family) as used in the Ferguson Ariva 54
++	  and similar DVB set-top boxes.  Single MIPS 4K-family core
++	  (PRId 0x18055, MIPS32 release 1, fixed-mapping MMU: Config0.MT=3,
++	  no TLB), 16 KiB I/D caches, CP0 Count/Compare timer, 64 MiB DDR
++	  SDRAM, SPI NOR flash.  Linux boots as the replacement of the
++	  vendor "maincode" chunk: the boot ROM and HASH1 bootloader jump
++	  to 0x80000200 with Status = 0 and no firmware services.
++	  The core has no TLB, so this platform needs the no-MMU MIPS work.
++
+ config AR7
+ 	bool "Texas Instruments AR7"
+@@ -979,4 +1004,5 @@ endchoice
+ 
+ source "arch/mips/alchemy/Kconfig"
++source "arch/mips/ali-c3503d/Kconfig"
+ source "arch/mips/ath25/Kconfig"
+ source "arch/mips/ath79/Kconfig"
+diff --git a/arch/mips/include/asm/fb.h b/arch/mips/include/asm/fb.h
+index bd3f68c9..0addf01f 100644
+--- a/arch/mips/include/asm/fb.h
++++ b/arch/mips/include/asm/fb.h
+@@ -12,4 +12,12 @@ static inline void fb_pgprotect(struct file *file, struct vm_area_struct *vma,
+ }
+ 
++#ifndef CONFIG_MMU
++/* nommu: mmap of a framebuffer hands out its uncached KSEG1 view (arch/mips/mm/ioremap-nommu.c) */
++#define HAVE_ARCH_FB_UNMAPPED_AREA
++extern unsigned long get_fb_unmapped_area(struct file *filp, unsigned long orig_addr,
++					  unsigned long len, unsigned long pgoff,
++					  unsigned long flags);
++#endif
++
+ static inline int fb_is_primary_device(struct fb_info *info)
+ {
+diff --git a/arch/mips/kernel/setup.c b/arch/mips/kernel/setup.c
+index ddb2f960..e6160c20 100644
+--- a/arch/mips/kernel/setup.c
++++ b/arch/mips/kernel/setup.c
+@@ -12,4 +12,6 @@
+  */
+ #include <linux/init.h>
++
++void ali_board_reserve(void) __attribute__((weak));
+ #include <linux/ioport.h>
+ #include <linux/export.h>
+@@ -754,4 +756,7 @@ static void __init arch_mem_init(char **cmdline_p)
+ 
+ 	bootmem_init();
++	/* board-specific boot-time reservations (video pool), after bootmem is ready */
++	if (ali_board_reserve)
++		ali_board_reserve();
+ #ifdef CONFIG_PROC_VMCORE
+ 	if (setup_elfcorehdr && setup_elfcorehdr_size) {
+diff --git a/crypto/Kconfig b/crypto/Kconfig
+index 72408211..571ea346 100644
+--- a/crypto/Kconfig
++++ b/crypto/Kconfig
+@@ -264,5 +264,4 @@ config CRYPTO_SEQIV
+ 	select CRYPTO_BLKCIPHER
+ 	select CRYPTO_NULL
+-	select CRYPTO_RNG_DEFAULT
+ 	help
+ 	  This IV generator generates an IV based on a sequence number by
+@@ -273,5 +272,4 @@ config CRYPTO_ECHAINIV
+ 	select CRYPTO_AEAD
+ 	select CRYPTO_NULL
+-	select CRYPTO_RNG_DEFAULT
+ 	default m
+ 	help
+diff --git a/drivers/auxdisplay/Kconfig b/drivers/auxdisplay/Kconfig
+index c07e725e..4788aa7d 100644
+--- a/drivers/auxdisplay/Kconfig
++++ b/drivers/auxdisplay/Kconfig
+@@ -120,3 +120,16 @@ config CFAG12864B_RATE
+ 	  value using the module parameters.
+ 
++config FD650
++	tristate "FD650/TM1650 4-digit LED display and key scanner"
++	depends on I2C && INPUT && LEDS_CLASS
++	select INPUT_POLLDEV
++	---help---
++	  Front-panel controller found on set-top boxes (e.g. Ferguson
++	  Ariva): four 7-segment digits, LEDs on the decimal-point lines and
++	  a key matrix, on a two-wire bus driven by an I2C adapter.  The
++	  board passes the wiring as platform data (linux/platform_data/fd650.h).
++
++	  To compile this as a module, choose M here: the module will be
++	  called fd650.
++
+ endif # AUXDISPLAY
+diff --git a/drivers/auxdisplay/Makefile b/drivers/auxdisplay/Makefile
+index 8a8936a4..4f5c902c 100644
+--- a/drivers/auxdisplay/Makefile
++++ b/drivers/auxdisplay/Makefile
+@@ -5,2 +5,3 @@
+ obj-$(CONFIG_KS0108)		+= ks0108.o
+ obj-$(CONFIG_CFAG12864B)	+= cfag12864b.o cfag12864bfb.o
++obj-$(CONFIG_FD650)		+= fd650.o
+diff --git a/drivers/media/Kconfig b/drivers/media/Kconfig
+index 3ef3d6c6..81e67a7e 100644
+--- a/drivers/media/Kconfig
++++ b/drivers/media/Kconfig
+@@ -218,3 +218,27 @@ source "drivers/media/tuners/Kconfig"
+ source "drivers/media/dvb-frontends/Kconfig"
+ 
++config ALI_VE
++	tristate "ALi C3503D video engine (/dev/alive)"
++	depends on MEDIA_SUPPORT && MIPS_ALI_C3503D
++	depends on ALI_VPO || !ALI_VPO
++	default y
++
++config ALI_SGDMA
++	tristate "ALi C3503D SGDMA (memory-to-memory DMA with MPEG start-code detection)"
++	depends on MEDIA_SUPPORT && MIPS_ALI_C3503D
++	default y
++	help
++	  Kernel API (linux/platform_data/ali-sgdma.h) for copying stream data
++	  into decoder buffers and locating start codes in hardware.
++
++config ALI_VPO
++	tristate "ALi C3503D video layer (/dev/alivpo)"
++	depends on MEDIA_SUPPORT && MIPS_ALI_C3503D
++	depends on ALI_DMX || !ALI_DMX
++	default y
++	help
++	  The display engine's main-picture layer: shows the video decoder's
++	  frame slots, scaled into a window, with alpha and the field-exact
++	  picture queue of the A54 firmware.
++
+ endif # MEDIA_SUPPORT
+diff --git a/drivers/media/Makefile b/drivers/media/Makefile
+index e608bbce..04e52b67 100644
+--- a/drivers/media/Makefile
++++ b/drivers/media/Makefile
+@@ -32,2 +32,5 @@ obj-y += common/ platform/ pci/ usb/ mmc/ firewire/
+ obj-$(CONFIG_VIDEO_DEV) += radio/
+ 
++obj-$(CONFIG_ALI_VE) += ali-ve.o
++obj-$(CONFIG_ALI_SGDMA) += ali-sgdma.o
++obj-$(CONFIG_ALI_VPO) += ali-vpo.o
+diff --git a/drivers/media/dvb-core/Kconfig b/drivers/media/dvb-core/Kconfig
+index fa7a2490..58a5d572 100644
+--- a/drivers/media/dvb-core/Kconfig
++++ b/drivers/media/dvb-core/Kconfig
+@@ -28,2 +28,7 @@ config DVB_DYNAMIC_MINORS
+ 
+ 	  If you are unsure about this, say N here.
++
++config ALI_DMX
++	tristate "ALi C3503D DMX0 TS bypass (dvr0)"
++	depends on DVB_CORE && DVB_ALI_S3505 && MIPS_ALI_C3503D && ALI_SGDMA
++	default y
+diff --git a/drivers/media/dvb-core/Makefile b/drivers/media/dvb-core/Makefile
+index 8f22bcd7..fa8f72a7 100644
+--- a/drivers/media/dvb-core/Makefile
++++ b/drivers/media/dvb-core/Makefile
+@@ -10,2 +10,3 @@ dvb-core-objs := dvbdev.o dmxdev.o dvb_demux.o dvb_filter.o 	\
+ 
+ obj-$(CONFIG_DVB_CORE) += dvb-core.o
++obj-$(CONFIG_ALI_DMX) += ali-dmx.o
+diff --git a/drivers/media/dvb-core/dmxdev.h b/drivers/media/dvb-core/dmxdev.h
+index 48c6cf92..fcdcb868 100644
+--- a/drivers/media/dvb-core/dmxdev.h
++++ b/drivers/media/dvb-core/dmxdev.h
+@@ -107,5 +107,5 @@ struct dmxdev {
+ 
+ 	struct dvb_ringbuffer dvr_buffer;
+-#define DVR_BUFFER_SIZE (10*188*1024)
++#define DVR_BUFFER_SIZE (1*188*1024)
+ 
+ 	struct mutex mutex;
+diff --git a/drivers/media/dvb-frontends/Kconfig b/drivers/media/dvb-frontends/Kconfig
+index 310e4b8b..6cde7c30 100644
+--- a/drivers/media/dvb-frontends/Kconfig
++++ b/drivers/media/dvb-frontends/Kconfig
+@@ -851,3 +851,13 @@ config DVB_DUMMY_FE
+ 	tristate "Dummy frontend driver"
+ 	default n
++
++config DVB_ALI_M3031
++	tristate "ALi M3031 DVB-S/S2 tuner (C3503D)"
++	depends on DVB_CORE && I2C
++	default y
++
++config DVB_ALI_S3505
++	tristate "ALi S3505 internal DVB-S/S2 demod (C3503D)"
++	depends on DVB_CORE && DVB_ALI_M3031
++	default y
+ endmenu
+diff --git a/drivers/media/dvb-frontends/Makefile b/drivers/media/dvb-frontends/Makefile
+index 37ef17b5..1c18edfb 100644
+--- a/drivers/media/dvb-frontends/Makefile
++++ b/drivers/media/dvb-frontends/Makefile
+@@ -123,2 +123,4 @@ obj-$(CONFIG_DVB_TC90522) += tc90522.o
+ obj-$(CONFIG_DVB_HORUS3A) += horus3a.o
+ obj-$(CONFIG_DVB_ASCOT2E) += ascot2e.o
++obj-$(CONFIG_DVB_ALI_M3031) += ali_m3031.o
++obj-$(CONFIG_DVB_ALI_S3505) += ali_s3505.o
+diff --git a/drivers/media/rc/Kconfig b/drivers/media/rc/Kconfig
+index b6e13116..fe9c21f6 100644
+--- a/drivers/media/rc/Kconfig
++++ b/drivers/media/rc/Kconfig
+@@ -359,4 +359,12 @@ config RC_LOOPBACK
+ 	   be called rc_loopback.
+ 
++config IR_ALI
++	tristate "ALi M6303 IR receiver (C3503D)"
++	depends on RC_CORE
++	depends on MIPS_ALI_C3503D || COMPILE_TEST
++	---help---
++	   Say Y here for the IR receiver of the ALi C3503D (Ferguson
++	   Ariva 54); includes the Ariva remote's keymap.
++
+ config IR_GPIO_CIR
+ 	tristate "GPIO IR remote control"
+diff --git a/drivers/media/rc/Makefile b/drivers/media/rc/Makefile
+index 379a5c0f..ebced2d0 100644
+--- a/drivers/media/rc/Makefile
++++ b/drivers/media/rc/Makefile
+@@ -31,4 +31,5 @@ obj-$(CONFIG_IR_STREAMZAP) += streamzap.o
+ obj-$(CONFIG_IR_WINBOND_CIR) += winbond-cir.o
+ obj-$(CONFIG_RC_LOOPBACK) += rc-loopback.o
++obj-$(CONFIG_IR_ALI) += ali-ir.o
+ obj-$(CONFIG_IR_GPIO_CIR) += gpio-ir-recv.o
+ obj-$(CONFIG_IR_IGORPLUGUSB) += igorplugusb.o
+diff --git a/drivers/mtd/Kconfig b/drivers/mtd/Kconfig
+index a03ad295..41a685d2 100644
+--- a/drivers/mtd/Kconfig
++++ b/drivers/mtd/Kconfig
+@@ -310,4 +310,13 @@ config MTD_SWAP
+ 	  OOB.
+ 
++config MTD_RO_CHAR
++	bool "Read-only character devices (/dev/mtdNro)"
++	default y
++	help
++	  Every MTD device gets a second, read-only character device node
++	  besides the writable /dev/mtdN.  Each one costs a class device with
++	  its sysfs attributes in RAM; say N on small systems that only use the
++	  writable nodes.
++
+ config MTD_PARTITIONED_MASTER
+ 	bool "Retain master device when partitioned"
+diff --git a/drivers/mtd/devices/Kconfig b/drivers/mtd/devices/Kconfig
+index 5ab9a46d..822f08bc 100644
+--- a/drivers/mtd/devices/Kconfig
++++ b/drivers/mtd/devices/Kconfig
+@@ -51,4 +51,12 @@ config MTD_MS02NV
+ 	  The module will be called ms02-nv.
+ 
++config MTD_ALI_SFLASH
++	tristate "ALi C3503D SPI NOR flash controller"
++	depends on MIPS_ALI_C3503D || COMPILE_TEST
++	help
++	  Raw MTD (read, 64 KB erase, page program) for the SPI NOR behind
++	  the ALi C3503D SF controller (SF_INS/FMT/DUM/CFG at 0x1802E098),
++	  partitioned by the board's platform data.
++
+ config MTD_DATAFLASH
+ 	tristate "Support for AT45xxx DataFlash"
+diff --git a/drivers/mtd/devices/Makefile b/drivers/mtd/devices/Makefile
+index 7912d3a0..59b3e414 100644
+--- a/drivers/mtd/devices/Makefile
++++ b/drivers/mtd/devices/Makefile
+@@ -12,4 +12,5 @@ obj-$(CONFIG_MTD_LART)		+= lart.o
+ obj-$(CONFIG_MTD_BLOCK2MTD)	+= block2mtd.o
+ obj-$(CONFIG_MTD_DATAFLASH)	+= mtd_dataflash.o
++obj-$(CONFIG_MTD_ALI_SFLASH)	+= ali-sflash.o
+ obj-$(CONFIG_MTD_M25P80)	+= m25p80.o
+ obj-$(CONFIG_MTD_SPEAR_SMI)	+= spear_smi.o
+diff --git a/drivers/mtd/mtdcore.c b/drivers/mtd/mtdcore.c
+index 70c8f467..0b27d34c 100644
+--- a/drivers/mtd/mtdcore.c
++++ b/drivers/mtd/mtdcore.c
+@@ -106,5 +106,6 @@ static void mtd_release(struct device *dev)
+ 
+ 	/* remove /dev/mtdXro node */
+-	device_destroy(&mtd_class, index + 1);
++	if (IS_ENABLED(CONFIG_MTD_RO_CHAR))
++		device_destroy(&mtd_class, index + 1);
+ }
+ 
+@@ -452,6 +453,7 @@ int add_mtd_device(struct mtd_info *mtd)
+ 	}
+ 
+-	device_create(&mtd_class, mtd->dev.parent, MTD_DEVT(i) + 1, NULL,
+-		      "mtd%dro", i);
++	if (IS_ENABLED(CONFIG_MTD_RO_CHAR))
++		device_create(&mtd_class, mtd->dev.parent, MTD_DEVT(i) + 1, NULL,
++			      "mtd%dro", i);
+ 
+ 	pr_debug("mtd: Giving out device %d to %s\n", i, mtd->name);
+diff --git a/drivers/video/fbdev/Kconfig b/drivers/video/fbdev/Kconfig
+index 091cbafa..4812d5ef 100644
+--- a/drivers/video/fbdev/Kconfig
++++ b/drivers/video/fbdev/Kconfig
+@@ -2421,4 +2421,27 @@ config FB_HYPERV
+ 	  This framebuffer driver supports Microsoft Hyper-V Synthetic Video.
+ 
++config FB_ALI_GMA
++	tristate "ALi C3503D GMA framebuffer"
++	depends on FB && MIPS_ALI_C3503D
++	select FB_CFB_FILLRECT
++	select FB_CFB_COPYAREA
++	select FB_CFB_IMAGEBLIT
++	help
++	  Framebuffer on GMA layer 0 of the ALi C3503D (1920x1080 ARGB1555
++	  shown through the output window).  Does not program the display
++	  engine's timing.
++
++config FB_ALI_HDMI
++	tristate "ALi C3503D display output and HDMI transmitter"
++	depends on MIPS_ALI_C3503D && I2C
++	help
++	  Sets up the display engine (vendor display-engine logic, CEA-861 timings), the
++	  HDMI PHY and the transmitter of the ALi C3503D the way the vendor
++	  firmware's HDMI library does (720p, 1080i, 1080p at 50/60 Hz; HDMI
++	  only, no analogue outputs), reads the TV's EDID over the DDC
++	  (i2c-gpio), sends the
++	  AVI/audio/SPD InfoFrames and offers HDMI-CEC as /dev/cec0.  The OSD
++	  layers (FB_ALI_GMA) follow the output size.  No HDCP.
++
+ config FB_SIMPLE
+ 	bool "Simple framebuffer support"
+diff --git a/drivers/video/fbdev/Makefile b/drivers/video/fbdev/Makefile
+index 65fb1507..8a2fd619 100644
+--- a/drivers/video/fbdev/Makefile
++++ b/drivers/video/fbdev/Makefile
+@@ -148,4 +148,6 @@ obj-$(CONFIG_FB_DA8XX)		  += da8xx-fb.o
+ obj-$(CONFIG_FB_MXS)		  += mxsfb.o
+ obj-$(CONFIG_FB_SSD1307)	  += ssd1307fb.o
++obj-$(CONFIG_FB_ALI_GMA)       += ali-gma.o
++obj-$(CONFIG_FB_ALI_HDMI)      += ali-hdmi.o
+ obj-$(CONFIG_FB_SIMPLE)           += simplefb.o
+ 
+diff --git a/sound/mips/Kconfig b/sound/mips/Kconfig
+index 2153d31f..5a60a45e 100644
+--- a/sound/mips/Kconfig
++++ b/sound/mips/Kconfig
+@@ -36,4 +36,15 @@ config SND_AU1X00
+ 	  this driver as it will be removed in the future.
+ 
++config SND_ALI_HDMI
++	tristate "ALi C3503D HDMI sound (PCM and AC-3 bypass)"
++	depends on MIPS_ALI_C3503D
++	select SND_PCM
++	help
++	  The sound engine of the ALi C3503D as an ALSA card feeding the HDMI
++	  transmitter: device 0 plays stereo PCM (S16/S32, 44.1/48 kHz),
++	  device 1 passes IEC 61937 AC-3 bursts through to the TV or
++	  receiver.  One volume control (PCM only) and an audio-only mute on
++	  the HDMI transmitter.  Needs FB_ALI_HDMI for the transmitter's side.
++
+ endif	# SND_MIPS
+ 
+diff --git a/sound/mips/Makefile b/sound/mips/Makefile
+index 861ec0a5..25bb986b 100644
+--- a/sound/mips/Makefile
++++ b/sound/mips/Makefile
+@@ -11,2 +11,4 @@ obj-$(CONFIG_SND_AU1X00) += snd-au1x00.o
+ obj-$(CONFIG_SND_SGI_O2) += snd-sgi-o2.o
+ obj-$(CONFIG_SND_SGI_HAL2) += snd-sgi-hal2.o
++obj-$(CONFIG_SND_ALI_HDMI) += snd-ali-hdmi.o
++snd-ali-hdmi-objs := ali-snd.o

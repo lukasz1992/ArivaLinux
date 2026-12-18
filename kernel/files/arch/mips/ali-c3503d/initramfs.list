@@ -1,0 +1,6 @@
+# Built-in initramfs for the ALi C3503D (gen_init_cpio list; paths relative to the kernel build root).
+# The tree itself comes from arch/mips/ali-c3503d/rootfs/: a link to the SDK's out/rootfs (assembled
+# by scripts/20-userspace.sh from rootfs/skeleton and the built programs; not in the kernel tree).
+# Only what a plain directory cannot carry lives here: the console node, needed before devtmpfs.
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1

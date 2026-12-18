@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lukasz M <lukasz1992m+alilinux@gmail.com>
+Date: Sun, 6 Dec 2026 21:00:44 +0100
+Subject: [PATCH] board Ferguson Ariva 54
+
+Remote keymap registration and the board's Kconfig entries (board and OSD size choice).
+---
+ arch/mips/ali-c3503d/Kconfig      | 25 +++++++++++++++++++++++++
+ arch/mips/ali-c3503d/Makefile     |  1 +
+ drivers/media/rc/keymaps/Makefile |  1 +
+ include/media/rc-map.h            |  1 +
+ 4 files changed, 28 insertions(+)
+
+diff --git a/arch/mips/ali-c3503d/Kconfig b/arch/mips/ali-c3503d/Kconfig
+index 9b951983..eaa63975 100644
+--- a/arch/mips/ali-c3503d/Kconfig
++++ b/arch/mips/ali-c3503d/Kconfig
+@@ -4,5 +4,30 @@ if MIPS_ALI_C3503D
+ menu "ALi C3503D boards"
+ 
++comment "Select exactly one board"
++
++config ALI_BOARD_ARIVA54
++	bool "Ferguson Ariva 54 (RCU540 remote)"
++	help
++	  Ferguson Ariva 54 DVB-S2 receiver: 64 MiB RAM, 8 MiB SPI NOR,
++	  FD650K front panel.  The board file supplies the RAM size, the
++	  flash partition table, the front panel and the remote's keymap.
++
+ endmenu
+ 
++choice
++	prompt "OSD (GMA framebuffer) size"
++	default ALI_OSD_720
++	help
++	  Size of the OSD bitmap.  The display engine scales it to the
++	  output either way; the video pool layout does not depend on it
++	  (the framebuffer region is always 1920x1080x16, 3.96 MiB).
++
++config ALI_OSD_720
++	bool "1280x720 ARGB8888 (3.5 MiB)"
++
++config ALI_OSD_1080
++	bool "1920x1080 ARGB1555 (3.96 MiB)"
++
++endchoice
++
+ endif
+diff --git a/arch/mips/ali-c3503d/Makefile b/arch/mips/ali-c3503d/Makefile
+index 2b349b9e..746db98d 100644
+--- a/arch/mips/ali-c3503d/Makefile
++++ b/arch/mips/ali-c3503d/Makefile
+@@ -5,2 +5,3 @@
+ obj-y := setup.o irq.o dev-usb.o dev-flash.o dev-gma.o dev-display.o dev-ir.o dev-dvb.o gpio.o wdt.o rtc.o pmu.o i2c-scb.o otp.o
+ obj-$(CONFIG_DEBUG_FS) += debug.o
++obj-$(CONFIG_ALI_BOARD_ARIVA54) += board-ariva54.o
+diff --git a/drivers/media/rc/keymaps/Makefile b/drivers/media/rc/keymaps/Makefile
+index fbbd3bbc..8e881d57 100644
+--- a/drivers/media/rc/keymaps/Makefile
++++ b/drivers/media/rc/keymaps/Makefile
+@@ -35,4 +35,5 @@ obj-$(CONFIG_RC_MAP) += rc-adstech-dvb-t-pci.o \
+ 			rc-encore-enltv-fm53.o \
+ 			rc-evga-indtube.o \
++			rc-ferguson-rcu540.o \
+ 			rc-eztv.o \
+ 			rc-flydvb.o \
+diff --git a/include/media/rc-map.h b/include/media/rc-map.h
+index 7c4bbc4d..4829446f 100644
+--- a/include/media/rc-map.h
++++ b/include/media/rc-map.h
+@@ -141,4 +141,5 @@ void rc_map_init(void);
+ #define RC_MAP_ENCORE_ENLTV              "rc-encore-enltv"
+ #define RC_MAP_EVGA_INDTUBE              "rc-evga-indtube"
++#define RC_MAP_FERGUSON_RCU540           "rc-ferguson-rcu540"
+ #define RC_MAP_EZTV                      "rc-eztv"
+ #define RC_MAP_FLYDVB                    "rc-flydvb"

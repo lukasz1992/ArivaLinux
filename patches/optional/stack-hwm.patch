@@ -1,0 +1,37 @@
+diff --git a/fs/binfmt_elf_fdpic.c b/fs/binfmt_elf_fdpic.c
+index b5d38d6..8a73cf9 100644
+--- a/fs/binfmt_elf_fdpic.c
++++ b/fs/binfmt_elf_fdpic.c
+@@ -432,6 +432,7 @@ static int load_elf_fdpic_binary(struct linux_binprm *bprm)
+ 	current->mm->brk = current->mm->start_brk;
+ 	current->mm->context.end_brk = current->mm->start_brk;
+ 	current->mm->start_stack = current->mm->start_brk + stack_size;
++	memset((void *)current->mm->start_brk, 0xA5, stack_size);	/* stack high-water mark, see exit_mmap() */
+ #endif
+ 
+ 	install_exec_creds(bprm);
+diff --git a/mm/nommu.c b/mm/nommu.c
+index c81359e..620f940 100644
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -1697,6 +1697,20 @@ void exit_mmap(struct mm_struct *mm)
+ 
+ 	mm->total_vm = 0;
+ 
++	/* measurement only: how much of the 0xA5-painted user stack (binfmt_elf_fdpic.c) was touched */
++	if (mm->start_brk) {
++		struct vm_area_struct *sv = find_vma(mm, mm->start_brk);
++
++		if (sv && sv->vm_start == mm->start_brk) {
++			const unsigned char *b = (const unsigned char *)sv->vm_start;
++			unsigned long size = sv->vm_end - sv->vm_start, i = 0;
++
++			while (i < size && b[i] == 0xA5)
++				i++;
++			pr_info("stack-hwm: %s[%d] used %lu of %lu\n", current->comm, task_pid_nr(current), size - i, size);
++		}
++	}
++
+ 	while ((vma = mm->mmap)) {
+ 		mm->mmap = vma->vm_next;
+ 		delete_vma_from_mm(vma);

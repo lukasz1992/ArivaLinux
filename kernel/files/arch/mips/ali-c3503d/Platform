@@ -1,0 +1,12 @@
+#
+# ALi C3503D set-top-box SoC (Ferguson Ariva 54 and clones)
+#
+# The vendor boot chain (boot ROM + HASH1 bootloader) decompresses the
+# "maincode" chunk to 0x80000000 and jumps to its entry at 0x80000200
+# with Status = 0.  Linux replaces the maincode chunk, so the kernel
+# image is linked for physical 0x80000200 (kseg0 0xffffffff80000200)
+# and the image tool prepends 0x200 bytes of padding to the payload.
+#
+platform-$(CONFIG_MIPS_ALI_C3503D)	+= ali-c3503d/
+cflags-$(CONFIG_MIPS_ALI_C3503D)	+= -I$(srctree)/arch/mips/include/asm/mach-ali
+load-$(CONFIG_MIPS_ALI_C3503D)		+= 0xffffffff80000200

@@ -1,0 +1,2 @@
+# Exported kernel symbols to keep with CONFIG_TRIM_UNUSED_KSYMS in addition to those the built modules use
+# (scripts/30-kernel.sh -> scripts/adjust_autoksyms.sh), one per line.  For modules built outside the SDK.

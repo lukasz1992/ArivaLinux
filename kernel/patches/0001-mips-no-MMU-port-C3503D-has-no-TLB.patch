@@ -1,0 +1,1422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lukasz M <lukasz1992m+alilinux@gmail.com>
+Date: Sun, 6 Dec 2026 21:00:41 +0100
+Subject: [PATCH] mips: no-MMU port (C3503D has no TLB)
+
+CIP TLB backport, no-MMU skeleton and header gating, FDPIC entry and stack, modules without -mlong-calls, CPU without FPU, TLS word, __GFP_MOVABLE allocations for no-MMU.
+---
+ arch/mips/Kbuild                     |  2 +-
+ arch/mips/Kconfig                    | 27 +++++++++++++++--
+ arch/mips/Makefile                   |  7 ++++-
+ arch/mips/include/asm/cacheflush.h   | 15 ++++++++++
+ arch/mips/include/asm/elf.h          | 39 ++++++++++++++++++++++++
+ arch/mips/include/asm/fpu_emulator.h | 20 +++++++++++++
+ arch/mips/include/asm/mipsregs.h     |  1 +
+ arch/mips/include/asm/mmu.h          | 25 ++++++++++++++++
+ arch/mips/include/asm/mmu_context.h  |  9 ++++++
+ arch/mips/include/asm/pgalloc.h      |  4 +++
+ arch/mips/include/asm/pgtable.h      |  6 ++++
+ arch/mips/include/asm/ptrace.h       |  7 +++++
+ arch/mips/include/asm/switch_to.h    | 12 ++++++++
+ arch/mips/include/asm/tlbflush.h     |  6 ++++
+ arch/mips/include/asm/uaccess.h      |  8 ++++-
+ arch/mips/include/uapi/asm/auxvec.h  |  7 +++++
+ arch/mips/include/uapi/asm/mman.h    | 10 +++++++
+ arch/mips/include/uapi/asm/ptrace.h  |  9 ++++++
+ arch/mips/kernel/Makefile            |  8 +++--
+ arch/mips/kernel/asm-offsets.c       |  2 ++
+ arch/mips/kernel/cpu-probe.c         | 31 +++++++++++++++++++
+ arch/mips/kernel/entry.S             | 19 ++++++++++++
+ arch/mips/kernel/genex.S             |  4 +++
+ arch/mips/kernel/mips_ksyms.c        |  6 ++++
+ arch/mips/kernel/process.c           | 23 ++++++++++++++
+ arch/mips/kernel/r4k_switch.S        |  4 +++
+ arch/mips/kernel/scall32-o32.S       | 10 +++++++
+ arch/mips/kernel/signal.c            | 40 ++++++++++++++++++++++++-
+ arch/mips/kernel/signal32.c          |  3 +-
+ arch/mips/kernel/signal_n32.c        |  3 +-
+ arch/mips/kernel/syscall.c           |  1 +
+ arch/mips/kernel/traps.c             | 27 +++++++++++++++--
+ arch/mips/mm/Makefile                | 29 +++++++++++++-----
+ arch/mips/mm/c-r4k.c                 | 25 ++++++++++++++++
+ arch/mips/mm/cache.c                 |  6 ++++
+ arch/mips/mm/extable.c               | 31 ++++++++++++++++++-
+ arch/mips/mm/init.c                  | 45 ++++++++++++++++++++++++++++
+ arch/mips/mm/tlb-r4k.c               | 34 ++++++++++++++-------
+ drivers/char/mem.c                   |  8 +++++
+ fs/Kconfig.binfmt                    |  8 ++++-
+ fs/binfmt_elf_fdpic.c                |  9 +++++-
+ mm/nommu.c                           | 12 +++++++-
+ 42 files changed, 567 insertions(+), 35 deletions(-)
+
+diff --git a/arch/mips/Kbuild b/arch/mips/Kbuild
+index 5c3f688a..f360efba 100644
+--- a/arch/mips/Kbuild
++++ b/arch/mips/Kbuild
+@@ -18,5 +18,5 @@ obj-y += kernel/
+ obj-y += mm/
+ obj-y += net/
+-obj-y += vdso/
++obj-$(CONFIG_MMU) += vdso/
+ 
+ ifdef CONFIG_KVM
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index 98312d3e..28aa57c8 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -64,5 +64,5 @@ config MIPS
+ 	select HAVE_VIRT_CPU_ACCOUNTING_GEN
+ 	select HAVE_IRQ_TIME_ACCOUNTING
+-	select GENERIC_TIME_VSYSCALL
++	select GENERIC_TIME_VSYSCALL if MMU
+ 	select ARCH_CLOCKSOURCE_DATA
+ 
+@@ -2148,4 +2148,5 @@ config CPU_GENERIC_DUMP_TLB
+ 	bool
+ 	default y if !(CPU_R3000 || CPU_R6000 || CPU_R8000 || CPU_TX39XX)
++	depends on MMU
+ 
+ config CPU_R4K_FPU
+@@ -2914,7 +2915,29 @@ config TC
+ 	  <http://www.linux-mips.org/wiki/DECstation>
+ 
++config MIPS_NOMMU
++	bool
++	help
++	  Selected by platforms whose CPU has no TLB (MIPS32 fixed
++	  mapping, Config0.MT == 3).  It turns the global MMU symbol
++	  off, switching the kernel to the no-MMU (nommu) build: no
++	  page tables, no fork(), binfmt_elf_fdpic loads static-PIE
++	  ELF binaries.  Never set this by hand.
++
+ config MMU
+ 	bool
+-	default y
++	default !MIPS_NOMMU
++
++config CPU_NO_FPU
++	bool
++	help
++	  Selected by platforms whose CPU has no FPU (the 4Kc).  The
++	  userland is soft-float, so the FPU context code and the software
++	  FPU emulator (arch/mips/math-emu) are left out of the kernel and
++	  a floating-point instruction raises SIGILL.  Never set this by
++	  hand.
++
++config MIPS_FP_SUPPORT
++	bool
++	default !CPU_NO_FPU
+ 
+ config I8253
+diff --git a/arch/mips/Makefile b/arch/mips/Makefile
+index 6f58bc98..d453bf51 100644
+--- a/arch/mips/Makefile
++++ b/arch/mips/Makefile
+@@ -91,6 +91,11 @@ cflags-y			+= -G 0 -mno-abicalls -fno-pic -pipe
+ cflags-y			+= -msoft-float
+ LDFLAGS_vmlinux			+= -G 0 -static -n -nostdlib
++# Modules are loaded far from the kernel (MODULE_START, vmalloc) and reach it through lui/addiu/jalr.  Without an
++# MMU they are allocated from the same RAM as the kernel (KSEG0, one 256 MB region), so a plain jal reaches it;
++# the module loader refuses an R_MIPS_26 that leaves the region ("relocation overflow").
++ifdef CONFIG_MMU
+ KBUILD_AFLAGS_MODULE		+= -mlong-calls
+ KBUILD_CFLAGS_MODULE		+= -mlong-calls
++endif
+ 
+ #
+@@ -282,5 +287,5 @@ head-y := arch/mips/kernel/head.o
+ 
+ libs-y			+= arch/mips/lib/
+-libs-y			+= arch/mips/math-emu/
++libs-$(CONFIG_MIPS_FP_SUPPORT)	+= arch/mips/math-emu/
+ 
+ # See arch/mips/Kbuild for content of core part of the kernel
+diff --git a/arch/mips/include/asm/cacheflush.h b/arch/mips/include/asm/cacheflush.h
+index 176de586..277ee7c3 100644
+--- a/arch/mips/include/asm/cacheflush.h
++++ b/arch/mips/include/asm/cacheflush.h
+@@ -98,4 +98,5 @@ static inline void flush_cache_vunmap(unsigned long start, unsigned long end)
+ }
+ 
++#ifdef CONFIG_MMU
+ extern void copy_to_user_page(struct vm_area_struct *vma,
+ 	struct page *page, unsigned long vaddr, void *dst, const void *src,
+@@ -105,4 +106,18 @@ extern void copy_from_user_page(struct vm_area_struct *vma,
+ 	struct page *page, unsigned long vaddr, void *dst, const void *src,
+ 	unsigned long len);
++#else
++/*
++ * No MMU: user addresses are the kernel's own, there is no aliasing through a user mapping, and mm/nommu.c passes
++ * page == NULL here.  The MMU version dereferences that page (page_mapped(NULL)): on the ALi C3503D that reads
++ * from KUSEG, which is not backed by anything, and hangs the bus (cat /proc/<pid>/cmdline, ps).
++ */
++#define copy_to_user_page(vma, page, vaddr, dst, src, len)			\
++do {										\
++	memcpy((dst), (src), (len));						\
++	flush_icache_range((unsigned long)(dst), (unsigned long)(dst) + (len));	\
++} while (0)
++#define copy_from_user_page(vma, page, vaddr, dst, src, len)			\
++	memcpy((dst), (src), (len))
++#endif
+ 
+ extern void (*flush_cache_sigtramp)(unsigned long addr);
+diff --git a/arch/mips/include/asm/elf.h b/arch/mips/include/asm/elf.h
+index ce985cef..6d834f81 100644
+--- a/arch/mips/include/asm/elf.h
++++ b/arch/mips/include/asm/elf.h
+@@ -248,4 +248,17 @@ struct mips_elf_abiflags_v0 {
+ #define ELF_CLASS	ELFCLASS32
+ 
++/*
++ * FDPIC ELF core dumps (BINFMT_ELF_FDPIC): the MIPS ABI has no FDPIC
++ * flag bits of its own.
++ */
++#define ELF_FDPIC_CORE_EFLAGS	0
++
++/* a new image must not start with the previous program's registers; the MIPS ABI passes
++ * the rtld_fini pointer in $2 (v0), 0 = none */
++#define ELF_FDPIC_PLAT_INIT(_regs, _exec_map_addr, _interp_map_addr, _dynamic_addr)	\
++	do {										\
++		(_regs)->regs[2] = 0;							\
++	} while (0)
++
+ #endif /* CONFIG_32BIT */
+ 
+@@ -422,4 +435,5 @@ extern const char *__elf_platform;
+ 
+ /* update AT_VECTOR_SIZE_ARCH if the number of NEW_AUX_ENT entries changes */
++#ifdef CONFIG_MMU
+ #define ARCH_DLINFO							\
+ do {									\
+@@ -432,4 +446,11 @@ struct linux_binprm;
+ extern int arch_setup_additional_pages(struct linux_binprm *bprm,
+ 				       int uses_interp);
++#else /* !CONFIG_MMU */
++extern unsigned long mips_nommu_tp;
++#define ARCH_DLINFO							\
++do {									\
++	NEW_AUX_ENT(AT_MIPS_NOMMU_TP, (unsigned long)&mips_nommu_tp);	\
++} while (0)
++#endif /* CONFIG_MMU */
+ 
+ struct arch_elf_state {
+@@ -453,4 +474,22 @@ extern int arch_check_elf(void *ehdr, bool has_interpreter,
+ 			  struct arch_elf_state *state);
+ 
++/*
++ * One-argument SET_PERSONALITY: binfmt_elf_fdpic (and anything else
++ * calling the generic hook from include/linux/elf.h) must end up with
++ * the same personality and ABI state that the full binfmt_elf path
++ * produces via SET_PERSONALITY2() -- in particular
++ * current->thread.abi.  Without it an FDPIC-exec'ed task keeps
++ * thread.abi == NULL and the first signal delivery dereferences the
++ * ABI pointer (setup_frame/setup_rt_frame) and jumps to garbage.
++ * The FP mode stays at INIT_ARCH_ELF_STATE: FDPIC images carry no
++ * FP-ABI phdrs, and without CONFIG_MIPS_O32_FP64_SUPPORT
++ * mips_set_personality_fp() is a no-op anyway.
++ */
++#define SET_PERSONALITY(ex)						\
++do {									\
++	struct arch_elf_state __fdpic_fp_state = INIT_ARCH_ELF_STATE;	\
++	SET_PERSONALITY2(ex, &__fdpic_fp_state);			\
++} while (0)
++
+ extern void mips_set_personality_fp(struct arch_elf_state *state);
+ 
+diff --git a/arch/mips/include/asm/fpu_emulator.h b/arch/mips/include/asm/fpu_emulator.h
+index 74222371..f286eb9b 100644
+--- a/arch/mips/include/asm/fpu_emulator.h
++++ b/arch/mips/include/asm/fpu_emulator.h
+@@ -61,4 +61,5 @@ do {									\
+ #endif /* CONFIG_DEBUG_FS */
+ 
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ extern int mips_dsemul(struct pt_regs *regs, mips_instruction ir,
+ 	unsigned long cpc);
+@@ -67,4 +68,23 @@ extern int fpu_emulator_cop1Handler(struct pt_regs *xcp,
+ 				    struct mips_fpu_struct *ctx, int has_fpu,
+ 				    void *__user *fault_addr);
++#else
++/* no emulator: a COP1 instruction (or an FP load/store) is an illegal one */
++static inline int mips_dsemul(struct pt_regs *regs, mips_instruction ir,
++			      unsigned long cpc)
++{
++	return SIGILL;
++}
++static inline int do_dsemulret(struct pt_regs *xcp)
++{
++	return 0;
++}
++static inline int fpu_emulator_cop1Handler(struct pt_regs *xcp,
++					   struct mips_fpu_struct *ctx,
++					   int has_fpu,
++					   void *__user *fault_addr)
++{
++	return SIGILL;
++}
++#endif
+ void force_fcr31_sig(unsigned long fcr31, void __user *fault_addr,
+ 		     struct task_struct *tsk);
+diff --git a/arch/mips/include/asm/mipsregs.h b/arch/mips/include/asm/mipsregs.h
+index e43aca18..a3a99ad6 100644
+--- a/arch/mips/include/asm/mipsregs.h
++++ b/arch/mips/include/asm/mipsregs.h
+@@ -489,4 +489,5 @@
+ #define MIPS_CONF_MT		(_ULCAST_(7) <<	 7)
+ #define MIPS_CONF_MT_TLB	(_ULCAST_(1) <<  7)
++#define MIPS_CONF_MT_FMT	(_ULCAST_(3) <<  7)	/* fixed mapping */
+ #define MIPS_CONF_MT_FTLB	(_ULCAST_(4) <<  7)
+ #define MIPS_CONF_AR		(_ULCAST_(7) << 10)
+diff --git a/arch/mips/include/asm/mmu.h b/arch/mips/include/asm/mmu.h
+index 1afa1f98..39d83d9a 100644
+--- a/arch/mips/include/asm/mmu.h
++++ b/arch/mips/include/asm/mmu.h
+@@ -2,4 +2,6 @@
+ #define __ASM_MMU_H
+ 
++#ifdef CONFIG_MMU
++
+ #include <linux/atomic.h>
+ 
+@@ -10,3 +12,26 @@ typedef struct {
+ } mm_context_t;
+ 
++#else /* CONFIG_MMU */
++
++/*
++ * No-MMU (fixed mapping) core: no ASID to save and no vdso; keep
++ * end_brk for sys_brk() in mm/nommu.c.  fp_mode_switching is shared
++ * with the MMU header: prctl(PR_SET_FP_MODE) still touches it.
++ *
++ * The FDPIC loadmaps are what binfmt_elf_fdpic stores (and the core
++ * dumper reads) instead of page tables, same as asm-generic/mmu.h.
++ */
++#include <linux/atomic.h>
++
++typedef struct {
++	unsigned long end_brk;
++#ifdef CONFIG_BINFMT_ELF_FDPIC
++	unsigned long exec_fdpic_loadmap;
++	unsigned long interp_fdpic_loadmap;
++#endif
++	atomic_t fp_mode_switching;
++} mm_context_t;
++
++#endif /* CONFIG_MMU */
++
+ #endif /* __ASM_MMU_H */
+diff --git a/arch/mips/include/asm/mmu_context.h b/arch/mips/include/asm/mmu_context.h
+index 45914b59..a76ef41b 100644
+--- a/arch/mips/include/asm/mmu_context.h
++++ b/arch/mips/include/asm/mmu_context.h
+@@ -21,4 +21,11 @@
+ #include <asm-generic/mm_hooks.h>
+ 
++#ifndef CONFIG_MMU
++/*
++ * No MMU context to switch: the fixed mapping is global to the core.
++ */
++#include <asm-generic/mmu_context.h>
++#else /* CONFIG_MMU */
++
+ #define htw_set_pwbase(pgd)						\
+ do {									\
+@@ -222,3 +229,5 @@ drop_mmu_context(struct mm_struct *mm, unsigned cpu)
+ }
+ 
++#endif /* CONFIG_MMU */
++
+ #endif /* _ASM_MMU_CONTEXT_H */
+diff --git a/arch/mips/include/asm/pgalloc.h b/arch/mips/include/asm/pgalloc.h
+index b336037e..6ad32c03 100644
+--- a/arch/mips/include/asm/pgalloc.h
++++ b/arch/mips/include/asm/pgalloc.h
+@@ -14,4 +14,6 @@
+ #include <linux/sched.h>
+ 
++#ifdef CONFIG_MMU
++
+ static inline void pmd_populate_kernel(struct mm_struct *mm, pmd_t *pmd,
+ 	pte_t *pte)
+@@ -129,4 +131,6 @@ static inline void pmd_free(struct mm_struct *mm, pmd_t *pmd)
+ #endif
+ 
++#endif /* CONFIG_MMU */
++
+ #define check_pgt_cache()	do { } while (0)
+ 
+diff --git a/arch/mips/include/asm/pgtable.h b/arch/mips/include/asm/pgtable.h
+index 4e68c644..d3abff21 100644
+--- a/arch/mips/include/asm/pgtable.h
++++ b/arch/mips/include/asm/pgtable.h
+@@ -9,4 +9,8 @@
+ #define _ASM_PGTABLE_H
+ 
++#ifndef CONFIG_MMU
++#include <asm/pgtable_no.h>
++#else /* CONFIG_MMU */
++
+ #include <linux/mm_types.h>
+ #include <linux/mmzone.h>
+@@ -661,3 +665,5 @@ int phys_mem_access_prot_allowed(struct file *file, unsigned long pfn,
+ #define pgtable_cache_init()	do { } while (0)
+ 
++#endif /* CONFIG_MMU */
++
+ #endif /* _ASM_PGTABLE_H */
+diff --git a/arch/mips/include/asm/ptrace.h b/arch/mips/include/asm/ptrace.h
+index 5241240a..3fbe8754 100644
+--- a/arch/mips/include/asm/ptrace.h
++++ b/arch/mips/include/asm/ptrace.h
+@@ -146,5 +146,12 @@ extern int ptrace_set_watch_regs(struct task_struct *child,
+  * Does the process account for user or for system time?
+  */
++#ifdef CONFIG_MIPS_NOMMU
++/* userland runs with KSU=kernel: it is told apart by CU0 (set in kernel frames, clear in
++ * userland's; see entry.S and start_thread()).  Without this a fault in a program is an Oops
++ * of the kernel instead of a signal, and user time is accounted as system time. */
++#define user_mode(regs) (!((regs)->cp0_status & ST0_CU0))
++#else
+ #define user_mode(regs) (((regs)->cp0_status & KU_MASK) == KU_USER)
++#endif
+ 
+ static inline int is_syscall_success(struct pt_regs *regs)
+diff --git a/arch/mips/include/asm/switch_to.h b/arch/mips/include/asm/switch_to.h
+index c0ae2797..54dad78a 100644
+--- a/arch/mips/include/asm/switch_to.h
++++ b/arch/mips/include/asm/switch_to.h
+@@ -98,4 +98,15 @@ do {									\
+  * So everything that matters to new threads should be placed before resume().
+  */
++#ifdef CONFIG_MMU
++static inline void mips_nommu_set_tp(unsigned long tp) { }
++#else
++/* the running thread's TLS pointer, read directly by user code (AT_MIPS_NOMMU_TP) */
++extern unsigned long mips_nommu_tp;
++static inline void mips_nommu_set_tp(unsigned long tp)
++{
++	WRITE_ONCE(mips_nommu_tp, tp);
++}
++#endif
++
+ #define switch_to(prev, next, last)					\
+ do {									\
+@@ -124,4 +135,5 @@ do {									\
+ 	if (cpu_has_userlocal)						\
+ 		write_c0_userlocal(task_thread_info(next)->tp_value);	\
++	mips_nommu_set_tp(task_thread_info(next)->tp_value);		\
+ 	__restore_watch(next);						\
+ 	(last) = resume(prev, next, task_thread_info(next));		\
+diff --git a/arch/mips/include/asm/tlbflush.h b/arch/mips/include/asm/tlbflush.h
+index 86b21de1..0405724e 100644
+--- a/arch/mips/include/asm/tlbflush.h
++++ b/arch/mips/include/asm/tlbflush.h
+@@ -4,4 +4,6 @@
+ #include <linux/mm.h>
+ 
++#ifdef CONFIG_MMU
++
+ /*
+  * TLB flushing:
+@@ -45,3 +47,7 @@ extern void flush_tlb_one(unsigned long vaddr);
+ #endif /* CONFIG_SMP */
+ 
++#else
++#include <asm-generic/tlbflush.h>
++#endif /* CONFIG_MMU */
++
+ #endif /* __ASM_TLBFLUSH_H */
+diff --git a/arch/mips/include/asm/uaccess.h b/arch/mips/include/asm/uaccess.h
+index 4f281768..74ca511b 100644
+--- a/arch/mips/include/asm/uaccess.h
++++ b/arch/mips/include/asm/uaccess.h
+@@ -55,4 +55,8 @@ extern u64 __ua_limit;
+ #endif /* CONFIG_64BIT */
+ 
++#ifndef CONFIG_MMU
++#include <asm/uaccess_no.h>
++#else /* CONFIG_MMU */
++
+ /*
+  * USER_DS is a bitmask that has the bits set that may not be set in a valid
+@@ -1496,8 +1500,10 @@ struct exception_table_entry
+ {
+ 	unsigned long insn;
+-	unsigned long nextinsn;
++	unsigned long fixup;
+ };
+ 
+ extern int fixup_exception(struct pt_regs *regs);
+ 
++#endif /* CONFIG_MMU */
++
+ #endif /* _ASM_UACCESS_H */
+diff --git a/arch/mips/include/uapi/asm/auxvec.h b/arch/mips/include/uapi/asm/auxvec.h
+index 45ba259a..e061aaac 100644
+--- a/arch/mips/include/uapi/asm/auxvec.h
++++ b/arch/mips/include/uapi/asm/auxvec.h
+@@ -15,4 +15,11 @@
+ #define AT_SYSINFO_EHDR		33
+ 
++/*
++ * No-MMU (user code runs in kernel mode): address of a word that always holds the running thread's TLS pointer
++ * (thread_info->tp_value), so the C library can read it with a load instead of a trapped rdhwr $29 on R1 CPUs.
++ * Private to this port; absent on kernels without it, where the C library keeps rdhwr.
++ */
++#define AT_MIPS_NOMMU_TP	0x4E54
++
+ #define AT_VECTOR_SIZE_ARCH 1 /* entries in ARCH_DLINFO */
+ 
+diff --git a/arch/mips/include/uapi/asm/mman.h b/arch/mips/include/uapi/asm/mman.h
+index 97c03f46..c4688912 100644
+--- a/arch/mips/include/uapi/asm/mman.h
++++ b/arch/mips/include/uapi/asm/mman.h
+@@ -50,4 +50,14 @@
+ #define MAP_HUGETLB	0x80000		/* create a huge page mapping */
+ 
++/*
++ * nommu: anonymous mmap may skip the zeroing when asked for it
++ * (same values as include/uapi/asm-generic/mman-common.h).
++ */
++#ifdef CONFIG_MMAP_ALLOW_UNINITIALIZED
++#define MAP_UNINITIALIZED	0x4000000	/* For anonymous mmap, memory could be uninitialized */
++#else
++#define MAP_UNINITIALIZED	0x0		/* Don't support this flag */
++#endif
++
+ /*
+  * Flags for msync
+diff --git a/arch/mips/include/uapi/asm/ptrace.h b/arch/mips/include/uapi/asm/ptrace.h
+index 91a3d197..2629bb34 100644
+--- a/arch/mips/include/uapi/asm/ptrace.h
++++ b/arch/mips/include/uapi/asm/ptrace.h
+@@ -60,4 +60,13 @@ struct pt_regs {
+ #define PTRACE_SET_THREAD_AREA	26
+ 
++/* FDPIC ELF (BINFMT_ELF_FDPIC, no-MMU MIPS only): the loadmap numbers
++ * match the other FDPIC platforms (frv, blackfin, sh). */
++#ifdef CONFIG_BINFMT_ELF_FDPIC
++#define PTRACE_GETFDPIC		31	/* get the ELF fdpic loadmap address */
++
++#define PTRACE_GETFDPIC_EXEC	0	/* [addr] request the executable loadmap */
++#define PTRACE_GETFDPIC_INTERP	1	/* [addr] request the interpreter loadmap */
++#endif
++
+ /* Calls to trace a 64bit program from a 32bit program.	 */
+ #define PTRACE_PEEKTEXT_3264	0xc0
+diff --git a/arch/mips/kernel/Makefile b/arch/mips/kernel/Makefile
+index 68e2b7db..09426484 100644
+--- a/arch/mips/kernel/Makefile
++++ b/arch/mips/kernel/Makefile
+@@ -7,6 +7,7 @@ extra-y		:= head.o vmlinux.lds
+ obj-y		+= cpu-probe.o branch.o elf.o entry.o genex.o idle.o irq.o \
+ 		   process.o prom.o ptrace.o reset.o setup.o signal.o \
+-		   syscall.o time.o topology.o traps.o unaligned.o watch.o \
+-		   vdso.o
++		   syscall.o time.o topology.o traps.o unaligned.o watch.o
++
++obj-$(CONFIG_MMU)	+= vdso.o
+ 
+ ifdef CONFIG_FUNCTION_TRACER
+@@ -37,5 +38,6 @@ obj-$(CONFIG_FTRACE_SYSCALLS)	+= ftrace.o
+ obj-$(CONFIG_FUNCTION_TRACER)	+= mcount.o ftrace.o
+ 
+-obj-$(CONFIG_CPU_R4K_FPU)	+= r4k_fpu.o r4k_switch.o
++obj-$(CONFIG_CPU_R4K_FPU)	+= r4k_switch.o
++obj-$(CONFIG_CPU_R4K_FPU)	+= $(if $(CONFIG_MIPS_FP_SUPPORT),r4k_fpu.o)
+ obj-$(CONFIG_CPU_R3000)		+= r2300_fpu.o r2300_switch.o
+ obj-$(CONFIG_CPU_R6000)		+= r6000_fpu.o r4k_switch.o
+diff --git a/arch/mips/kernel/asm-offsets.c b/arch/mips/kernel/asm-offsets.c
+index 7ab8004c..1c3f550b 100644
+--- a/arch/mips/kernel/asm-offsets.c
++++ b/arch/mips/kernel/asm-offsets.c
+@@ -185,4 +185,5 @@ void output_mm_defines(void)
+ 	OFFSET(MM_CONTEXT, mm_struct, context);
+ 	BLANK();
++#ifdef CONFIG_MMU
+ 	DEFINE(_PGD_T_SIZE, sizeof(pgd_t));
+ 	DEFINE(_PMD_T_SIZE, sizeof(pmd_t));
+@@ -208,4 +209,5 @@ void output_mm_defines(void)
+ 	DEFINE(_PTRS_PER_PTE, PTRS_PER_PTE);
+ 	BLANK();
++#endif
+ 	DEFINE(_PAGE_SHIFT, PAGE_SHIFT);
+ 	DEFINE(_PAGE_SIZE, PAGE_SIZE);
+diff --git a/arch/mips/kernel/cpu-probe.c b/arch/mips/kernel/cpu-probe.c
+index 157c08c3..2a7219f6 100644
+--- a/arch/mips/kernel/cpu-probe.c
++++ b/arch/mips/kernel/cpu-probe.c
+@@ -36,4 +36,5 @@
+ unsigned int elf_hwcap __read_mostly;
+ 
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ /*
+  * Get the FPU Implementation/Revision.
+@@ -58,4 +59,11 @@ static inline int __cpu_has_fpu(void)
+ }
+ 
++#else
++static inline int __cpu_has_fpu(void)
++{
++	return 0;
++}
++#endif
++
+ static inline unsigned long cpu_get_msa_id(void)
+ {
+@@ -71,4 +79,5 @@ static inline unsigned long cpu_get_msa_id(void)
+ }
+ 
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ /*
+  * Determine the FCSR mask for FPU hardware.
+@@ -162,4 +171,17 @@ static int __init fpu_disable(char *s)
+ 
+ __setup("nofpu", fpu_disable);
++#else
++/* the CPU has no FPU (CPU_NO_FPU): nothing to probe or emulate */
++static int mips_fpu_disabled;
++
++static void cpu_set_fpu_opts(struct cpuinfo_mips *c)
++{
++}
++
++static void cpu_set_nofpu_opts(struct cpuinfo_mips *c)
++{
++	c->options &= ~MIPS_CPU_FPU;
++}
++#endif
+ 
+ int mips_dsp_disabled;
+@@ -423,4 +445,13 @@ static inline unsigned int decode_config0(struct cpuinfo_mips *c)
+ 	else if (mt == MIPS_CONF_MT_FTLB)
+ 		c->options |= MIPS_CPU_TLB | MIPS_CPU_FTLB;
++	else if (mt == MIPS_CONF_MT_FMT) {
++		/*
++		 * Fixed mapping MMU: no TLB, kuseg and kseg0 are
++		 * statically mapped by the core.  Leave MIPS_CPU_TLB
++		 * unset; decode_config1() then skips the tlbsize read
++		 * (Config1.MMU_size reads as 0 here anyway).
++		 */
++		c->tlbsize = 0;
++	}
+ 
+ 	isa = (config0 & MIPS_CONF_AT) >> 13;
+diff --git a/arch/mips/kernel/entry.S b/arch/mips/kernel/entry.S
+index db07793f..1a58febc 100644
+--- a/arch/mips/kernel/entry.S
++++ b/arch/mips/kernel/entry.S
+@@ -41,7 +41,20 @@ FEXPORT(__ret_from_irq)
+  */
+ resume_userspace_check:
++#ifdef CONFIG_MIPS_NOMMU
++	/*
++	 * Userland runs in kernel mode over the fixed mapping, so KSU in
++	 * the saved Status never says user.  The kernel keeps CU0 set as
++	 * its "on the kernel stack" marker (SAVE_SOME tests the same bit):
++	 * a frame saved from userland has CU0 clear, because start_thread
++	 * hands out userland with CU0 off.
++	 */
++	LONG_L	t0, PT_STATUS(sp)
++	sll	t0, 3		# CU0 (bit 28) -> bit 31
++	bltz	t0, resume_kernel	# kernel frame
++#else
+ 	LONG_L	t0, PT_STATUS(sp)		# returning to kernel mode?
+ 	andi	t0, t0, KU_USER
+ 	beqz	t0, resume_kernel
++#endif
+ 
+ resume_userspace:
+@@ -168,7 +181,13 @@ FEXPORT(syscall_exit_partial)
+ 	SAVE_STATIC
+ syscall_exit_work:
++#ifdef CONFIG_MIPS_NOMMU
++	LONG_L	t0, PT_STATUS(sp)
++	sll	t0, 3		# CU0 marker: kernel frame has it set
++	bltz	t0, resume_kernel
++#else
+ 	LONG_L	t0, PT_STATUS(sp)		# returning to kernel mode?
+ 	andi	t0, t0, KU_USER
+ 	beqz	t0, resume_kernel
++#endif
+ 	li	t0, _TIF_WORK_SYSCALL_EXIT
+ 	and	t0, a2			# a2 is preloaded with TI_FLAGS
+diff --git a/arch/mips/kernel/genex.S b/arch/mips/kernel/genex.S
+index 1b837d6f..81cde273 100644
+--- a/arch/mips/kernel/genex.S
++++ b/arch/mips/kernel/genex.S
+@@ -429,4 +429,5 @@ NESTED(nmi_handler, PT_SIZE, sp)
+ 	.endm
+ 
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ 	.macro	__build_clear_fpe
+ 	CLI
+@@ -439,4 +440,5 @@ NESTED(nmi_handler, PT_SIZE, sp)
+ 	.set	pop
+ 	.endm
++#endif
+ 
+ 	.macro	__build_clear_msa_fpe
+@@ -505,5 +507,7 @@ NESTED(nmi_handler, PT_SIZE, sp)
+ 	BUILD_HANDLER tr tr sti silent			/* #13 */
+ 	BUILD_HANDLER msa_fpe msa_fpe msa_fpe silent	/* #14 */
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ 	BUILD_HANDLER fpe fpe fpe silent		/* #15 */
++#endif
+ 	BUILD_HANDLER ftlb ftlb none silent		/* #16 */
+ 	BUILD_HANDLER msa msa sti silent		/* #21 */
+diff --git a/arch/mips/kernel/mips_ksyms.c b/arch/mips/kernel/mips_ksyms.c
+index e2b6ab74..e3bce6f2 100644
+--- a/arch/mips/kernel/mips_ksyms.c
++++ b/arch/mips/kernel/mips_ksyms.c
+@@ -38,5 +38,7 @@ extern long __strnlen_user_asm(const char *s);
+  * Core architecture code
+  */
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ EXPORT_SYMBOL_GPL(_save_fp);
++#endif
+ #ifdef CONFIG_CPU_HAS_MSA
+ EXPORT_SYMBOL_GPL(_save_msa);
+@@ -59,6 +61,8 @@ EXPORT_SYMBOL(copy_page);
+  * Userspace access stuff.
+  */
++#ifdef CONFIG_MMU
+ EXPORT_SYMBOL(__copy_user);
+ EXPORT_SYMBOL(__copy_user_inatomic);
++#endif
+ #ifdef CONFIG_EVA
+ EXPORT_SYMBOL(__copy_from_user_eva);
+@@ -88,5 +92,7 @@ EXPORT_SYMBOL(__csum_partial_copy_from_user);
+ #endif
+ 
++#ifdef CONFIG_MMU
+ EXPORT_SYMBOL(invalid_pte_table);
++#endif
+ #ifdef CONFIG_FUNCTION_TRACER
+ /* _mcount is defined in arch/mips/kernel/mcount.S */
+diff --git a/arch/mips/kernel/process.c b/arch/mips/kernel/process.c
+index e6102775..8e697c4e 100644
+--- a/arch/mips/kernel/process.c
++++ b/arch/mips/kernel/process.c
+@@ -47,4 +47,9 @@
+ #include <asm/irq_regs.h>
+ 
++#ifndef CONFIG_MMU
++/* see AT_MIPS_NOMMU_TP; updated by switch_to() and set_thread_area() */
++unsigned long mips_nommu_tp;
++#endif
++
+ #ifdef CONFIG_HOTPLUG_CPU
+ void arch_cpu_idle_dead(void)
+@@ -61,8 +66,26 @@ void start_thread(struct pt_regs * regs, unsigned long pc, unsigned long sp)
+ 	unsigned long status;
+ 
++#ifdef CONFIG_MIPS_NOMMU
++	/*
++	 * Userland runs in kernel mode over the fixed mapping: there is no
++	 * kuseg, so there is no KSU=user to hand out.  CU0 stays clear as
++	 * the "from userland" marker SAVE_SOME and the exit paths test
++	 * (the kernel keeps it set while running on the kernel stack);
++	 * CU1/CU2 off, and there is no FPU.
++	 */
++	status = regs->cp0_status & ~(ST0_CU0|ST0_CU1|ST0_CU2|ST0_FR|KU_MASK);
++	/*
++	 * Make the user Status deterministic instead of inherited: userland
++	 * lives in kernel mode and needs the CP0 timer (IP7) and the INTC
++	 * cascade (IP3; EHCI and friends) interruptible.
++	 */
++	status |= ST0_IE | STATUSF_IP7 | STATUSF_IP3;
++	regs->cp0_status = status;
++#else
+ 	/* New thread loses kernel privileges. */
+ 	status = regs->cp0_status & ~(ST0_CU0|ST0_CU1|ST0_FR|KU_MASK);
+ 	status |= KU_USER;
+ 	regs->cp0_status = status;
++#endif
+ 	clear_used_math();
+ 	clear_fpu_owner();
+diff --git a/arch/mips/kernel/r4k_switch.S b/arch/mips/kernel/r4k_switch.S
+index 92cd0516..247f866d 100644
+--- a/arch/mips/kernel/r4k_switch.S
++++ b/arch/mips/kernel/r4k_switch.S
+@@ -73,4 +73,5 @@
+ #endif /* USE_ALTERNATE_RESUME_IMPL */
+ 
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ /*
+  * Save a thread's fp context.
+@@ -96,4 +97,5 @@ LEAF(_restore_fp)
+ 	jr	ra
+ 	END(_restore_fp)
++#endif /* CONFIG_MIPS_FP_SUPPORT */
+ 
+ #ifdef CONFIG_CPU_HAS_MSA
+@@ -130,4 +132,5 @@ LEAF(_init_msa_upper)
+  */
+ 
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ 	.set push
+ 	SET_HARDFLOAT
+@@ -265,2 +268,3 @@ LEAF(_init_fpu)
+ 
+ 	.set pop	/* SET_HARDFLOAT */
++#endif /* CONFIG_MIPS_FP_SUPPORT */
+diff --git a/arch/mips/kernel/scall32-o32.S b/arch/mips/kernel/scall32-o32.S
+index 7ee8c626..262ad014 100644
+--- a/arch/mips/kernel/scall32-o32.S
++++ b/arch/mips/kernel/scall32-o32.S
+@@ -48,4 +48,13 @@ NESTED(handle_sys, PT_SIZE, sp)
+ 	lw	t0, PT_R29(sp)		# get old user stack pointer
+ 
++#ifdef CONFIG_MIPS_NOMMU
++	/*
++	 * The "user" stack is ordinary kernel memory here (no page tables,
++	 * no kuseg): any loadable address is fair game, so the addr_limit
++	 * test is meaningless (USER_DS covers kuseg, but userland lives in
++	 * kseg0).  A wild sp dies later in the user_lw loads as a bus
++	 * error -- which is all a no-MMU kernel can offer.
++	 */
++#else
+ 	/*
+ 	 * We intentionally keep the kernel stack a little below the top of
+@@ -56,4 +65,5 @@ NESTED(handle_sys, PT_SIZE, sp)
+ 	and	t5, t4
+ 	bltz	t5, bad_stack		# -> sp is bad
++#endif
+ 
+ 	/*
+diff --git a/arch/mips/kernel/signal.c b/arch/mips/kernel/signal.c
+index 9e35b6b2..73592835 100644
+--- a/arch/mips/kernel/signal.c
++++ b/arch/mips/kernel/signal.c
+@@ -43,4 +43,31 @@
+ #include "signal-common.h"
+ 
++#ifdef CONFIG_MIPS_NOMMU
++#include <linux/stringify.h>
++/*
++ * No vdso on nommu: userland runs in kernel mode, so the sigreturn
++ * trampoline can simply live in kernel text.  Both the rt and the
++ * trad (o32) stubs are provided; musl only ever takes the rt path.
++ */
++extern void __nommu_sigreturn(void);
++extern void __nommu_rt_sigreturn(void);
++
++asm(
++"	.text\n"
++"	.globl	__nommu_sigreturn\n"
++"	.type	__nommu_sigreturn, @function\n"
++"__nommu_sigreturn:\n"
++"	li	$2, " __stringify(__NR_sigreturn) "\n"
++"	syscall\n"
++"	break	0\n"		/* sigreturn does not return; do not fall into the next stub */
++"	.globl	__nommu_rt_sigreturn\n"
++"	.type	__nommu_rt_sigreturn, @function\n"
++"__nommu_rt_sigreturn:\n"
++"	li	$2, " __stringify(__NR_rt_sigreturn) "\n"
++"	syscall\n"
++"	break	0\n"
++);
++#endif
++
+ static int (*save_fp_context)(void __user *sc);
+ static int (*restore_fp_context)(void __user *sc);
+@@ -762,6 +789,7 @@ struct mips_abi mips_abi = {
+ 	.off_sc_fpc_csr = offsetof(struct sigcontext, sc_fpc_csr),
+ 	.off_sc_used_math = offsetof(struct sigcontext, sc_used_math),
+-
++#ifdef CONFIG_MMU
+ 	.vdso		= &vdso_image,
++#endif
+ };
+ 
+@@ -771,5 +799,7 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
+ 	int ret;
+ 	struct mips_abi *abi = current->thread.abi;
++#ifdef CONFIG_MMU
+ 	void *vdso = current->mm->context.vdso;
++#endif
+ 
+ 	if (regs->regs[0]) {
+@@ -795,4 +825,5 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
+ 
+ 	if (sig_uses_siginfo(&ksig->ka))
++#ifdef CONFIG_MMU
+ 		ret = abi->setup_rt_frame(vdso + abi->vdso->off_rt_sigreturn,
+ 					  ksig, regs, oldset);
+@@ -800,4 +831,11 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
+ 		ret = abi->setup_frame(vdso + abi->vdso->off_sigreturn,
+ 				       ksig, regs, oldset);
++#else
++		ret = abi->setup_rt_frame((void *)__nommu_rt_sigreturn,
++					  ksig, regs, oldset);
++	else
++		ret = abi->setup_frame((void *)__nommu_sigreturn,
++				       ksig, regs, oldset);
++#endif
+ 
+ 	signal_setup_done(ret, ksig, 0);
+diff --git a/arch/mips/kernel/signal32.c b/arch/mips/kernel/signal32.c
+index 4909639a..df6c84e5 100644
+--- a/arch/mips/kernel/signal32.c
++++ b/arch/mips/kernel/signal32.c
+@@ -412,5 +412,6 @@ struct mips_abi mips_abi_32 = {
+ 	.off_sc_fpc_csr = offsetof(struct sigcontext32, sc_fpc_csr),
+ 	.off_sc_used_math = offsetof(struct sigcontext32, sc_used_math),
+-
++#ifdef CONFIG_MMU
+ 	.vdso		= &vdso_image_o32,
++#endif
+ };
+diff --git a/arch/mips/kernel/signal_n32.c b/arch/mips/kernel/signal_n32.c
+index a7bc3843..be51ac84 100644
+--- a/arch/mips/kernel/signal_n32.c
++++ b/arch/mips/kernel/signal_n32.c
+@@ -156,5 +156,6 @@ struct mips_abi mips_abi_n32 = {
+ 	.off_sc_fpc_csr = offsetof(struct sigcontext, sc_fpc_csr),
+ 	.off_sc_used_math = offsetof(struct sigcontext, sc_used_math),
+-
++#ifdef CONFIG_MMU
+ 	.vdso		= &vdso_image_n32,
++#endif
+ };
+diff --git a/arch/mips/kernel/syscall.c b/arch/mips/kernel/syscall.c
+index 4234b2d7..a4b38392 100644
+--- a/arch/mips/kernel/syscall.c
++++ b/arch/mips/kernel/syscall.c
+@@ -94,4 +94,5 @@ SYSCALL_DEFINE1(set_thread_area, unsigned long, addr)
+ 	if (cpu_has_userlocal)
+ 		write_c0_userlocal(addr);
++	mips_nommu_set_tp(addr);
+ 
+ 	return 0;
+diff --git a/arch/mips/kernel/traps.c b/arch/mips/kernel/traps.c
+index a6e76603..4bd0b878 100644
+--- a/arch/mips/kernel/traps.c
++++ b/arch/mips/kernel/traps.c
+@@ -69,7 +69,9 @@ extern void check_wait(void);
+ extern asmlinkage void rollback_handle_int(void);
+ extern asmlinkage void handle_int(void);
++#ifdef CONFIG_MMU
+ extern u32 handle_tlbl[];
+ extern u32 handle_tlbs[];
+ extern u32 handle_tlbm[];
++#endif
+ extern asmlinkage void handle_adel(void);
+ extern asmlinkage void handle_ades(void);
+@@ -94,5 +96,7 @@ extern asmlinkage void handle_dsp(void);
+ extern asmlinkage void handle_mcheck(void);
+ extern asmlinkage void handle_reserved(void);
++#ifdef CONFIG_MMU
+ extern void tlb_do_page_fault_0(void);
++#endif
+ 
+ void (*board_be_init)(void);
+@@ -456,5 +460,5 @@ asmlinkage void do_be(struct pt_regs *regs)
+ 	case MIPS_BE_FIXUP:
+ 		if (fixup) {
+-			regs->cp0_epc = fixup->nextinsn;
++			regs->cp0_epc = fixup->fixup;
+ 			goto out;
+ 		}
+@@ -822,4 +826,5 @@ static int simulate_fp(struct pt_regs *regs, unsigned int opcode,
+ }
+ 
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ /*
+  * XXX Delayed fp exceptions when doing a lazy ctx switch XXX
+@@ -880,4 +885,5 @@ out:
+ 	exception_exit(prev_state);
+ }
++#endif /* CONFIG_MIPS_FP_SUPPORT */
+ 
+ void do_trap_or_bp(struct pt_regs *regs, unsigned int code,
+@@ -1553,7 +1559,9 @@ asmlinkage void do_mcheck(struct pt_regs *regs)
+ 
+ 	if (multi_match) {
++#ifdef CONFIG_MMU
+ 		dump_tlb_regs();
+ 		pr_info("\n");
+ 		dump_tlb_all();
++#endif
+ 	}
+ 
+@@ -2029,6 +2037,7 @@ void *set_vi_handler(int n, vi_handler_t addr)
+ }
+ 
++#ifdef CONFIG_MMU
+ extern void tlb_init(void);
+-
++#endif
+ /*
+  * Timer interrupt
+@@ -2120,5 +2129,7 @@ static void configure_exception_vector(void)
+ void per_cpu_trap_init(bool is_boot_cpu)
+ {
++#ifdef CONFIG_MMU
+ 	unsigned int cpu = smp_processor_id();
++#endif
+ 
+ 	configure_status();
+@@ -2149,6 +2160,8 @@ void per_cpu_trap_init(bool is_boot_cpu)
+ 	}
+ 
++#ifdef CONFIG_MMU
+ 	if (!cpu_data[cpu].asid_cache)
+ 		cpu_data[cpu].asid_cache = ASID_FIRST_VERSION;
++#endif
+ 
+ 	atomic_inc(&init_mm.mm_count);
+@@ -2160,6 +2173,8 @@ void per_cpu_trap_init(bool is_boot_cpu)
+ 	if (!is_boot_cpu)
+ 		cpu_cache_init();
++#ifdef CONFIG_MMU
+ 	tlb_init();
+ 	TLBMISS_HANDLER_SETUP();
++#endif
+ }
+ 
+@@ -2289,7 +2304,9 @@ void __init trap_init(void)
+ 	set_except_vector(0, using_rollback_handler() ? rollback_handle_int
+ 						      : handle_int);
++#ifdef CONFIG_MMU
+ 	set_except_vector(1, handle_tlbm);
+ 	set_except_vector(2, handle_tlbl);
+ 	set_except_vector(3, handle_tlbs);
++#endif
+ 
+ 	set_except_vector(4, handle_adel);
+@@ -2327,13 +2344,17 @@ void __init trap_init(void)
+ 		board_nmi_handler_setup();
+ 
++#ifdef CONFIG_MIPS_FP_SUPPORT
+ 	if (cpu_has_fpu && !cpu_has_nofpuex)
+ 		set_except_vector(15, handle_fpe);
++#endif
+ 
+ 	set_except_vector(16, handle_ftlb);
+ 
++#ifdef CONFIG_MMU
+ 	if (cpu_has_rixiex) {
+ 		set_except_vector(19, tlb_do_page_fault_0);
+ 		set_except_vector(20, tlb_do_page_fault_0);
+ 	}
++#endif
+ 
+ 	set_except_vector(21, handle_msa);
+@@ -2377,5 +2398,7 @@ static int trap_pm_notifier(struct notifier_block *self, unsigned long cmd,
+ 
+ 		/* Restore register with CPU number for TLB handlers */
++#ifdef CONFIG_MMU
+ 		TLBMISS_HANDLER_RESTORE();
++#endif
+ 
+ 		break;
+diff --git a/arch/mips/mm/Makefile b/arch/mips/mm/Makefile
+index b4c64bd3..6ced88d9 100644
+--- a/arch/mips/mm/Makefile
++++ b/arch/mips/mm/Makefile
+@@ -3,7 +3,6 @@
+ #
+ 
+-obj-y				+= cache.o dma-default.o extable.o fault.o \
+-				   gup.o init.o mmap.o page.o page-funcs.o \
+-				   tlbex.o tlbex-fault.o tlb-funcs.o
++obj-y				+= cache.o dma-default.o extable.o init.o \
++				   page.o page-funcs.o
+ 
+ ifdef CONFIG_CPU_MICROMIPS
+@@ -13,15 +12,29 @@ obj-y				+= uasm-mips.o
+ endif
+ 
+-obj-$(CONFIG_32BIT)		+= ioremap.o pgtable-32.o
+-obj-$(CONFIG_64BIT)		+= pgtable-64.o
++# Page-table and TLB machinery only exists on MMU builds; the
++# fault/mmap/gup side of the mm comes from mm/nommu.c there.
++# (Variable names deliberately do not match the .o basenames --
++# Kbuild would treat <name>-y as composite-object parts.)
++# As in the original: 32-bit takes pgtable-32.o + ioremap.o, 64-bit pgtable-64.o; the MMU
++# gate is the obj-$(CONFIG_MMU) line.
++mmu-pg-$(CONFIG_32BIT)		:= pgtable-32.o ioremap.o
++mmu-pg-$(CONFIG_64BIT)		:= pgtable-64.o
++obj-$(CONFIG_MMU)		+= fault.o gup.o mmap.o tlbex.o tlbex-fault.o \
++				   tlb-funcs.o $(mmu-pg-y)
++
++obj-$(CONFIG_MIPS_NOMMU)	+= ioremap-nommu.o
+ obj-$(CONFIG_HIGHMEM)		+= highmem.o
+ obj-$(CONFIG_HUGETLB_PAGE)	+= hugetlbpage.o
+ 
+-obj-$(CONFIG_CPU_R4K_CACHE_TLB) += c-r4k.o cex-gen.o tlb-r4k.o
++# TLB helpers exist only on MMU builds (fixed-mapping cores have no TLB
++# to refill); keep the cache files unconditional.
++mmu-tlb-$(CONFIG_MMU)		:= tlb-r4k.o
++
++obj-$(CONFIG_CPU_R4K_CACHE_TLB) += c-r4k.o cex-gen.o $(mmu-tlb-y)
+ obj-$(CONFIG_CPU_R3000)		+= c-r3k.o tlb-r3k.o
+ obj-$(CONFIG_CPU_R8000)		+= c-r4k.o cex-gen.o tlb-r8k.o
+-obj-$(CONFIG_CPU_SB1)		+= c-r4k.o cerr-sb1.o cex-sb1.o tlb-r4k.o
++obj-$(CONFIG_CPU_SB1)		+= c-r4k.o cerr-sb1.o cex-sb1.o $(mmu-tlb-y)
+ obj-$(CONFIG_CPU_TX39XX)	+= c-tx39.o tlb-r3k.o
+-obj-$(CONFIG_CPU_CAVIUM_OCTEON) += c-octeon.o cex-oct.o tlb-r4k.o
++obj-$(CONFIG_CPU_CAVIUM_OCTEON) += c-octeon.o cex-oct.o $(mmu-tlb-y)
+ 
+ obj-$(CONFIG_IP22_CPU_SCACHE)	+= sc-ip22.o
+diff --git a/arch/mips/mm/c-r4k.c b/arch/mips/mm/c-r4k.c
+index 90f8d6d5..a88a6a6c 100644
+--- a/arch/mips/mm/c-r4k.c
++++ b/arch/mips/mm/c-r4k.c
+@@ -465,4 +465,5 @@ static void r4k___flush_cache_all(void)
+ }
+ 
++#ifdef CONFIG_MMU
+ static inline int has_valid_asid(const struct mm_struct *mm)
+ {
+@@ -479,4 +480,5 @@ static inline int has_valid_asid(const struct mm_struct *mm)
+ #endif
+ }
++#endif /* CONFIG_MMU */
+ 
+ static void r4k__flush_cache_vmap(void)
+@@ -490,4 +492,5 @@ static void r4k__flush_cache_vunmap(void)
+ }
+ 
++#ifdef CONFIG_MMU
+ static inline void local_r4k_flush_cache_range(void * args)
+ {
+@@ -637,4 +640,26 @@ static void r4k_flush_cache_page(struct vm_area_struct *vma,
+ 	r4k_on_each_cpu(local_r4k_flush_cache_page, &args);
+ }
++#else /* !CONFIG_MMU */
++/*
++ * No-MMU: there are no page tables to walk and the fixed-mapping cores
++ * have alias-free caches (cpu_has_dc_aliases == 0), so there is no D-cache
++ * work.  The I-cache is still not coherent: an executable mapping that was
++ * written to (ptrace POKETEXT -> copy_to_user_page(), a loader) must have its
++ * I-cache lines dropped, as the MMU versions do for VM_EXEC.
++ */
++static void r4k_flush_cache_mm(struct mm_struct *mm) { }
++static void r4k_flush_cache_range(struct vm_area_struct *vma,
++	unsigned long start, unsigned long end)
++{
++	if (vma->vm_flags & VM_EXEC)
++		flush_icache_range(start, end);
++}
++static void r4k_flush_cache_page(struct vm_area_struct *vma,
++	unsigned long addr, unsigned long pfn)
++{
++	if (vma->vm_flags & VM_EXEC)
++		flush_icache_range(addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
++}
++#endif /* CONFIG_MMU */
+ 
+ static inline void local_r4k_flush_data_cache_page(void * addr)
+diff --git a/arch/mips/mm/cache.c b/arch/mips/mm/cache.c
+index e87bccd6..d9f53521 100644
+--- a/arch/mips/mm/cache.c
++++ b/arch/mips/mm/cache.c
+@@ -126,4 +126,5 @@ void __flush_anon_page(struct page *page, unsigned long vmaddr)
+ EXPORT_SYMBOL(__flush_anon_page);
+ 
++#ifdef CONFIG_MMU
+ void __update_cache(unsigned long address, pte_t pte)
+ {
+@@ -151,8 +152,10 @@ void __update_cache(unsigned long address, pte_t pte)
+ 	}
+ }
++#endif /* CONFIG_MMU */
+ 
+ unsigned long _page_cachable_default;
+ EXPORT_SYMBOL(_page_cachable_default);
+ 
++#ifdef CONFIG_MMU
+ static inline void setup_protection_map(void)
+ {
+@@ -195,4 +198,5 @@ static inline void setup_protection_map(void)
+ 	}
+ }
++#endif /* CONFIG_MMU */
+ 
+ void cpu_cache_init(void)
+@@ -230,5 +234,7 @@ void cpu_cache_init(void)
+ 	}
+ 
++#ifdef CONFIG_MMU
+ 	setup_protection_map();
++#endif
+ }
+ 
+diff --git a/arch/mips/mm/extable.c b/arch/mips/mm/extable.c
+index 9d25d2ba..4ff9cf4a 100644
+--- a/arch/mips/mm/extable.c
++++ b/arch/mips/mm/extable.c
+@@ -17,5 +17,5 @@ int fixup_exception(struct pt_regs *regs)
+ 	fixup = search_exception_tables(exception_epc(regs));
+ 	if (fixup) {
+-		regs->cp0_epc = fixup->nextinsn;
++		regs->cp0_epc = fixup->fixup;
+ 
+ 		return 1;
+@@ -24,2 +24,31 @@ int fixup_exception(struct pt_regs *regs)
+ 	return 0;
+ }
++
++#ifndef CONFIG_MMU
++#include <linux/mm.h>
++#include <asm/addrspace.h>
++#include <asm/page.h>
++
++/*
++ * nommu access_ok(): RAM through the cached KSEG0 view (everything a process owns lives there,
++ * the kernel image too, for KERNEL_DS) and the uncached KSEG1 view that /dev/mem and /dev/fb
++ * hand out.  NULL, wild and wrapping pointers get -EFAULT instead of silently reading or writing
++ * physical memory (the exception vectors are at physical 0).  Before mem_init() high_memory is
++ * still NULL: RAM is accepted as a whole then.
++ */
++int __access_ok(unsigned long addr, unsigned long size)
++{
++	unsigned long end = addr + size;
++
++	if (!size)		/* nothing is accessed (NULL, 0 is legal, as with an MMU) */
++		return 1;
++	if (end < addr)
++		return 0;
++	if (addr >= CKSEG0 && addr < CKSEG1)
++		return end <= CKSEG1 && (!high_memory || end <= (unsigned long)high_memory);
++	if (addr >= CKSEG1 && addr < CKSEG2)
++		return end <= CKSEG2;
++	return 0;
++}
++EXPORT_SYMBOL(__access_ok);
++#endif
+diff --git a/arch/mips/mm/init.c b/arch/mips/mm/init.c
+index 8770e619..4bcf80f9 100644
+--- a/arch/mips/mm/init.c
++++ b/arch/mips/mm/init.c
+@@ -58,4 +58,21 @@ EXPORT_SYMBOL_GPL(empty_zero_page);
+ EXPORT_SYMBOL(zero_page_mask);
+ 
++#ifndef CONFIG_MMU
++/*
++ * nommu: globals that the MMU build gets from mmap.c (shm_align_mask,
++ * __virt_addr_valid) and fault.c (show_unhandled_signals), which are
++ * not built here.
++ */
++unsigned long shm_align_mask = PAGE_SIZE - 1;	/* Sane caches */
++EXPORT_SYMBOL(shm_align_mask);
++
++int show_unhandled_signals = 1;
++
++int __virt_addr_valid(const volatile void *kaddr)
++{
++	return pfn_valid(__pa(kaddr) >> PAGE_SHIFT);
++}
++#endif /* CONFIG_MMU */
++
+ /*
+  * Not static inline because used by IP27 special magic initialization code
+@@ -83,4 +100,5 @@ void setup_zero_pages(void)
+ }
+ 
++#ifdef CONFIG_MMU
+ static void *__kmap_pgprot(struct page *page, unsigned long addr, pgprot_t prot)
+ {
+@@ -158,4 +176,25 @@ void kunmap_coherent(void)
+ 	preempt_enable();
+ }
++#else /* !CONFIG_MMU */
++/*
++ * No-MMU: everything the kernel can reach is permanently mapped, and
++ * the fixed-mapping cores (cpu_has_dc_aliases == 0) never have cache
++ * aliases to resolve.  These stubs only exist so that the cache
++ * maintenance code links; they return the page's normal kseg0 mapping.
++ */
++void *kmap_coherent(struct page *page, unsigned long addr)
++{
++	return page_address(page) + (addr & ~PAGE_MASK);
++}
++
++void *kmap_noncoherent(struct page *page, unsigned long addr)
++{
++	return page_address(page) + (addr & ~PAGE_MASK);
++}
++
++void kunmap_coherent(void)
++{
++}
++#endif /* CONFIG_MMU */
+ 
+ void copy_user_highpage(struct page *to, struct page *from,
+@@ -183,4 +222,5 @@ void copy_user_highpage(struct page *to, struct page *from,
+ }
+ 
++#ifdef CONFIG_MMU
+ void copy_to_user_page(struct vm_area_struct *vma,
+ 	struct page *page, unsigned long vaddr, void *dst, const void *src,
+@@ -217,4 +257,5 @@ void copy_from_user_page(struct vm_area_struct *vma,
+ }
+ EXPORT_SYMBOL_GPL(copy_from_user_page);
++#endif /* CONFIG_MMU */
+ 
+ void __init fixrange_init(unsigned long start, unsigned long end,
+@@ -400,4 +441,5 @@ void __init paging_init(void)
+ 	unsigned long lastpfn __maybe_unused;
+ 
++#ifdef CONFIG_MMU
+ 	pagetable_init();
+ 
+@@ -405,4 +447,5 @@ void __init paging_init(void)
+ 	kmap_init();
+ #endif
++#endif
+ #ifdef CONFIG_ZONE_DMA
+ 	max_zone_pfns[ZONE_DMA] = MAX_DMA_PFN;
+@@ -515,4 +558,5 @@ void __init_refok free_initmem(void)
+ }
+ 
++#ifdef CONFIG_MMU
+ #ifndef CONFIG_MIPS_PGD_C0_CONTEXT
+ unsigned long pgd_current[NR_CPUS];
+@@ -535,2 +579,3 @@ pmd_t invalid_pmd_table[PTRS_PER_PMD] __page_aligned_bss;
+ #endif
+ pte_t invalid_pte_table[PTRS_PER_PTE] __page_aligned_bss;
++#endif /* CONFIG_MMU */
+diff --git a/arch/mips/mm/tlb-r4k.c b/arch/mips/mm/tlb-r4k.c
+index caea8062..ed1dcc16 100644
+--- a/arch/mips/mm/tlb-r4k.c
++++ b/arch/mips/mm/tlb-r4k.c
+@@ -474,4 +474,27 @@ static int __init set_ntlb(char *str)
+ __setup("ntlb=", set_ntlb);
+ 
++/*
++ * linux-cip backport compat (cip95..cip115 only): the CIP-only "TLB
++ * uniquify" backport (from 4.19, for cores that boot with garbage TLB
++ * entries) references 4.7+/5.x infrastructure that the 4.4 tree never
++ * received.  Provide the 4.4 equivalents here:
++ *   num_wired_entries()  -> on 4.4 the Wired register holds the count of
++ *                           wired entries (r4k_tlb_configure() just wrote
++ *                           0, and add_temporary_entry() treats the read
++ *                           value as the count);
++ *   cpu_asid_mask()      -> the constant ASID_MASK of mmu_context.h
++ *                           (8-bit ASID on 4KEc-class cores);
++ *   flush_micro_tlb()    -> flush_itlb(), the same-file microTLB flush.
++ * The cpu_has_mmid (CP0.MemoryMapID / ginvt_mmid) branches are dropped:
++ * MMID support landed in 4.7 and no 4.4-era core uses it.
++ */
++static inline int num_wired_entries(void)
++{
++	return read_c0_wired();
++}
++
++#define cpu_asid_mask(cpu)	ASID_MASK
++#define flush_micro_tlb()	flush_itlb()
++
+ /* Initialise all TLB entries with unique values */
+ static void r4k_tlb_uniquify(void)
+@@ -488,16 +511,7 @@ static void r4k_tlb_uniquify(void)
+ 		int idx;
+ 
+-		/* Skip wired MMID to make ginvt_mmid work */
+-		if (cpu_has_mmid)
+-			asid = MMID_KERNEL_WIRED + 1;
+-
+ 		/* Check for match before using UNIQUE_ENTRYHI */
+ 		do {
+-			if (cpu_has_mmid) {
+-				write_c0_memorymapid(asid);
+-				write_c0_entryhi(UNIQUE_ENTRYHI(entry));
+-			} else {
+-				write_c0_entryhi(UNIQUE_ENTRYHI(entry) | asid);
+-			}
++			write_c0_entryhi(UNIQUE_ENTRYHI(entry) | asid);
+ 			mtc0_tlbw_hazard();
+ 			tlb_probe();
+diff --git a/drivers/char/mem.c b/drivers/char/mem.c
+index 6ebe2b86..ca8cccf0 100644
+--- a/drivers/char/mem.c
++++ b/drivers/char/mem.c
+@@ -314,4 +314,12 @@ static unsigned long get_unmapped_area_mem(struct file *file,
+ 	if (!valid_mmap_phys_addr_range(pgoff, len))
+ 		return (unsigned long) -EINVAL;
++#ifdef CONFIG_MIPS
++	/* nommu MIPS: hand out the uncached KSEG1 view (registers, devmem);
++	 * KSEG1 covers the low 512 MB only, CKSEG1ADDR() would wrap above it.
++	 * pgoff is checked before the shift and len without an addition: both could wrap in 32 bits */
++	if (pgoff >= (0x20000000UL >> PAGE_SHIFT) || len > 0x20000000UL - (pgoff << PAGE_SHIFT))
++		return (unsigned long) -EINVAL;
++	return CKSEG1ADDR(pgoff << PAGE_SHIFT);
++#endif
+ 	return pgoff << PAGE_SHIFT;
+ }
+diff --git a/fs/Kconfig.binfmt b/fs/Kconfig.binfmt
+index 72c03354..88a00a0e 100644
+--- a/fs/Kconfig.binfmt
++++ b/fs/Kconfig.binfmt
+@@ -36,5 +36,5 @@ config BINFMT_ELF_FDPIC
+ 	bool "Kernel support for FDPIC ELF binaries"
+ 	default y
+-	depends on (FRV || BLACKFIN || (SUPERH32 && !MMU) || C6X)
++	depends on (FRV || BLACKFIN || (SUPERH32 && !MMU) || C6X) || (MIPS && !MMU)
+ 	select ELFCORE
+ 	help
+@@ -45,4 +45,10 @@ config BINFMT_ELF_FDPIC
+ 	  even if data segments are not.
+ 
++	  On MIPS with no MMU (MIPS_NOMMU: fixed mapping, userland runs in
++	  kernel mode) this is also the only loader that can place a normal
++	  PIE ELF (ET_DYN) anywhere in memory: it allocates one anonymous
++	  block, copies the segments in and relocates, so no file mmap is
++	  needed.
++
+ 	  It is also possible to run FDPIC ELF binaries on MMU linux also.
+ 
+diff --git a/fs/binfmt_elf_fdpic.c b/fs/binfmt_elf_fdpic.c
+index 22d62656..777ed843 100644
+--- a/fs/binfmt_elf_fdpic.c
++++ b/fs/binfmt_elf_fdpic.c
+@@ -339,5 +339,5 @@ static int load_elf_fdpic_binary(struct linux_binprm *bprm)
+ 	retval = -ENOEXEC;
+ 	if (stack_size == 0)
+-		stack_size = 131072UL; /* same as exec.c's default commit */
++		stack_size = 32768UL; /* no PT_GNU_STACK: 32 KiB (exec.c commits 128 KiB); all of it is committed on no-MMU */
+ 
+ 	if (is_constdisp(&interp_params.hdr))
+@@ -585,6 +585,13 @@ static int create_elf_fdpic_tables(struct linux_binprm *bprm,
+ #define DLINFO_ITEMS 15
+ 
++#ifdef ARCH_DLINFO
+ 	nitems = 1 + DLINFO_ITEMS + (k_platform ? 1 : 0) +
+ 		(k_base_platform ? 1 : 0) + AT_VECTOR_SIZE_ARCH;
++#else
++	/* the arch block below is #ifdef'd out too, so it would reserve
++	 * space it never fills and leave csp != sp at the BUG_ON below */
++	nitems = 1 + DLINFO_ITEMS + (k_platform ? 1 : 0) +
++		(k_base_platform ? 1 : 0);
++#endif
+ 
+ 	if (bprm->interp_flags & BINPRM_FLAGS_EXECFD)
+diff --git a/mm/nommu.c b/mm/nommu.c
+index b2adb43e..0a3bd5c5 100644
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -1175,5 +1175,10 @@ static int do_mmap_private(struct vm_area_struct *vma,
+ 		total = point;
+ 
+-	base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL);
++	/* Process mappings of 128 KiB and more go to the high-block zone (kernelcore=16M): the
++	 * normal zone fragments quickly and then has no 512 KiB block left (order 7), while the
++	 * high-block zone still has megabytes.  The zonelist falls back from it to the normal
++	 * zone, never the other way round.  No migration on no-MMU: MOVABLE only selects the zone. */
++	base = alloc_pages_exact(total << PAGE_SHIFT,
++				 GFP_KERNEL | (order >= 5 ? (__GFP_MOVABLE | __GFP_HIGHMEM) : 0));
+ 	if (!base)
+ 		goto enomem;
+@@ -1780,4 +1785,9 @@ int remap_pfn_range(struct vm_area_struct *vma, unsigned long addr,
+ 		unsigned long pfn, unsigned long size, pgprot_t prot)
+ {
++#ifdef CONFIG_MIPS
++	/* the KSEG1 view handed out by /dev/mem (drivers/char/mem.c) */
++	if (addr == CKSEG1ADDR(pfn << PAGE_SHIFT))
++		addr = pfn << PAGE_SHIFT;
++#endif
+ 	if (addr != (pfn << PAGE_SHIFT))
+ 		return -EINVAL;

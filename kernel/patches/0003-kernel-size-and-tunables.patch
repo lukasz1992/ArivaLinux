@@ -1,0 +1,541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lukasz M <lukasz1992m+alilinux@gmail.com>
+Date: Sun, 6 Dec 2026 21:00:43 +0100
+Subject: [PATCH] kernel size and tunables
+
+Trim unused exported symbols, link-time dead code elimination, tunables (PTYs, nr_requests).
+---
+ Makefile                          |  16 +++-
+ arch/Kconfig                      |   7 ++
+ arch/mips/Kconfig                 |   1 +
+ arch/mips/kernel/vmlinux.lds.S    |   4 +-
+ block/blk-settings.c              |   2 +-
+ fs/devpts/inode.c                 |   2 +-
+ include/asm-generic/vmlinux.lds.h | 118 +++++++++++++++---------------
+ include/linux/export.h            |  27 ++++++-
+ init/Kconfig                      |  26 +++++++
+ 9 files changed, 138 insertions(+), 65 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 42c074ff..1e3a077d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -864,4 +864,13 @@ LDFLAGS_vmlinux	+= $(call ld-option, -X,)
+ endif
+ 
++# CONFIG_LD_DEAD_CODE_DATA_ELIMINATION (backport of 4.10): every function and object of the image in its own
++# section, and the final link drops what nothing references (the linker script KEEP()s the tables that are only
++# collected by section name).  Modules are left alone: they are not garbage collected.
++ifdef CONFIG_LD_DEAD_CODE_DATA_ELIMINATION
++KBUILD_CFLAGS_KERNEL	+= $(call cc-option,-ffunction-sections,)
++KBUILD_CFLAGS_KERNEL	+= $(call cc-option,-fdata-sections,)
++LDFLAGS_vmlinux		+= $(call ld-option, --gc-sections,)
++endif
++
+ # Default kernel image to build when no specific target is given.
+ # KBUILD_IMAGE may be overruled on the command line or
+@@ -1046,7 +1055,12 @@ prepare2: prepare3 outputmakefile asm-generic
+ 
+ prepare1: prepare2 $(version_h) include/generated/utsrelease.h \
+-                   include/config/auto.conf
++                   include/generated/autoksyms.h include/config/auto.conf
+ 	$(cmd_crmodverdir)
+ 
++# exported symbols kept by CONFIG_TRIM_UNUSED_KSYMS (scripts/adjust_autoksyms.sh); made once: everything exported
++include/generated/autoksyms.h:
++	$(Q)mkdir -p $(dir $@)
++	$(Q)test -e $@ || echo '#define __KSYM_TRIM 0' > $@
++
+ archprepare: archheaders archscripts prepare1 scripts_basic
+ 
+diff --git a/arch/Kconfig b/arch/Kconfig
+index ba1b626b..8ed8f978 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -31,4 +31,11 @@ config OPROFILE_EVENT_MULTIPLEX
+ 	  If unsure, say N.
+ 
++config HAVE_LD_DEAD_CODE_DATA_ELIMINATION
++	bool
++	help
++	  The architecture's linker script KEEP()s every section the kernel only
++	  reaches by name (initcalls, parameters, exception and symbol tables, ...),
++	  so the image can be linked with --gc-sections.
++
+ config HAVE_OPROFILE
+ 	bool
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index b22d1458..e67aa6ce 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -90,4 +90,5 @@ config MIPS_ALI_C3503D
+ 	bool "ALi C3503D based set-top boxes"
+ 	select BOOT_RAW
++	select HAVE_LD_DEAD_CODE_DATA_ELIMINATION
+ 	select CEVT_R4K
+ 	select CSRC_R4K
+diff --git a/arch/mips/kernel/vmlinux.lds.S b/arch/mips/kernel/vmlinux.lds.S
+index ce0654b0..fbc32242 100644
+--- a/arch/mips/kernel/vmlinux.lds.S
++++ b/arch/mips/kernel/vmlinux.lds.S
+@@ -70,5 +70,5 @@ SECTIONS
+ 	__dbe_table : {
+ 		__start___dbe_table = .;
+-		*(__dbe_table)
++		KEEP(*(__dbe_table))
+ 		__stop___dbe_table = .;
+ 	}
+@@ -121,5 +121,5 @@ SECTIONS
+ 	.mips.machines.init : AT(ADDR(.mips.machines.init) - LOAD_OFFSET) {
+ 		__mips_machines_start = .;
+-		*(.mips.machines.init)
++		KEEP(*(.mips.machines.init))
+ 		__mips_machines_end = .;
+ 	}
+diff --git a/block/blk-settings.c b/block/blk-settings.c
+index 6d142651..eba3106c 100644
+--- a/block/blk-settings.c
++++ b/block/blk-settings.c
+@@ -161,5 +161,5 @@ void blk_queue_make_request(struct request_queue *q, make_request_fn *mfn)
+ 	 * set defaults
+ 	 */
+-	q->nr_requests = BLKDEV_MAX_RQ;
++	q->nr_requests = 1;
+ 
+ 	q->make_request_fn = mfn;
+diff --git a/fs/devpts/inode.c b/fs/devpts/inode.c
+index c82edb04..642828c5 100644
+--- a/fs/devpts/inode.c
++++ b/fs/devpts/inode.c
+@@ -173,5 +173,5 @@ static int parse_mount_options(char *data, int op, struct pts_mount_opts *opts)
+ 	opts->mode    = DEVPTS_DEFAULT_MODE;
+ 	opts->ptmxmode = DEVPTS_DEFAULT_PTMX_MODE;
+-	opts->max     = NR_UNIX98_PTY_MAX;
++	opts->max     = 4;
+ 
+ 	/* newinstance makes sense only on initial mount */
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+index 84c03e96..78d1b45a 100644
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -90,5 +90,5 @@
+ #define MCOUNT_REC()	. = ALIGN(8);				\
+ 			VMLINUX_SYMBOL(__start_mcount_loc) = .; \
+-			*(__mcount_loc)				\
++			KEEP(*(__mcount_loc))				\
+ 			VMLINUX_SYMBOL(__stop_mcount_loc) = .;
+ #else
+@@ -98,5 +98,5 @@
+ #ifdef CONFIG_TRACE_BRANCH_PROFILING
+ #define LIKELY_PROFILE()	VMLINUX_SYMBOL(__start_annotated_branch_profile) = .; \
+-				*(_ftrace_annotated_branch)			      \
++				KEEP(*(_ftrace_annotated_branch))			      \
+ 				VMLINUX_SYMBOL(__stop_annotated_branch_profile) = .;
+ #else
+@@ -106,5 +106,5 @@
+ #ifdef CONFIG_PROFILE_ALL_BRANCHES
+ #define BRANCH_PROFILE()	VMLINUX_SYMBOL(__start_branch_profile) = .;   \
+-				*(_ftrace_branch)			      \
++				KEEP(*(_ftrace_branch))			      \
+ 				VMLINUX_SYMBOL(__stop_branch_profile) = .;
+ #else
+@@ -115,5 +115,5 @@
+ #define KPROBE_BLACKLIST()	. = ALIGN(8);				      \
+ 				VMLINUX_SYMBOL(__start_kprobe_blacklist) = .; \
+-				*(_kprobe_blacklist)			      \
++				KEEP(*(_kprobe_blacklist))			      \
+ 				VMLINUX_SYMBOL(__stop_kprobe_blacklist) = .;
+ #else
+@@ -124,8 +124,8 @@
+ #define FTRACE_EVENTS()	. = ALIGN(8);					\
+ 			VMLINUX_SYMBOL(__start_ftrace_events) = .;	\
+-			*(_ftrace_events)				\
++			KEEP(*(_ftrace_events))				\
+ 			VMLINUX_SYMBOL(__stop_ftrace_events) = .;	\
+ 			VMLINUX_SYMBOL(__start_ftrace_enum_maps) = .;	\
+-			*(_ftrace_enum_map)				\
++			KEEP(*(_ftrace_enum_map))				\
+ 			VMLINUX_SYMBOL(__stop_ftrace_enum_maps) = .;
+ #else
+@@ -135,8 +135,8 @@
+ #ifdef CONFIG_TRACING
+ #define TRACE_PRINTKS() VMLINUX_SYMBOL(__start___trace_bprintk_fmt) = .;      \
+-			 *(__trace_printk_fmt) /* Trace_printk fmt' pointer */ \
++			 KEEP(*(__trace_printk_fmt)) /* Trace_printk fmt' pointer */ \
+ 			 VMLINUX_SYMBOL(__stop___trace_bprintk_fmt) = .;
+ #define TRACEPOINT_STR() VMLINUX_SYMBOL(__start___tracepoint_str) = .;	\
+-			 *(__tracepoint_str) /* Trace_printk fmt' pointer */ \
++			 KEEP(*(__tracepoint_str)) /* Trace_printk fmt' pointer */ \
+ 			 VMLINUX_SYMBOL(__stop___tracepoint_str) = .;
+ #else
+@@ -148,5 +148,5 @@
+ #define TRACE_SYSCALLS() . = ALIGN(8);					\
+ 			 VMLINUX_SYMBOL(__start_syscalls_metadata) = .;	\
+-			 *(__syscalls_metadata)				\
++			 KEEP(*(__syscalls_metadata))				\
+ 			 VMLINUX_SYMBOL(__stop_syscalls_metadata) = .;
+ #else
+@@ -157,6 +157,6 @@
+ #define EARLYCON_TABLE() STRUCT_ALIGN();			\
+ 			 VMLINUX_SYMBOL(__earlycon_table) = .;	\
+-			 *(__earlycon_table)			\
+-			 *(__earlycon_table_end)
++			 KEEP(*(__earlycon_table))			\
++			 KEEP(*(__earlycon_table_end))
+ #else
+ #define EARLYCON_TABLE()
+@@ -170,6 +170,6 @@
+ 	. = ALIGN(8);							\
+ 	VMLINUX_SYMBOL(__##name##_of_table) = .;			\
+-	*(__##name##_of_table)						\
+-	*(__##name##_of_table_end)
++	KEEP(*(__##name##_of_table))						\
++	KEEP(*(__##name##_of_table_end))
+ 
+ #define CLKSRC_OF_TABLES()	OF_TABLE(CONFIG_CLKSRC_OF, clksrc)
+@@ -186,5 +186,5 @@
+ 	. = ALIGN(8);							\
+ 	VMLINUX_SYMBOL(__##name##_acpi_probe_table) = .;		\
+-	*(__##name##_acpi_probe_table)					\
++	KEEP(*(__##name##_acpi_probe_table))					\
+ 	VMLINUX_SYMBOL(__##name##_acpi_probe_table_end) = .;
+ #else
+@@ -195,10 +195,10 @@
+ 	STRUCT_ALIGN();							\
+ 	VMLINUX_SYMBOL(__dtb_start) = .;				\
+-	*(.dtb.init.rodata)						\
++	KEEP(*(.dtb.init.rodata))						\
+ 	VMLINUX_SYMBOL(__dtb_end) = .;
+ 
+ /* .data section */
+ #define DATA_DATA							\
+-	*(.data)							\
++	*(.data .data.[0-9a-zA-Z_]*)					\
+ 	*(.ref.data)							\
+ 	*(.data..shared_aligned) /* percpu related */			\
+@@ -207,13 +207,13 @@
+ 	*(.data.unlikely)						\
+ 	STRUCT_ALIGN();							\
+-	*(__tracepoints)						\
++	KEEP(*(__tracepoints))						\
+ 	/* implement dynamic printk debug */				\
+ 	. = ALIGN(8);                                                   \
+ 	VMLINUX_SYMBOL(__start___jump_table) = .;                       \
+-	*(__jump_table)                                                 \
++	KEEP(*(__jump_table))                                                 \
+ 	VMLINUX_SYMBOL(__stop___jump_table) = .;                        \
+ 	. = ALIGN(8);							\
+ 	VMLINUX_SYMBOL(__start___verbose) = .;                          \
+-	*(__verbose)                                                    \
++	KEEP(*(__verbose))                                                    \
+ 	VMLINUX_SYMBOL(__stop___verbose) = .;				\
+ 	LIKELY_PROFILE()		       				\
+@@ -257,8 +257,8 @@
+ 		VMLINUX_SYMBOL(__start_rodata) = .;			\
+ 		*(.rodata) *(.rodata.*)					\
+-		*(__vermagic)		/* Kernel version magic */	\
++		KEEP(*(__vermagic))		/* Kernel version magic */	\
+ 		. = ALIGN(8);						\
+ 		VMLINUX_SYMBOL(__start___tracepoints_ptrs) = .;		\
+-		*(__tracepoints_ptrs)	/* Tracepoints: pointer array */\
++		KEEP(*(__tracepoints_ptrs))	/* Tracepoints: pointer array */\
+ 		VMLINUX_SYMBOL(__stop___tracepoints_ptrs) = .;		\
+ 		*(__tracepoints_strings)/* Tracepoints: strings */	\
+@@ -274,26 +274,26 @@
+ 	.pci_fixup        : AT(ADDR(.pci_fixup) - LOAD_OFFSET) {	\
+ 		VMLINUX_SYMBOL(__start_pci_fixups_early) = .;		\
+-		*(.pci_fixup_early)					\
++		KEEP(*(.pci_fixup_early))					\
+ 		VMLINUX_SYMBOL(__end_pci_fixups_early) = .;		\
+ 		VMLINUX_SYMBOL(__start_pci_fixups_header) = .;		\
+-		*(.pci_fixup_header)					\
++		KEEP(*(.pci_fixup_header))					\
+ 		VMLINUX_SYMBOL(__end_pci_fixups_header) = .;		\
+ 		VMLINUX_SYMBOL(__start_pci_fixups_final) = .;		\
+-		*(.pci_fixup_final)					\
++		KEEP(*(.pci_fixup_final))					\
+ 		VMLINUX_SYMBOL(__end_pci_fixups_final) = .;		\
+ 		VMLINUX_SYMBOL(__start_pci_fixups_enable) = .;		\
+-		*(.pci_fixup_enable)					\
++		KEEP(*(.pci_fixup_enable))					\
+ 		VMLINUX_SYMBOL(__end_pci_fixups_enable) = .;		\
+ 		VMLINUX_SYMBOL(__start_pci_fixups_resume) = .;		\
+-		*(.pci_fixup_resume)					\
++		KEEP(*(.pci_fixup_resume))					\
+ 		VMLINUX_SYMBOL(__end_pci_fixups_resume) = .;		\
+ 		VMLINUX_SYMBOL(__start_pci_fixups_resume_early) = .;	\
+-		*(.pci_fixup_resume_early)				\
++		KEEP(*(.pci_fixup_resume_early))				\
+ 		VMLINUX_SYMBOL(__end_pci_fixups_resume_early) = .;	\
+ 		VMLINUX_SYMBOL(__start_pci_fixups_suspend) = .;		\
+-		*(.pci_fixup_suspend)					\
++		KEEP(*(.pci_fixup_suspend))					\
+ 		VMLINUX_SYMBOL(__end_pci_fixups_suspend) = .;		\
+ 		VMLINUX_SYMBOL(__start_pci_fixups_suspend_late) = .;	\
+-		*(.pci_fixup_suspend_late)				\
++		KEEP(*(.pci_fixup_suspend_late))				\
+ 		VMLINUX_SYMBOL(__end_pci_fixups_suspend_late) = .;	\
+ 	}								\
+@@ -302,5 +302,5 @@
+ 	.builtin_fw        : AT(ADDR(.builtin_fw) - LOAD_OFFSET) {	\
+ 		VMLINUX_SYMBOL(__start_builtin_fw) = .;			\
+-		*(.builtin_fw)						\
++		KEEP(*(.builtin_fw))						\
+ 		VMLINUX_SYMBOL(__end_builtin_fw) = .;			\
+ 	}								\
+@@ -311,5 +311,5 @@
+ 	__ksymtab         : AT(ADDR(__ksymtab) - LOAD_OFFSET) {		\
+ 		VMLINUX_SYMBOL(__start___ksymtab) = .;			\
+-		*(SORT(___ksymtab+*))					\
++		KEEP(*(SORT(___ksymtab+*)))					\
+ 		VMLINUX_SYMBOL(__stop___ksymtab) = .;			\
+ 	}								\
+@@ -318,5 +318,5 @@
+ 	__ksymtab_gpl     : AT(ADDR(__ksymtab_gpl) - LOAD_OFFSET) {	\
+ 		VMLINUX_SYMBOL(__start___ksymtab_gpl) = .;		\
+-		*(SORT(___ksymtab_gpl+*))				\
++		KEEP(*(SORT(___ksymtab_gpl+*)))				\
+ 		VMLINUX_SYMBOL(__stop___ksymtab_gpl) = .;		\
+ 	}								\
+@@ -325,5 +325,5 @@
+ 	__ksymtab_unused  : AT(ADDR(__ksymtab_unused) - LOAD_OFFSET) {	\
+ 		VMLINUX_SYMBOL(__start___ksymtab_unused) = .;		\
+-		*(SORT(___ksymtab_unused+*))				\
++		KEEP(*(SORT(___ksymtab_unused+*)))				\
+ 		VMLINUX_SYMBOL(__stop___ksymtab_unused) = .;		\
+ 	}								\
+@@ -332,5 +332,5 @@
+ 	__ksymtab_unused_gpl : AT(ADDR(__ksymtab_unused_gpl) - LOAD_OFFSET) { \
+ 		VMLINUX_SYMBOL(__start___ksymtab_unused_gpl) = .;	\
+-		*(SORT(___ksymtab_unused_gpl+*))			\
++		KEEP(*(SORT(___ksymtab_unused_gpl+*)))			\
+ 		VMLINUX_SYMBOL(__stop___ksymtab_unused_gpl) = .;	\
+ 	}								\
+@@ -339,5 +339,5 @@
+ 	__ksymtab_gpl_future : AT(ADDR(__ksymtab_gpl_future) - LOAD_OFFSET) { \
+ 		VMLINUX_SYMBOL(__start___ksymtab_gpl_future) = .;	\
+-		*(SORT(___ksymtab_gpl_future+*))			\
++		KEEP(*(SORT(___ksymtab_gpl_future+*)))			\
+ 		VMLINUX_SYMBOL(__stop___ksymtab_gpl_future) = .;	\
+ 	}								\
+@@ -346,5 +346,5 @@
+ 	__kcrctab         : AT(ADDR(__kcrctab) - LOAD_OFFSET) {		\
+ 		VMLINUX_SYMBOL(__start___kcrctab) = .;			\
+-		*(SORT(___kcrctab+*))					\
++		KEEP(*(SORT(___kcrctab+*)))					\
+ 		VMLINUX_SYMBOL(__stop___kcrctab) = .;			\
+ 	}								\
+@@ -353,5 +353,5 @@
+ 	__kcrctab_gpl     : AT(ADDR(__kcrctab_gpl) - LOAD_OFFSET) {	\
+ 		VMLINUX_SYMBOL(__start___kcrctab_gpl) = .;		\
+-		*(SORT(___kcrctab_gpl+*))				\
++		KEEP(*(SORT(___kcrctab_gpl+*)))				\
+ 		VMLINUX_SYMBOL(__stop___kcrctab_gpl) = .;		\
+ 	}								\
+@@ -360,5 +360,5 @@
+ 	__kcrctab_unused  : AT(ADDR(__kcrctab_unused) - LOAD_OFFSET) {	\
+ 		VMLINUX_SYMBOL(__start___kcrctab_unused) = .;		\
+-		*(SORT(___kcrctab_unused+*))				\
++		KEEP(*(SORT(___kcrctab_unused+*)))				\
+ 		VMLINUX_SYMBOL(__stop___kcrctab_unused) = .;		\
+ 	}								\
+@@ -367,5 +367,5 @@
+ 	__kcrctab_unused_gpl : AT(ADDR(__kcrctab_unused_gpl) - LOAD_OFFSET) { \
+ 		VMLINUX_SYMBOL(__start___kcrctab_unused_gpl) = .;	\
+-		*(SORT(___kcrctab_unused_gpl+*))			\
++		KEEP(*(SORT(___kcrctab_unused_gpl+*)))			\
+ 		VMLINUX_SYMBOL(__stop___kcrctab_unused_gpl) = .;	\
+ 	}								\
+@@ -374,5 +374,5 @@
+ 	__kcrctab_gpl_future : AT(ADDR(__kcrctab_gpl_future) - LOAD_OFFSET) { \
+ 		VMLINUX_SYMBOL(__start___kcrctab_gpl_future) = .;	\
+-		*(SORT(___kcrctab_gpl_future+*))			\
++		KEEP(*(SORT(___kcrctab_gpl_future+*)))			\
+ 		VMLINUX_SYMBOL(__stop___kcrctab_gpl_future) = .;	\
+ 	}								\
+@@ -380,5 +380,5 @@
+ 	/* Kernel symbol table: strings */				\
+         __ksymtab_strings : AT(ADDR(__ksymtab_strings) - LOAD_OFFSET) {	\
+-		*(__ksymtab_strings)					\
++		KEEP(*(__ksymtab_strings))					\
+ 	}								\
+ 									\
+@@ -393,5 +393,5 @@
+ 	__param : AT(ADDR(__param) - LOAD_OFFSET) {			\
+ 		VMLINUX_SYMBOL(__start___param) = .;			\
+-		*(__param)						\
++		KEEP(*(__param))						\
+ 		VMLINUX_SYMBOL(__stop___param) = .;			\
+ 	}								\
+@@ -400,5 +400,5 @@
+ 	__modver : AT(ADDR(__modver) - LOAD_OFFSET) {			\
+ 		VMLINUX_SYMBOL(__start___modver) = .;			\
+-		*(__modver)						\
++		KEEP(*(__modver))						\
+ 		VMLINUX_SYMBOL(__stop___modver) = .;			\
+ 		. = ALIGN((align));					\
+@@ -415,5 +415,5 @@
+ 	.security_initcall.init : AT(ADDR(.security_initcall.init) - LOAD_OFFSET) { \
+ 		VMLINUX_SYMBOL(__security_initcall_start) = .;		\
+-		*(.security_initcall.init) 				\
++		KEEP(*(.security_initcall.init)) 				\
+ 		VMLINUX_SYMBOL(__security_initcall_end) = .;		\
+ 	}
+@@ -486,5 +486,5 @@
+ 	__ex_table : AT(ADDR(__ex_table) - LOAD_OFFSET) {		\
+ 		VMLINUX_SYMBOL(__start___ex_table) = .;			\
+-		*(__ex_table)						\
++		KEEP(*(__ex_table))						\
+ 		VMLINUX_SYMBOL(__stop___ex_table) = .;			\
+ 	}
+@@ -502,7 +502,7 @@
+ #define KERNEL_CTORS()	. = ALIGN(8);			   \
+ 			VMLINUX_SYMBOL(__ctors_start) = .; \
+-			*(.ctors)			   \
+-			*(SORT(.init_array.*))		   \
+-			*(.init_array)			   \
++			KEEP(*(.ctors))			   \
++			KEEP(*(SORT(.init_array.*)))		   \
++			KEEP(*(.init_array))			   \
+ 			VMLINUX_SYMBOL(__ctors_end) = .;
+ #else
+@@ -579,5 +579,5 @@
+ 		*(.bss..page_aligned)					\
+ 		*(.dynbss)						\
+-		*(.bss)							\
++		*(.bss .bss.[0-9a-zA-Z_]*)				\
+ 		*(COMMON)						\
+ 	}
+@@ -628,5 +628,5 @@
+ 	__bug_table : AT(ADDR(__bug_table) - LOAD_OFFSET) {		\
+ 		VMLINUX_SYMBOL(__start___bug_table) = .;		\
+-		*(__bug_table)						\
++		KEEP(*(__bug_table))						\
+ 		VMLINUX_SYMBOL(__stop___bug_table) = .;			\
+ 	}
+@@ -650,5 +650,5 @@
+ 	.notes : AT(ADDR(.notes) - LOAD_OFFSET) {			\
+ 		VMLINUX_SYMBOL(__start_notes) = .;			\
+-		*(.note.*)						\
++		KEEP(*(.note.*))						\
+ 		VMLINUX_SYMBOL(__stop_notes) = .;			\
+ 	}
+@@ -657,15 +657,15 @@
+ 		. = ALIGN(initsetup_align);				\
+ 		VMLINUX_SYMBOL(__setup_start) = .;			\
+-		*(.init.setup)						\
++		KEEP(*(.init.setup))						\
+ 		VMLINUX_SYMBOL(__setup_end) = .;
+ 
+ #define INIT_CALLS_LEVEL(level)						\
+ 		VMLINUX_SYMBOL(__initcall##level##_start) = .;		\
+-		*(.initcall##level##.init)				\
+-		*(.initcall##level##s.init)				\
++		KEEP(*(.initcall##level##.init))				\
++		KEEP(*(.initcall##level##s.init))				\
+ 
+ #define INIT_CALLS							\
+ 		VMLINUX_SYMBOL(__initcall_start) = .;			\
+-		*(.initcallearly.init)					\
++		KEEP(*(.initcallearly.init))					\
+ 		INIT_CALLS_LEVEL(0)					\
+ 		INIT_CALLS_LEVEL(1)					\
+@@ -681,10 +681,10 @@
+ #define CON_INITCALL							\
+ 		VMLINUX_SYMBOL(__con_initcall_start) = .;		\
+-		*(.con_initcall.init)					\
++		KEEP(*(.con_initcall.init))					\
+ 		VMLINUX_SYMBOL(__con_initcall_end) = .;
+ 
+ #define SECURITY_INITCALL						\
+ 		VMLINUX_SYMBOL(__security_initcall_start) = .;		\
+-		*(.security_initcall.init)				\
++		KEEP(*(.security_initcall.init))				\
+ 		VMLINUX_SYMBOL(__security_initcall_end) = .;
+ 
+@@ -693,7 +693,7 @@
+ 	. = ALIGN(4);							\
+ 	VMLINUX_SYMBOL(__initramfs_start) = .;				\
+-	*(.init.ramfs)							\
++	KEEP(*(.init.ramfs))							\
+ 	. = ALIGN(8);							\
+-	*(.init.ramfs.info)
++	KEEP(*(.init.ramfs.info))
+ #else
+ #define INIT_RAM_FS
+diff --git a/include/linux/export.h b/include/linux/export.h
+index 96e45ea4..3c1f2503 100644
+--- a/include/linux/export.h
++++ b/include/linux/export.h
+@@ -54,5 +54,5 @@ extern struct module __this_module;
+ 
+ /* For every exported symbol, place a struct in the __ksymtab section */
+-#define __EXPORT_SYMBOL(sym, sec)				\
++#define ___EXPORT_SYMBOL(sym, sec)				\
+ 	extern typeof(sym) sym;					\
+ 	__CRC_SYMBOL(sym, sec)					\
+@@ -66,4 +66,29 @@ extern struct module __this_module;
+ 	= { (unsigned long)&sym, __kstrtab_##sym }
+ 
++#if defined(CONFIG_TRIM_UNUSED_KSYMS) && !defined(MODULE) && defined(__KERNEL__)
++/*
++ * Built-in code exports only the symbols include/generated/autoksyms.h names (__KSYM_<sym> 1), the ones the
++ * modules use (scripts/adjust_autoksyms.sh); with __KSYM_TRIM 0 (the default header) every symbol is exported.
++ * Backport of the 4.7 mechanism (commit f235541699bc, Nicolas Pitre).
++ */
++#include <linux/kconfig.h>
++#include <generated/autoksyms.h>
++
++#define __EXPORT_SYMBOL(sym, sec)				\
++	__cond_export_sym(sym, sec, __is_defined(__KSYM_##sym))
++#define __cond_export_sym(sym, sec, conf)			\
++	___cond_export_sym(sym, sec, conf)
++#define ___cond_export_sym(sym, sec, enabled)			\
++	__cond_export_sym_##enabled(sym, sec)
++#define __cond_export_sym_1(sym, sec) ___EXPORT_SYMBOL(sym, sec)
++#if __KSYM_TRIM
++#define __cond_export_sym_0(sym, sec) /* nothing */
++#else
++#define __cond_export_sym_0(sym, sec) ___EXPORT_SYMBOL(sym, sec)
++#endif
++#else
++#define __EXPORT_SYMBOL ___EXPORT_SYMBOL
++#endif
++
+ #define EXPORT_SYMBOL(sym)					\
+ 	__EXPORT_SYMBOL(sym, "")
+diff --git a/init/Kconfig b/init/Kconfig
+index b40f90f2..456e7ef2 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1942,4 +1942,30 @@ config MODULE_SRCVERSION_ALL
+ 	  will be created for all modules.  If unsure, say N.
+ 
++config LD_DEAD_CODE_DATA_ELIMINATION
++	bool "Trim unused code and data from the kernel image"
++	depends on HAVE_LD_DEAD_CODE_DATA_ELIMINATION
++	help
++	  Build the image with -ffunction-sections -fdata-sections and link it
++	  with --gc-sections: functions and data nothing references are left
++	  out.  With TRIM_UNUSED_KSYMS this includes exported functions no
++	  module uses.  Backport of the 4.10 option.
++
++	  If unsure, say N.
++
++config TRIM_UNUSED_KSYMS
++	bool "Trim unused exported kernel symbols"
++	depends on MODULES && !UNUSED_SYMBOLS
++	help
++	  The kernel and some modules make many symbols available for
++	  other modules to use via EXPORT_SYMBOL() and variants.  With
++	  this option the kernel image exports only the symbols the
++	  modules built with it use: their list, include/generated/
++	  autoksyms.h, is made by scripts/adjust_autoksyms.sh from the
++	  built modules, and the kernel is then built again.  Until then
++	  (the header says __KSYM_TRIM 0) everything is exported.
++	  Modules built later against this kernel may not load.
++
++	  If unsure, or if you need to build out-of-tree modules, say N.
++
+ config MODULE_SIG
+ 	bool "Module signature verification"

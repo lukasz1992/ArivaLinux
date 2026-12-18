@@ -1,0 +1,8 @@
+# Boards built around the ALi C3503D (one board file each, see ali.h)
+if MIPS_ALI_C3503D
+
+menu "ALi C3503D boards"
+
+endmenu
+
+endif
