@@ -1,9 +1,18 @@
 # ALiLinux SDK: Linux for the Ferguson Ariva 54
 
-Linux for the **Ferguson Ariva 54** DVB-S2 receiver (SoC ALi **C3503D**: MIPS32 4Kc, single core, no MMU, 64 MiB RAM):
-Linux 4.4.302-cip115 in a no-MMU configuration with a static-PIE musl userland (busybox and a few small daemons).  The SDK
-builds the whole image, `maincode.abs`, which replaces the receiver's firmware chunk.  Boards live in `boards/`; today there
-is one, `boards/ferguson-ariva54`.
+Linux for the **Ferguson Ariva 54** DVB-S2 receiver (SoC ALi **C3503D**, MIPS32, no MMU, 64 MiB RAM), built from source.
+
+## In short
+
+| | |
+|---|---|
+| **What** | a complete firmware image (`maincode.abs`) built from source: kernel, drivers, userland, flashable image |
+| **Kernel** | CIP 4.4.302 without MMU (the C3503D has no TLB), 3 patches + SDK files (`kernel/`) |
+| **Hardware** | DVB-S/S2 tuner and demux (DVB API), hardware MPEG-2 and H.264 video, HDMI, audio, OSD (1280x720 ARGB8888), SPI flash, USB host (mass storage, Wi-Fi dongles), IR remote, front panel, RTC, watchdog, power off |
+| **Daemons** | `initd` (PID 1), `networkd` (Ethernet, Wi-Fi: Open, WPA2, WPA3-SAE, OWE), `diskd`, `pvrd` (recording), `aliplayerd` (playback: TS, MP4, MPEG-PS, MP3, WAV; seek in seconds) |
+| **Control** | text commands on UNIX sockets (tables below) |
+| **Access** | telnet and UART, root, no password |
+| **Build** | `WPA3=1 scripts/run-all.sh`, result in `dist/ferguson-ariva54/maincode.abs` |
 
 ## Build
 
@@ -96,18 +105,11 @@ Containers: TS (188/192/204 byte packets), MP4/MOV, MPEG-PS, MP3, WAV; the forma
 
 ## Layout
 
-| path | contents |
-|---|---|
-| `sdk.conf` | configuration: directories, versions, compiler flags, `BOARD`, `ROOT_PASSWORD` |
-| `scripts/` | stage scripts (`00-fetch` ... `95-dist`), `lib.sh`, `pack-modules.py` |
-| `toolchain/` | recipe for the musl toolchain (musl-cross-make: GCC 16.2, binutils 2.47, musl 1.2.6) |
-| `kernel/files/`, `kernel/patches/` | what the SDK adds to the kernel (SoC platform, drivers, headers, defconfig) and the patches of CIP files: no-MMU port, platform and drivers in the build, size and tunables (see `kernel/README.md`) |
-| `boards/<board>/` | `board.conf`, `modules.list`, `files/`, `patches/`, `rootfs/` overlay |
-| `configs/` | kernel and busybox configuration fragments; `debug.frag` turns on debug output and KALLSYMS |
-| `rootfs/skeleton/` | files common to all images (`initd.conf`, `S05modules`) |
-| `userspace/` | `initd`, `networkd`, `diskd`, `pvrd`, `aliplayerd` (+ client `aliplay`), `modalias`; diagnostic tools (`alifb`, `m2vplay`, `vpotest`, `alisocket`), built but not in the image |
-| `tools/` | `mkabs.py` (maincode chunk packer), `kernel-tree.sh` and `export-kernel-patches.sh` (work on the kernel patches as git commits) |
-| `patches/optional/` | development patches, not in the image (`EXTRA_PATCHES=`) |
+`sdk.conf` (configuration) | `scripts/` (stages `00-fetch` ... `95-dist`) | `toolchain/` (musl-cross-make recipe) | `kernel/` (`files/` added to the
+kernel, `patches/` of CIP files, see `kernel/README.md`) | `boards/<board>/` (`board.conf`, `modules.list`, files, patches, rootfs overlay) |
+`configs/` (kernel and busybox fragments) | `rootfs/skeleton/` | `userspace/` (the daemons above, `modalias`, diagnostic tools) |
+`tools/` (`mkabs.py` packs the chunk; `kernel-tree.sh`, `export-kernel-patches.sh` edit the kernel patches as git commits) |
+`patches/optional/` (development patches, not in the image).
 
 ## Kernel modules
 
