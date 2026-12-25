@@ -785,6 +785,13 @@ int rec_start(const struct rec_req *rq, char *err, size_t errlen)
 		return -1;
 	}
 	src = open(test_src ? test_src : DVB_DVR, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (src >= 0 && !test_src) {	/* more than the kernel's 188 KiB, or what there is */
+		unsigned long sz;
+
+		for (sz = 10 * 188 * 1024; sz >= 2 * 188 * 1024; sz /= 2)
+			if (ioctl(src, DMX_SET_BUFFER_SIZE, sz) == 0)
+				break;
+	}
 	if (src < 0) {
 		e = errno;
 		close(fd);
@@ -841,7 +848,8 @@ int rec_start(const struct rec_req *rq, char *err, size_t errlen)
 	r->t0 = t_start;
 	have_rd = have_wr = 0;
 	pthread_attr_init(&at);
-	pthread_attr_setstacksize(&at, STACK_BYTES);
+	pthread_attr_setguardsize(&at, 0);	/* no-MMU: guard + stack + TLS is one block */
+	pthread_attr_setstacksize(&at, STACK_BYTES - 2048);
 	if (pthread_create(&th_wr, &at, writer_main, NULL)) {
 		pthread_attr_destroy(&at);
 		fmt(err, errlen, "thread: %s", strerror(errno));

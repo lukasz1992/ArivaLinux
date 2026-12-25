@@ -6,17 +6,19 @@
  * 0xB8018700 (INTC bit 25 = IRQ 33).  The tuner and board EEPROMs hang
  * on them.  Registers (kseg1 view):
  *
- *   +0    control: a write with bit 0 set starts a transfer -- 0x41
- *         write the FIFO's bytes, 0x45 read, 0x49 write the
+ *   +0    control: bit 7 = controller enable (without it no transfer
+ *         ever completes); a write with bit 0 set starts a transfer --
+ *         0xC1 write the FIFO's bytes, 0xC5 read, 0xC9 write the
  *         sub-address(es) then read (the firmware always sends bit 6)
  *   +1    status (cleared by writing 0): bits 7..5 transfer in
  *         progress, bit 1 FIFO full
  *   +3    flags, cleared by writing the bits back: bit 0 complete,
  *         bits 3..1 error (0x0E = no ACK)
- *   +4    the slave address byte (bit 0 = read)
- *   +5    sub-address byte (+0x25.. with +0x24 = sub_extra: up to
- *         1 + 3 sub-address bytes)
- *   +6..+B clock dividers (6 MHz / SCL)
+ *   +4    the slave address byte (bit 0 = read; 0 for a combined
+ *         transfer, which starts with a write)
+ *   +5    the first sub-address byte (+0x24 = how many more follow,
+ *         0..3, those at +0x25..)
+ *   +6..+B clock dividers and setup/hold times (6 MHz / SCL): all six
  *   +0xC  bit 7 FIFO enable | transfer length (bits 4..0; a write with
  *         bit 7 clear empties the FIFOs); read-back: 0x80 | received
  *   +0x10 the data FIFO: writes queue, reads pop
@@ -38,8 +40,8 @@
 #define ALI_SCB_SIZE		0x28
 #define ALI_SCB_FIFO_LEN	32		/* length bits 4..0 | hi << 5 */
 
-/* the firmware's start bytes are 0x41 (write), 0x45 (read), 0x49 (sub-address, then read) */
-#define ALI_SCB_CTRL_ENABLE	0x40
+/* the firmware's start bytes are 0xC1 (write), 0xC5 (read), 0xC9 (sub-address, then read) */
+#define ALI_SCB_CTRL_ENABLE	0xC0
 #define ALI_SCB_CTRL_START	0x01
 #define ALI_SCB_CTRL_READ	0x04
 #define ALI_SCB_CTRL_COMBINED	0x08
@@ -152,10 +154,10 @@ static int ali_scb_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
 			int j;
 
 			writeb(len - 1, scb->regs + 0x24);
-			for (j = 0; j < len; j++)
-				writeb(msg->buf[j], scb->regs + 0x25 + j);
+			writeb(msg->buf[0], scb->regs + 5);
+			for (j = 1; j < len; j++)
+				writeb(msg->buf[j], scb->regs + 0x24 + j);
 			ali_scb_length(scb, rd->len);
-			writeb((rd->addr << 1) | 1, scb->regs + 4);
 			control = ALI_SCB_CTRL_ENABLE | ALI_SCB_CTRL_START |
 				  ALI_SCB_CTRL_COMBINED;
 			msg = rd;		/* the data read comes back into the read message */
@@ -204,7 +206,7 @@ static int ali_scb_probe(struct platform_device *pdev)
 {
 	struct ali_scb *scb;
 	struct resource *res;
-	int ret;
+	int i, ret;
 
 	scb = devm_kzalloc(&pdev->dev, sizeof(*scb), GFP_KERNEL);
 	if (!scb)
@@ -215,8 +217,10 @@ static int ali_scb_probe(struct platform_device *pdev)
 	if (IS_ERR(scb->regs))
 		return PTR_ERR(scb->regs);
 
-	/* SCB clock: 6 MHz / divider = 100 kHz; enable the block */
-	writeb(60, scb->regs + 6);
+	/* SCB clock: 6 MHz / divider = 100 kHz (high, low, and the start/stop/data times); enable the block */
+	for (i = 6; i <= 0x0B; i++)
+		writeb(60, scb->regs + i);
+	ali_scb_clean(scb);
 	writeb(ALI_SCB_CTRL_ENABLE, scb->regs);
 
 	scb->adap.owner = THIS_MODULE;

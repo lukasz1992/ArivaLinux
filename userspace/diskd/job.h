@@ -8,7 +8,14 @@
 
 #include "probe.h"
 
-enum job_kind { JOB_NONE, JOB_MOUNT, JOB_UNMOUNT, JOB_BENCH, JOB_SLEEP, JOB_WAKE, JOB_REMOUNT_RW, JOB_REMOUNT_RO };
+enum job_kind { JOB_NONE, JOB_MOUNT, JOB_UNMOUNT, JOB_BENCH, JOB_SLEEP, JOB_WAKE, JOB_REMOUNT_RW, JOB_REMOUNT_RO,
+		JOB_UPGRADE };
+
+#define UPGRADE_FILE	"ALiLinux.abs"	/* autoupgrade: this file in the root of a mounted stick */
+#define FORCE_FILE	"FORCE.000"	/* next to UPGRADE_FILE: the upgrade erases the settings; alone: nothing */
+#ifndef ALIUPDATE
+#define ALIUPDATE	"/bin/aliupdate"
+#endif
 
 struct job {
 	enum job_kind kind;
@@ -18,6 +25,7 @@ struct job {
 	int have_mp;
 	int ro, force;			/* mount: read-only (the default); unmount: force */
 	int made;			/* unmount: the mountpoint was made by mount (removed after the unmount) */
+	int probe;			/* automount=0: mounted only to look for UPGRADE_FILE (unmounted after) */
 
 	/* results, written by the worker */
 	int ok;
@@ -27,6 +35,7 @@ struct job {
 	char evfs[12];			/* mount: file system */
 	int evro;			/* mount, remount: read-only */
 	int made_dir;			/* mount: the mountpoint directory was made here */
+	int reboot;			/* upgrade: written, the file deleted; aliupdate restarts the box */
 };
 
 /* notify_fd: written (one byte) when a job is finished; testmode: a -R tree, no mount(2) / SG_IO */

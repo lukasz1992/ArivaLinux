@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ALiLinux SDK <sdk@localhost>
+Date: Mon, 21 Dec 2026 15:00:00 +0100
+Subject: [PATCH] mm-pageblock-order
+
+mm: page block order from Kconfig (CONFIG_PAGEBLOCK_ORDER)
+
+Without HUGETLB_PAGE the migrate type grouping uses blocks of MAX_ORDER-1 = 4 MiB.  The no-MMU zone has 24 MiB, i.e.
+6 blocks: a few unmovable allocations (kernel stacks, slab) cut up every block and no 512 KiB block is left for a mapping
+(emulator, 40 busybox processes: 12 fit, with 512 KiB blocks 22).  The default stays 10.
+---
+--- a/include/linux/pageblock-flags.h
++++ b/include/linux/pageblock-flags.h
+@@ -55,8 +55,13 @@
+ 
+ #else /* CONFIG_HUGETLB_PAGE */
+ 
+-/* If huge pages are not used, group by MAX_ORDER_NR_PAGES */
+-#define pageblock_order		(MAX_ORDER-1)
++/*
++ * If huge pages are not used, group by MAX_ORDER_NR_PAGES or by 2^CONFIG_PAGEBLOCK_ORDER pages when that is smaller.
++ * A page block is the unit in which unmovable, reclaimable and movable allocations are kept apart and in which one
++ * type takes over another one's free memory.  On a small no-MMU system (a 24 MiB zone is 6 blocks of 4 MiB) the
++ * default is far too coarse: a few small unmovable allocations (kernel stacks, slab) cut up every block.
++ */
++#define pageblock_order		(CONFIG_PAGEBLOCK_ORDER < MAX_ORDER - 1 ? CONFIG_PAGEBLOCK_ORDER : MAX_ORDER - 1)
+ 
+ #endif /* CONFIG_HUGETLB_PAGE */
+ 
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -669,3 +669,14 @@
+ 
+ config FRAME_VECTOR
+ 	bool
++
++config PAGEBLOCK_ORDER
++	int "Order of a page block (migrate type grouping)" if !HUGETLB_PAGE
++	range 5 10
++	default 10
++	help
++	  Pages are grouped by migrate type in blocks of 2^order pages (only without
++	  HUGETLB_PAGE; the default is MAX_ORDER-1, 4 MiB).  A smaller block keeps
++	  unmovable allocations apart from process memory at a finer grain, which
++	  matters for no-MMU systems with a few tens of MiB, where every mapping
++	  needs one contiguous block.

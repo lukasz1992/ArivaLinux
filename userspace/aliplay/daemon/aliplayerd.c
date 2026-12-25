@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -357,7 +358,8 @@ static void command(int c, char *line)
 
 			ok = !pthread_attr_init(&a);
 			if (ok) {
-				pthread_attr_setstacksize(&a, WORKER_STACK);
+				pthread_attr_setguardsize(&a, 0);	/* the mapping is WORKER_STACK: see start_thread() */
+				pthread_attr_setstacksize(&a, WORKER_STACK - 2048);
 				pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
 				ok = !pthread_create(&th, &a, worker, &opts);
 				pthread_attr_destroy(&a);
@@ -649,6 +651,10 @@ int main(void)
 	mode_t um;
 	int ls;
 
+	/* playback runs ahead of everything else on the box (the threads started below inherit it; Linux nice is per thread, so
+	   this must come before the first pthread_create).  Needs root: as another user it fails and the daemon runs at 0. */
+	if (setpriority(PRIO_PROCESS, 0, -10) < 0)
+		perror("aliplayerd: nice -10");
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
 	memset(&sa, 0, sizeof(sa));

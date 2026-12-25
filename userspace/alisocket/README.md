@@ -117,7 +117,7 @@ Zmiany są tylko w RAM. Restart `networkd` wczytuje ustawienia z odbiornika na n
 | Polecenie | Działanie |
 |---|---|
 | `status` | `+ iface= state= mode=`, `+ eth0=` (kabel), dla Wi-Fi `+ ssid= bssid= chan= security= mfp= rssi=` (`security=open\|wpa2-psk\|wpa3-sae\|owe`, `mfp=1`: ramki zarządzające chronione, `mfp=0`: nie), `+ ip= mask= gw= dns= lease_left=` |
-| `scan` | widoczne sieci Wi-Fi: `+ bssid= chan= freq= rssi= sec= saved= ssid="..."`; `sec=open\|wpa2-psk\|wpa3-sae\|wpa3-transition` (SAE i WPA2-PSK)`\|owe\|other`; sieci WPA3 i OWE są rozpoznawane także w kompilacji bez `WPA3=1` (nie da się wtedy z nimi połączyć) |
+| `scan` | widoczne sieci Wi-Fi: `+ bssid= chan= freq= rssi= sec= saved= ssid="..."`; `sec=open\|wpa2-psk\|wpa3-sae\|wpa3-transition` (SAE i WPA2-PSK)`\|owe\|other` |
 | `list` | zapisane sieci: `+ index= sec= usable= ssid="..."` (bez haseł) |
 | `connect [N\|SSID]` | od teraz łączy tylko z zapisaną siecią N (1..3) albo o danym SSID; bez argumentu: z dowolną |
 | `reconnect` | zrywa połączenie i zaczyna od nowa; kończy też `disconnect` |

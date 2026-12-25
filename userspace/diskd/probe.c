@@ -153,9 +153,8 @@ static int scan_one(const char *name, void *arg)
 		return 1;
 	if (!valid_name(name))
 		return 0;
-	if (!strncmp(name, "ram", 3) || !strncmp(name, "loop", 4) || !strncmp(name, "zram", 4) ||
-	    !strncmp(name, "mtdblock", 8))
-		return 0;			/* (mtdblock: the box's own flash, never a disk to mount) */
+	if (name[0] != 's' || name[1] != 'd' || name[2] < 'a' || name[2] > 'z')
+		return 0;		/* SCSI disks only (USB sticks and disks): not mtdblock (the flash), ram, loop */
 	x = &sc->b[sc->n];
 	fmt(p, sizeof p, "%s/%s/size", sc->dir, name);
 	if (rd(p, s, sizeof s) < 0)
@@ -351,6 +350,93 @@ static int read_head(const char *name, unsigned char *buf, size_t n)
 	return (int)got;
 }
 
+static int read_at(int fd, unsigned char *buf, size_t n, unsigned long long pos)
+{
+	return pread(fd, buf, n, (off_t)pos) == (ssize_t)n ? 0 : -1;
+}
+
+/* the restart page at the start of b: its sequence number, and whether it says the volume was closed; -1: not one */
+static int restart_page(const unsigned char *b, unsigned long long *lsn)
+{
+	unsigned int ra;
+
+	if (memcmp(b, "RSTR", 4) && memcmp(b, "CHKD", 4))
+		return -1;
+	ra = le16(b + 0x18);
+	if (ra > 512 - 18)			/* all of it before the end of the first sector (its update sequence word) */
+		return -1;
+	*lsn = le32(b + ra) | (unsigned long long)le32(b + ra + 4) << 32;
+	return le16(b + ra + 12) == 0xffff || (le16(b + ra + 14) & 2);	/* no client, or RESTART_VOLUME_IS_CLEAN */
+}
+
+static int journal_clean(int fd, unsigned char *b)
+{
+	unsigned long long cs, rsz, pos, lsn0, lsn1, lcn = 0;
+	unsigned int off, len, i, n, usa, second = 4096;
+	int c0, c1, empty;
+
+	if (read_at(fd, b, 512, 0) || memcmp(b + 3, "NTFS    ", 8))
+		return 0;
+	cs = b[13] > 0x80 ? 1ULL << ((256 - b[13]) & 31) : b[13];
+	cs *= le16(b + 11);
+	rsz = b[64] >= 0x80 ? 1ULL << ((256 - b[64]) & 31) : b[64] * cs;
+	if (!cs || rsz < 512 || rsz > 4096)
+		return 0;
+	pos = (le32(b + 48) | (unsigned long long)le32(b + 52) << 32) * cs + 2 * rsz;	/* MFT record 2: $LogFile */
+	if (read_at(fd, b, rsz, pos) || memcmp(b, "FILE", 4))
+		return 0;
+	usa = le16(b + 4);
+	n = le16(b + 6);
+	if (!n || usa + 2 * n > rsz || (n - 1) * 512 > rsz)
+		return 0;
+	for (i = 1; i < n; i++)
+		memcpy(b + i * 512 - 2, b + usa + 2 * i, 2);
+	for (off = le16(b + 20);; off += len) {		/* the unnamed $DATA attribute, not resident */
+		if (off + 64 > rsz || le32(b + off) == 0xffffffffUL)
+			return 0;
+		len = le32(b + off + 4);
+		if (len < 24 || len > rsz - off)
+			return 0;
+		if (le32(b + off) == 0x80 && b[off + 8] && !b[off + 9])
+			break;
+	}
+	off += le16(b + off + 32);			/* its first run: length, cluster */
+	if (off + 17 > rsz || !(b[off] >> 4) || (b[off] >> 4) > 8 || (b[off] & 15) > 8)
+		return 0;
+	n = b[off] >> 4;
+	for (i = 0; i < n; i++)
+		lcn |= (unsigned long long)b[off + 1 + (b[off] & 15) + i] << (8 * i);
+	pos = lcn * cs;
+	if (read_at(fd, b, 512, pos))
+		return 0;
+	empty = le32(b) == 0xffffffffUL;
+	c0 = restart_page(b, &lsn0);
+	if (c0 >= 0 && le32(b + 16) >= 512 && le32(b + 16) <= 65536)
+		second = le32(b + 16);			/* the system page size */
+	if (read_at(fd, b, 512, pos + second))
+		return 0;
+	empty &= le32(b) == 0xffffffffUL;
+	c1 = restart_page(b, &lsn1);
+	if (c1 >= 0 && (c0 < 0 || lsn1 > lsn0))
+		c0 = c1;
+	return empty || c0 == 1;
+}
+
+int ntfs_journal_clean(const char *name)
+{
+	unsigned char b[4096];			/* on the stack: free() would pull in the whole allocator of musl */
+	char p[256];
+	int fd, ok;
+
+	fmt(p, sizeof p, "%s/dev/%s", root, name);
+	fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	ok = journal_clean(fd, b);
+	close(fd);
+	return ok;
+}
+
 int fill_info(const char *name, struct devinfo *d)
 {
 	char p[1024], s[64];
@@ -380,8 +466,6 @@ int fill_info(const char *name, struct devinfo *d)
 	fmt(p, sizeof p, "%s/sys/block/%s/queue/rotational", root, d->disk);
 	if (rd(p, s, sizeof s) >= 0)
 		d->type = !strcmp(s, "1") ? TY_ROTATING : !strcmp(s, "0") ? TY_FLASH : TY_UNKNOWN;
-	fmt(p, sizeof p, "%s/sys/block/%s/removable", root, d->disk);
-	d->removable = rd(p, s, sizeof s) >= 0 && !strcmp(s, "1");
 	fmt(p, sizeof p, "%s/sys/block/%s/device/vendor", root, d->disk);
 	if (rd(p, s, sizeof s) >= 0)
 		clean_token(d->vendor, sizeof d->vendor, s, strlen(s));
@@ -409,10 +493,10 @@ int devinfo_format(char *b, size_t n, const struct devinfo *d)
 		strcpy(mp, "-");
 	}
 	return fmt(b, n, "dev=%s disk=%s size_bytes=%llu fs=%s label=%s uuid=%s type=%s state=%s "
-			"mounted=%s mountpoint=%s ro=%d vendor=%s model=%s removable=%d",
+			"mounted=%s mountpoint=%s ro=%d vendor=%s model=%s",
 			d->name, d->disk, d->size_bytes, fs_name(d->fs), d->label, d->uuid, type_name(d->type),
 			state_name(d->state), d->mounted ? "yes" : "no", mp, d->mounted ? d->ro : 0,
-			d->vendor, d->model, d->removable);
+			d->vendor, d->model);
 }
 
 /* unescapes the octal escapes of /proc/mounts (\040 is a blank) in place */

@@ -7,24 +7,28 @@
  * The job slot (jstate, jb) is written by the main thread only while it is idle (0), and by the worker only
  * between the request and the notify byte; the pipe syscalls order the two.
  */
-#define _GNU_SOURCE			/* umount2(), pipe2(), posix_memalign() */
+#define _GNU_SOURCE			/* umount2(), pipe2() */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <scsi/sg.h>
+#include <sys/wait.h>
 #include "job.h"
 #include "util.h"
 
-#define BENCH_BLK	65536U		/* one O_DIRECT write or read: 64 KiB */
+#define BENCH_BLK	65536U		/* one write: 64 KiB */
+#define BENCH_RBLK	262144U		/* one read: 256 KiB (mmap: exactly 64 pages, also on no-MMU) */
 #define BENCH_BLOCKS	256		/* 256 x 64 KiB = 16 MiB */
 #define BENCH_MIB	16
 #define BENCH_FILE	".diskd-bench"
@@ -246,6 +250,13 @@ static void do_mount(struct job *j)
 
 	/* a dirty file system is mounted like any other: the reply says so (state_before=dirty) */
 	dirty = d.state == ST_DIRTY;
+	if (d.fs == FS_NTFS && !j->ro && !j->force && !ntfs_journal_clean(d.name)) {
+		if (j->serial) {
+			fail(j, "ntfs journal not clean: remove the disk safely in Windows, or mount rw force");
+			return;
+		}
+		j->ro = 1;				/* automount: read-only instead */
+	}
 	if (stat(mp, &st) == 0) {
 		if (!S_ISDIR(st.st_mode)) {
 			fail(j, "not a directory: %s", mp);
@@ -339,8 +350,8 @@ static void do_unmount(struct job *j)
 	good(j, "unmount dev=%s mountpoint=%s", j->evdev, mp);
 }
 
-/* remount rw or ro in place (MS_REMOUNT); the mount's noatime and sync flags are kept.  No force: ro with files
- * open for writing gives "err busy" (EBUSY) and nothing changes. */
+/* remount rw or ro in place (MS_REMOUNT); the mount's noatime and sync flags are kept.  ro with files open for writing
+ * gives "err busy" (EBUSY) and nothing changes.  rw: an NTFS with an unfinished journal needs force. */
 static void do_remount(struct job *j, int rw)
 {
 	char src[256] = "", mp[PATH_MAX_D];
@@ -368,6 +379,14 @@ static void do_remount(struct job *j, int rw)
 		flags |= MS_SYNCHRONOUS;
 	if (!rw)
 		flags |= MS_RDONLY;
+	if (rw && !j->force && j->evdev[0]) {
+		struct devinfo d;
+
+		if (!fill_info(j->evdev, &d) && d.fs == FS_NTFS && !ntfs_journal_clean(j->evdev)) {
+			fail(j, "ntfs journal not clean: remove the disk safely in Windows, or readwrite %s force", j->evdev);
+			return;
+		}
+	}
 	if (testmode) {
 		fail(j, "test mode: mount(2) not called (would remount %s %s)", mp, rw ? "rw" : "ro");
 		return;
@@ -392,7 +411,7 @@ static void do_bench(struct job *j)
 	char src[256] = "", mp[PATH_MAX_D], file[PATH_MAX_D + 32], dev[NAME_MAX_D] = "-", p[96];
 	int found, fd, i;
 	unsigned fl = 0;
-	unsigned char *buf;
+	unsigned char *buf, *rbuf;
 	const char *err = NULL;
 	unsigned long t0, t1, t2, t3, wus, rus;
 
@@ -432,17 +451,24 @@ static void do_bench(struct job *j)
 	if (!strncmp(src, "/dev/", 5))
 		copy_str(dev, sizeof dev, src + 5);
 	fmt(file, sizeof file, "%s/%s", mp, BENCH_FILE);
-	if (posix_memalign((void **)&buf, 4096, BENCH_BLK)) {	/* 64 KiB, 4 KiB aligned */
+	buf = mmap(NULL, BENCH_BLK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);	/* 16 pages, exactly */
+	if (buf == MAP_FAILED) {
 		fail(j, "no memory");
 		return;
 	}
 	memset(buf, 0xA5, BENCH_BLK);
 
-	fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
-	if (fd < 0 && errno == EINVAL && testmode)	/* tmpfs has no O_DIRECT: test mode only */
-		fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	/* earlier writes to this file system go out first, so they are not counted */
+	fd = open(mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0 || syncfs(fd))
+		sync();
+	if (fd >= 0)
+		close(fd);
+
+	/* the write goes through the page cache (as a file copy does); the fsync at the end is in the time */
+	fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 	if (fd < 0) {
-		free(buf);
+		munmap(buf, BENCH_BLK);
 		fail(j, "open %s: %s", file, errstr(errno));
 		return;
 	}
@@ -458,46 +484,55 @@ static void do_bench(struct job *j)
 	if (!err && fsync(fd))
 		err = errstr(errno);
 	t1 = mono_us();
+	if (!err)
+		posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);	/* (written out by the fsync: the 16 MiB do not stay in the page cache) */
 	if (close(fd) && !err)
 		err = errstr(errno);
 	if (err) {
 		unlink(file);
-		free(buf);
+		munmap(buf, BENCH_BLK);
 		fail(j, "write: %s", err);
 		return;
 	}
 
-	/* the cache: dropped when the kernel allows it (3 = page cache, dentries, inodes); the read is O_DIRECT anyway */
+	/* the cache is dropped (3 = page cache, dentries, inodes): the read comes from the disk */
 	sync();
 	fmt(p, sizeof p, "%s/proc/sys/vm/drop_caches", probe_root_get());
 	fd = open(p, O_WRONLY | O_CLOEXEC);
 	if (fd >= 0) {
-		(void)!write(fd, "3\n", 2);	/* not dropped: no report, the read is O_DIRECT */
+		if (write(fd, "3\n", 2) != 2 && !testmode)
+			say("diskd: benchmark: drop_caches: %s (the read may come from the cache)\n", errstr(errno));
 		close(fd);
 	}
+	munmap(buf, BENCH_BLK);
+	rbuf = mmap(NULL, BENCH_RBLK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (rbuf == MAP_FAILED) {
+		unlink(file);
+		fail(j, "no memory");
+		return;
+	}
 
-	fd = open(file, O_RDONLY | O_CLOEXEC | O_DIRECT);
-	if (fd < 0 && errno == EINVAL && testmode)
-		fd = open(file, O_RDONLY | O_CLOEXEC);
+	fd = open(file, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		unlink(file);
-		free(buf);
+		munmap(rbuf, BENCH_RBLK);
 		fail(j, "open %s for reading: %s", file, errstr(errno));
 		return;
 	}
 	t2 = mono_us();
-	for (i = 0; i < BENCH_BLOCKS && !err; i++) {
-		ssize_t r = read(fd, buf, BENCH_BLK);
+	for (i = 0; i < (int)(BENCH_BLOCKS * BENCH_BLK / BENCH_RBLK) && !err; i++) {	/* 64 x 256 KiB = the 256 blocks */
+		ssize_t r = read(fd, rbuf, BENCH_RBLK);
 
 		if (r < 0)
 			err = errstr(errno);
-		else if ((size_t)r != BENCH_BLK)
+		else if ((size_t)r != BENCH_RBLK)
 			err = "short read";
 	}
 	t3 = mono_us();
+	posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 	close(fd);
 	unlink(file);
-	free(buf);
+	munmap(rbuf, BENCH_RBLK);
 	if (err) {
 		fail(j, "read: %s", err);
 		return;
@@ -510,7 +545,7 @@ static void do_bench(struct job *j)
 		t3 = t2 + 1;
 	wus = BENCH_MIB * 1000000UL / (t1 - t0);
 	rus = BENCH_MIB * 1000000UL / (t3 - t2);
-	good(j, "write_mbps=%u read_mbps=%u dev=%s", (unsigned)wus, (unsigned)rus, dev);
+	good(j, "write_mibs=%u read_mibs=%u dev=%s", (unsigned)wus, (unsigned)rus, dev);
 }
 
 /* START STOP UNIT through SG_IO: start 0 spins the disk down, 1 spins it up; the disk, not a partition */
@@ -571,6 +606,116 @@ static void do_sg(struct job *j, int start)
 	good(j, "%s dev=%s disk=%s", start ? "wake" : "sleep", d.name, d.disk);
 }
 
+/* aliupdate with these arguments: its wait status; -1: it did not run (j has the error) */
+static int aliupdate(struct job *j, char *const argv[])
+{
+	extern char **environ;
+	pid_t pid;
+	int st, e;
+
+	e = posix_spawn(&pid, ALIUPDATE, NULL, NULL, argv, environ);
+	if (e) {
+		fail(j, "autoupgrade: %s: %s", ALIUPDATE, errstr(e));
+		return -1;
+	}
+	while (waitpid(pid, &st, 0) < 0)
+		if (errno != EINTR) {
+			fail(j, "autoupgrade: waitpid: %s", errstr(errno));
+			return -1;
+		}
+	return st;
+}
+
+/* FORCE_FILE leaves the disk (mounted read-only: read-write for the moment); 0, or the errno */
+static int force_remove(struct job *j, const char *force)
+{
+	int e;
+
+	j->have_mp = 1;				/* do_remount: by j->mp */
+	if (j->ro) {
+		do_remount(j, 1);
+		if (!j->ok)
+			return EROFS;
+	}
+	e = unlink(force) ? errno : 0;
+	sync();
+	if (j->ro)
+		do_remount(j, 0);
+	return e;
+}
+
+/*
+ * autoupgrade: UPGRADE_FILE in the root of mountpoint j->mp (device j->dev, mounted read-only when j->ro) goes to the
+ * flash with aliupdate -p -d: it checks the whole file before it writes anything, deletes it after a good write (a
+ * read-only mount is remounted read-write for it and back) and restarts the box: it does not come back (j->reboot).
+ * It returns 0 only when the flash held all of the file already.  Failed: the file stays, no restart.  A file that
+ * cannot be deleted does no harm: nothing is written again.
+ * With FORCE_FILE next to it the settings are erased (no -p).  FORCE_FILE is deleted first, once the image is known to be
+ * good; if that fails, nothing is written: it would erase the settings and restart again at every start.
+ */
+static void do_upgrade(struct job *j)
+{
+	char file[PATH_MAX_D + sizeof(UPGRADE_FILE) + 1], force[PATH_MAX_D + sizeof(FORCE_FILE) + 1];
+	char *keep[] = { "aliupdate", "-p", "-d", file, NULL };	/* -p: the settings stay */
+	char *wipe[] = { "aliupdate", "-d", file, NULL };
+	char *check[] = { "aliupdate", "-c", file, NULL };
+	struct stat s;
+	int st, e, forced;
+
+	fmt(file, sizeof file, "%s/%s", j->mp, UPGRADE_FILE);
+	fmt(force, sizeof force, "%s/%s", j->mp, FORCE_FILE);
+	copy_str(j->evdev, sizeof j->evdev, j->dev);
+	copy_str(j->evmp, sizeof j->evmp, j->mp);
+	forced = !stat(force, &s) && S_ISREG(s.st_mode);
+	if (testmode) {
+		fail(j, "test mode: aliupdate not run (would write %s, settings %s)", file, forced ? "erased" : "kept");
+		return;
+	}
+	if (forced) {
+		st = aliupdate(j, check);
+		if (st == -1)
+			return;
+		if (st) {
+			fail(j, "autoupgrade: %s refused (status %d): nothing written, %s stays", file, st, FORCE_FILE);
+			return;
+		}
+		e = force_remove(j, force);
+		copy_str(j->evdev, sizeof j->evdev, j->dev);
+		if (e) {
+			fail(j, "autoupgrade: %s cannot be deleted (%s): nothing written", force, errstr(e));
+			return;
+		}
+		say("diskd: autoupgrade: %s: the settings will be erased", force);
+	}
+	/* aliupdate -d remounts read-write by itself: not on an NTFS whose journal that would empty */
+	if (j->ro) {
+		struct devinfo d;
+
+		if (!fill_info(j->dev, &d) && d.fs == FS_NTFS && !ntfs_journal_clean(j->dev)) {
+			keep[2] = file;
+			keep[3] = NULL;
+		}
+	}
+	say("diskd: autoupgrade: %s: running " ALIUPDATE, file);
+	st = aliupdate(j, forced ? wipe : keep);
+	if (st == -1)
+		return;
+	if (WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM) {	/* written; initd is ending all programs */
+		j->reboot = 1;
+		good(j, "upgrade dev=%s file=%s written, file removed, restarting", j->dev, UPGRADE_FILE);
+		return;
+	}
+	if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+		fail(j, "autoupgrade: aliupdate failed (status %d): %s stays, no reboot", st, file);
+		return;
+	}
+	if (!access(file, F_OK)) {
+		fail(j, "autoupgrade: the flash holds it already, but %s cannot be deleted - remove it by hand", file);
+		return;
+	}
+	good(j, "upgrade dev=%s file=%s is in the flash, file removed", j->dev, UPGRADE_FILE);
+}
+
 static void run(struct job *j)
 {
 	switch (j->kind) {
@@ -594,6 +739,9 @@ static void run(struct job *j)
 		break;
 	case JOB_WAKE:
 		do_sg(j, 1);
+		break;
+	case JOB_UPGRADE:
+		do_upgrade(j);
 		break;
 	default:
 		fail(j, "internal: no such job");
@@ -639,7 +787,8 @@ int job_start(void)
 	req_r = rq[0];
 	req_w = rq[1];
 	pthread_attr_init(&a);
-	pthread_attr_setstacksize(&a, WORKER_STACK);
+	pthread_attr_setguardsize(&a, 0);	/* no-MMU: guard + stack + TLS is one block: exactly WORKER_STACK */
+	pthread_attr_setstacksize(&a, WORKER_STACK - 2048);
 	r = pthread_create(&t, &a, worker, NULL);
 	pthread_attr_destroy(&a);
 	if (r)

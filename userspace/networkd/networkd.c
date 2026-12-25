@@ -1,9 +1,10 @@
 /*
  * networkd - network manager for the Ferguson Ariva 54 (ALi C3503D) Linux port.  One process,
- * no busybox: reads the receiver's own settings (SYSTEM_DATA record in the last 64 KiB of the
- * "userdb" partition, docs/research/a54_settings.md), keeps the saved Wi-Fi networks (as many as
- * the original firmware: 3, in their stored order), and brings the network up:
- *   - interface: eth0 with a cable, else wlan0, else eth0 without a cable; both are watched all the
+ * no busybox.  Settings: /etc/networkd.conf (conf_save writes it, 0600: it holds the Wi-Fi keys).  At the first start
+ * (no such file) they are imported, once, from the receiver's own settings (SYSTEM_DATA record in the last 64 KiB of
+ * the "userdb" partition, docs/research/a54_settings.md: address, STB name, up to 3 saved Wi-Fi networks) and written
+ * there; from then on only the file counts (up to MAX_AP networks, in their order).  It brings the network up:
+ *   - interface: eth0 with a cable, else Wi-Fi (wlanN), else eth0 without a cable; both are watched all the
  *     time (rtnetlink link events + a 1 s check): eth0 is there from boot or never, wlan0 (USB) comes
  *     and goes. Switch over when wlan0 appears/disappears or the cable is (un)plugged; never exits;
  *   - Wi-Fi (nl80211, cfg80211 SME): scan, first saved network in range, Open or WPA2-PSK/CCMP
@@ -12,12 +13,15 @@
  * WEP, TKIP and WPA1 are not supported (such saved networks are skipped).
  *   - control: the UNIX socket /run/networkd.sock (ctl.c, protocol in proto.h; client: network.c) in the same
  *     poll() loop, no threads: status, scan, saved networks, connect/disconnect, DHCP/static, interface
- *     choice, events.  Changes live in RAM only (the flash settings are never written).  The snapshot file
- *     /run/networkd.status stays as it was.
+ *     choice, adding and forgetting networks, reload, events.  Changes are written to networkd.conf (only when the
+ *     text changes; the flash settings are never written).  The snapshot file /run/networkd.status stays as it was.
  *
- * networkd takes no arguments; the settings come from /dev/mtd7 @0xF0000.  The host tests (-DNETWORKD_TEST) take
- * -f FILE -o OFFSET (a whole .abs: -o 0x7F0000), -i IF (force the interface), -p (print the settings and exit) and -s
- * (show secrets when printing).
+ * networkd [-c CONF] [-S SOCKET] [-n] [-f FILE] [-o OFFSET] [-i IF] [-p] [-s]
+ *   -c     the settings file (default /etc/networkd.conf)
+ *   -f/-o  the import source when CONF is missing (default /dev/mtd7 @0xF0000; a whole .abs: -o 0x7F0000)
+ *   -S     the control socket (default NETD_SOCK; a second instance for another adapter)
+ *   -n     associate only: no address, route, DNS or DHCP (with -i/-S: test a second adapter next to the first)
+ *   -i     force the interface (waits for it)   -p  print the settings and exit   -s  show secrets when printing
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -26,8 +30,10 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdlib.h>
 #include <stdint.h>
-#include <stdio.h>			/* rename() only: output goes through out.c */
+#include <stdio.h>			/* rename(), snprintf, the configuration file: output goes through out.c */
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -42,24 +48,25 @@
 #ifdef WPA_EXT_AKM
 #include "ec.h"
 #endif
-#ifdef NETWORKD_OWE
 #include "owe.h"
-#endif
-#ifdef NETWORKD_WPA3
 #include "wpa3.h"
-#endif
 
 #define SECTOR		0x10000
 #define REC_START	0x12345678u
 #define REC_END		0x87654321u
-#define MAX_AP		3			/* as the original firmware */
+#define FW_MAX_AP	3			/* the original firmware's list */
+#define MAX_AP		8			/* saved networks in networkd.conf */
+#define CONF_FILE	"/etc/networkd.conf"
 #define ENC_NONE	0
 #define ENC_WPA2_AES	6
 #define ENC_WPA2_MIXED	8			/* WPA2PSK_TKIPAES: we use CCMP */
 
-struct ap { char ssid[33]; uint32_t enc; char key[137]; uint8_t pmk[32]; };
+struct ap { char ssid[33]; uint32_t enc; char key[137]; uint8_t pmk[32]; };	/* enc: ENC_NONE (no key) or ENC_WPA2_AES (a
+									   key): the method is chosen per AP when connecting */
 struct cfg {
-	unsigned n;
+	unsigned n;				/* imported: the flash record size; 0 from networkd.conf */
+	char iface[8];				/* "": auto; "eth0" or "wlanN": only that one */
+	int prefer;				/* auto: 0 keep the working interface, 1 eth0 when it has a cable, 2 Wi-Fi */
 	int use_last, dhcp;
 	uint32_t ip, mask, gw, dns[2];		/* network byte order */
 	char name[33];
@@ -89,30 +96,48 @@ static void cstr(char *dst, const uint8_t *src, size_t max)
 	dst[i] = 0;
 }
 
+/* pread of exactly n bytes */
+static int rd(int fd, long off, void *b, size_t n)
+{
+	return pread(fd, b, n, off) == (ssize_t)n ? 0 : -1;
+}
+
+/* the newest complete record of the settings sector (SECTOR bytes at off): the sector is walked by 4-byte reads of
+ * the record markers, then only that record is read (at most 5380 bytes: no buffer for the whole sector) */
 static int load(const char *file, long off, struct cfg *c)
 {
-	static uint8_t s[SECTOR];
+	static uint8_t s[5380];			/* the largest record */
 	static const unsigned sizes[] = { 5356, 5372, 5380 };
 	const uint8_t *d = NULL;
-	unsigned o = 0, k, wifi;
+	unsigned o = 0, k, best = 0, wifi;
+	uint8_t w[4];
 	int fd = open(file, O_RDONLY);
 
-	if (fd < 0 || pread(fd, s, SECTOR, off) != SECTOR) {
+	if (fd < 0 || rd(fd, off, w, 4)) {
 		warn("networkd: cannot read %s @0x%lx: %s\n", file, off, strerror(errno));
+		if (fd >= 0)
+			close(fd);
 		return -1;
 	}
-	close(fd);
 	memset(c, 0, sizeof(*c));
-	while (o + 8 < SECTOR && le32(s + o) == REC_START) {	/* the newest complete record */
+	while (o + 8 < SECTOR && !rd(fd, off + o, w, 4) && le32(w) == REC_START) {
 		for (k = 0; k < 3; k++)
-			if (o + 8 + sizes[k] <= SECTOR && le32(s + o + 4 + sizes[k]) == REC_END)
+			if (o + 8 + sizes[k] <= SECTOR && !rd(fd, off + o + 4 + sizes[k], w, 4) && le32(w) == REC_END)
 				break;
 		if (k == 3)
 			break;
+		best = o + 4;			/* the data of the newest complete record so far */
 		c->n = sizes[k];
-		d = s + o + 4;
 		o += sizes[k] + 8;
 	}
+	if (best && !rd(fd, off + best, s, c->n))
+		d = s;
+	else if (best) {
+		warn("networkd: cannot read %s @0x%lx: %s\n", file, off + best, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	close(fd);
 	if (!d) {
 		warn("networkd: no settings record: DHCP, no Wi-Fi networks\n");
 		c->dhcp = 1;
@@ -130,7 +155,7 @@ static int load(const char *file, long off, struct cfg *c)
 	cstr(c->name, d + (c->n == 5356 ? 0x1092 : 0x10A2), 32);
 	wifi = c->n == 5356 ? 0x1250 : 0x1260;
 	c->n_ap = le32(d + wifi) & 0xF;
-	if (c->n_ap > MAX_AP)
+	if (c->n_ap > FW_MAX_AP)
 		c->n_ap = 0;				/* firmware: bad header -> list cleared */
 	for (k = 0; k < (unsigned)c->n_ap; k++) {
 		const uint8_t *e = d + wifi + 4 + 0xB4 * k;	/* wifi_ap_info: ssid[32] enc u32 key_idx pwd[136] */
@@ -140,6 +165,27 @@ static int load(const char *file, long off, struct cfg *c)
 		cstr(c->ap[k].key, e + 0x25, 136);
 	}
 	return 0;
+}
+
+/* imported networks: only open (no key) or a passphrase (8..63) count; WEP and the like are dropped */
+static void import_fix(struct cfg *c)
+{
+	int i, n = 0;
+
+	for (i = 0; i < c->n_ap; i++) {
+		struct ap *a = &c->ap[i];
+		size_t l = strlen(a->key);
+
+		if (a->enc == ENC_NONE)
+			a->key[0] = 0;
+		else if (l < 8 || l > 63 || a->enc == 1 || a->enc == 2) {
+			warn("networkd: import: network %d (%s) skipped: no WPA passphrase\n", i + 1, enc_name(a->enc));
+			continue;
+		}
+		a->enc = a->key[0] ? ENC_WPA2_AES : ENC_NONE;
+		c->ap[n++] = *a;
+	}
+	c->n_ap = n;
 }
 
 static void print_cfg(const struct cfg *c)
@@ -153,8 +199,319 @@ static void print_cfg(const struct cfg *c)
 		say("%s/%s gw %s dns %s\n", show ? a[0] : "*", show ? a[1] : "*", show ? a[2] : "*", show ? a[3] : "*");
 	say("wifi networks: %d\n", c->n_ap);
 	for (i = 0; i < c->n_ap; i++)
-		say("  %d: \"%s\" %s key %s%s\n", i + 1, show ? c->ap[i].ssid : "*", enc_name(c->ap[i].enc),
-		       show ? c->ap[i].key : (c->ap[i].key[0] ? "*" : "-"), supported(c->ap[i].enc) ? "" : " (unsupported, skipped)");
+		say("  %d: \"%s\" key %s\n", i + 1, show ? c->ap[i].ssid : "*",
+		       show ? c->ap[i].key : (c->ap[i].key[0] ? "*" : "- (open)"));
+}
+
+/* ---- /etc/networkd.conf ---- */
+static const char *conf_path = CONF_FILE;
+
+static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+
+/* "..." with \" \\ \xHH (ctl_quote's form) -> out (at most max-1 bytes, no NUL); the rest after the closing quote, or NULL */
+static char *unquote(char *s, char *out, size_t max)
+{
+	size_t n = 0;
+
+	if (*s != '"')
+		return NULL;
+	for (s++; *s && *s != '"'; s++) {
+		int c = (unsigned char)*s;
+
+		if (c == '\\') {
+			s++;
+			if (*s == '"' || *s == '\\')
+				c = *s;
+			else if (*s == 'x' && hexv(s[1]) >= 0 && hexv(s[2]) >= 0) {
+				c = hexv(s[1]) * 16 + hexv(s[2]);
+				s += 2;
+			} else
+				return NULL;
+		}
+		if (!c || n + 1 >= max)
+			return NULL;
+		out[n++] = (char)c;
+	}
+	if (*s != '"')
+		return NULL;
+	out[n] = 0;
+	return s + 1;
+}
+
+/* the next argument of *p: "quoted" (unquote) or a word up to a blank; 0, or -1 when it is malformed */
+static int arg_take(char **p, char *out, size_t max)
+{
+	char *s = *p, *e;
+
+	while (*s == ' ' || *s == '\t')
+		s++;
+	if (*s == '"') {
+		if (!(e = unquote(s, out, max)) || (*e && *e != ' ' && *e != '\t'))
+			return -1;
+	} else {
+		for (e = s; *e && *e != ' ' && *e != '\t'; e++)
+			;
+		if ((size_t)(e - s) >= max)
+			return -1;
+		memcpy(out, s, (size_t)(e - s));
+		out[e - s] = 0;
+	}
+	while (*e == ' ' || *e == '\t')
+		e++;
+	*p = e;
+	return 0;
+}
+
+static int ip4(const char *s, uint32_t *out);
+
+/* one "key=value" line into c; 0, or -1 (reported) */
+/* the interface names: eth0, wlan0..wlan9 (constant strings: st.ifn and st.force point at them) */
+static const char *const wl_names[] = { "wlan0", "wlan1", "wlan2", "wlan3", "wlan4", "wlan5", "wlan6", "wlan7", "wlan8",
+					 "wlan9" };
+
+static const char *if_name(const char *n)
+{
+	if (!strcmp(n, "eth0"))
+		return "eth0";
+	for (size_t i = 0; i < sizeof(wl_names) / sizeof(wl_names[0]); i++)
+		if (!strcmp(n, wl_names[i]))
+			return wl_names[i];
+	return NULL;
+}
+
+/* networkd.conf: the numbers N of the wifiN lines kept in c->ap (sorted, at most MAX_AP: the lowest ones), and the
+ * lowest N that did not fit */
+struct confst {
+	int nr[MAX_AP];
+	int over;
+};
+
+static void ap_put(struct cfg *c, struct confst *cs, int nr, const struct ap *a, int no, const char *k)
+{
+	int i, j;
+
+	for (i = 0; i < c->n_ap && cs->nr[i] < nr; i++)
+		;
+	if (i < c->n_ap && cs->nr[i] == nr) {
+		warn("networkd: %s:%d: %s given twice: the last one counts\n", conf_path, no, k);
+		c->ap[i] = *a;
+		return;
+	}
+	if (c->n_ap == MAX_AP) {
+		int lost = i == MAX_AP ? nr : cs->nr[MAX_AP - 1];
+
+		if (!cs->over || lost < cs->over)
+			cs->over = lost;
+		if (i == MAX_AP)
+			return;
+		c->n_ap--;			/* the highest number goes */
+	}
+	for (j = c->n_ap; j > i; j--) {
+		c->ap[j] = c->ap[j - 1];
+		cs->nr[j] = cs->nr[j - 1];
+	}
+	c->ap[i] = *a;
+	cs->nr[i] = nr;
+	c->n_ap++;
+}
+
+static int conf_line(char *l, int no, struct cfg *c, struct confst *cs)
+{
+	char *v = strchr(l, '='), *k = l;
+	uint32_t a, b;
+
+	if (!v) {
+		warn("networkd: %s:%d: no '='\n", conf_path, no);
+		return -1;
+	}
+	*v++ = 0;
+	if (!strcmp(k, "name")) {
+		if (strlen(v) > 32)
+			goto bad;
+		strcpy(c->name, v);
+	} else if (!strcmp(k, "iface")) {
+		if (strcmp(v, "auto") && !if_name(v)) {
+			c->iface[0] = 0;
+			goto bad;
+		}
+		snprintf(c->iface, sizeof(c->iface), "%s", strcmp(v, "auto") ? v : "");
+	} else if (!strcmp(k, "address")) {
+		if (strcmp(v, "dhcp") && strcmp(v, "static"))
+			goto bad;
+		c->dhcp = !strcmp(v, "dhcp");
+	} else if (!strcmp(k, "ip") || !strcmp(k, "mask") || !strcmp(k, "gw")) {
+		if (ip4(v, &a))
+			goto bad;
+		memcpy(k[0] == 'i' ? &c->ip : k[0] == 'm' ? &c->mask : &c->gw, &a, 4);
+	} else if (!strcmp(k, "dns")) {
+		char *comma = strchr(v, ',');
+
+		b = 0;
+		if (comma)
+			*comma++ = 0;
+		if (ip4(v, &a) || (comma && ip4(comma, &b)))
+			goto bad;
+		c->dns[0] = a;
+		c->dns[1] = b;
+	} else if (!strcmp(k, "prefer")) {
+		if ((c->prefer = !strcmp(v, "eth") ? 1 : !strcmp(v, "wlan") ? 2 : -1) < 0) {
+			c->prefer = 0;
+			goto bad;
+		}
+	} else if (!strncmp(k, "wifi", 4) && k[4] >= '1' && k[4] <= '9' && strspn(k + 4, "0123456789") == strlen(k + 4) &&
+		   strlen(k + 4) <= 2) {
+		int nr = atoi(k + 4);		/* wifi1..wifi99: the order; written back as 1..n */
+		struct ap a;
+
+		memset(&a, 0, sizeof(a));
+		if (arg_take(&v, a.ssid, sizeof(a.ssid)) || !a.ssid[0] || (*v && arg_take(&v, a.key, sizeof(a.key))) || *v ||
+		    (a.key[0] && (strlen(a.key) < 8 || strlen(a.key) > 63)))
+			goto bad;
+		a.enc = a.key[0] ? ENC_WPA2_AES : ENC_NONE;
+		ap_put(c, cs, nr, &a, no, k);
+	} else {
+		warn("networkd: %s:%d: unknown key %s: ignored\n", conf_path, no, k);
+		return -1;
+	}
+	return 0;
+bad:
+	warn("networkd: %s:%d: bad value for %s: ignored\n", conf_path, no, k);
+	return -1;
+}
+
+/* 0 read, -1 no such file, -2 other error */
+static int conf_load(struct cfg *c)
+{
+	struct confst cs;
+	FILE *f = fopen(conf_path, "r");
+	char l[512];
+	int no = 0;
+
+	if (!f)
+		return errno == ENOENT ? -1 : -2;
+	memset(&cs, 0, sizeof(cs));
+	memset(c, 0, sizeof(*c));
+	c->dhcp = 1;
+	while (fgets(l, sizeof(l), f)) {
+		char *p = l + strspn(l, " \t"), *e = p + strcspn(p, "\r\n");
+
+		no++;
+		while (e > p && (e[-1] == ' ' || e[-1] == '\t'))
+			e--;
+		*e = 0;
+		if (*p && *p != '#')
+			conf_line(p, no, c, &cs);
+	}
+	fclose(f);
+	if (cs.over)
+		warn("networkd: %s: more than %d networks: wifi%d and later ignored\n", conf_path, MAX_AP, cs.over);
+	if (!c->dhcp && (!c->ip || !c->mask)) {
+		warn("networkd: %s: address=static without ip/mask: DHCP\n", conf_path);
+		c->dhcp = 1;
+	}
+	return 0;
+}
+
+static size_t addf(char *b, size_t n, size_t max, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static size_t addf(char *b, size_t n, size_t max, const char *fmt, ...)
+{
+	va_list ap;
+	int r;
+
+	if (n >= max)
+		return n;
+	va_start(ap, fmt);
+	r = vsnprintf(b + n, max - n, fmt, ap);
+	va_end(ap);
+	return r < 0 ? n : n + (size_t)r;
+}
+
+/* 1 if the file holds exactly the n bytes of t (compared in pieces: no second buffer) */
+static int same_file(const char *path, const char *t, size_t n)
+{
+	char b[256];
+	size_t pos = 0;
+	ssize_t r;
+	int fd = open(path, O_RDONLY | O_CLOEXEC), same = 1;
+
+	if (fd < 0)
+		return 0;
+	while (same && (r = read(fd, b, sizeof(b))) > 0) {
+		if (pos + (size_t)r > n || memcmp(b, t + pos, (size_t)r))
+			same = 0;
+		pos += (size_t)r;
+	}
+	if (same && r < 0)
+		same = 0;
+	close(fd);
+	return same && pos == n;
+}
+
+/* write c to networkd.conf (mode 0600: keys): only when the text differs from the file; tmp + fsync + rename */
+static int conf_save(const struct cfg *c)
+{
+	static char t[8192];
+	char a[4][16], q[4 * 136 + 3], tmp[128];
+	size_t n = 0;
+	int fd, i;
+
+	nc_ipstr(c->ip, a[0]); nc_ipstr(c->mask, a[1]); nc_ipstr(c->gw, a[2]); nc_ipstr(c->dns[0], a[3]);
+	n = addf(t, n, sizeof(t),
+		"# networkd: the network settings.  Written by networkd (\"network dhcp|static|iface|prefer|add|forget\");\n"
+		"# by hand: edit, then \"network reload\" (or restart networkd).  A missing file is imported again from\n"
+		"# the receiver's own settings in the flash (userdb), once.\n"
+		"#\n"
+		"# name=NAME              DHCP host name (up to 32 characters)\n"
+		"# iface=auto|eth0|wlanN  auto: chosen by prefer=; eth0/wlanN: only that one\n"
+		"# prefer=eth|wlan        (iface=auto) eth: eth0 as soon as it has a cable (Wi-Fi is dropped), else Wi-Fi;\n"
+		"#                        wlan: Wi-Fi when an adapter is there, else eth0.  Not set: keep the interface\n"
+		"#                        that works (eth0 while it has a cable, Wi-Fi while it is connected).  Wi-Fi: the\n"
+		"#                        adapter in use while it is there, else the lowest wlanN\n"
+		"# address=dhcp|static    static: ip, mask, gw (0.0.0.0: no default route), dns=A[,B]\n"
+		"# wifiN=SSID [KEY]       saved Wi-Fi networks, tried in the order of N (at most %d).  With a KEY (passphrase,\n"
+		"#                        8..63 characters) the strongest the AP offers: WPA3-SAE, WPA2-PSK with MFP,\n"
+		"#                        WPA2-PSK; without: OWE, open.  A value with blanks in \"...\" (\\\" and \\\\ inside;\n"
+		"#                        \\xHH for a byte outside 0x20..0x7E); without quotes it ends at the first blank.\n",
+		MAX_AP);
+	n = addf(t, n, sizeof(t), "name=%s\niface=%s\n%s\naddress=%s\nip=%s\nmask=%s\ngw=%s\ndns=%s", c->name,
+		 c->iface[0] ? c->iface : "auto",
+		 c->prefer == 1 ? "prefer=eth" : c->prefer == 2 ? "prefer=wlan" : "#prefer=eth",
+		 c->dhcp ? "dhcp" : "static", a[0], a[1], a[2], a[3]);
+	if (c->dns[1]) {
+		nc_ipstr(c->dns[1], a[3]);
+		n = addf(t, n, sizeof(t), ",%s", a[3]);
+	}
+	n = addf(t, n, sizeof(t), "\n");
+	for (i = 0; i < c->n_ap; i++) {
+		ctl_quote(q, c->ap[i].ssid);
+		n = addf(t, n, sizeof(t), "wifi%d=%s", i + 1, q);
+		if (c->ap[i].key[0]) {
+			ctl_quote(q, c->ap[i].key);
+			n = addf(t, n, sizeof(t), " %s", q);
+		}
+		n = addf(t, n, sizeof(t), "\n");
+	}
+	if (n >= sizeof(t))
+		return -1;
+	if (same_file(conf_path, t, n))
+		return 0;			/* unchanged: no flash write */
+	snprintf(tmp, sizeof(tmp), "%s.tmp", conf_path);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)) < 0 || write(fd, t, n) != (ssize_t)n ||
+	    fsync(fd)) {
+		warn("networkd: %s: %s\n", tmp, strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		unlink(tmp);
+		return -1;
+	}
+	close(fd);
+	if (rename(tmp, conf_path)) {
+		warn("networkd: %s: %s\n", conf_path, strerror(errno));
+		unlink(tmp);
+		return -1;
+	}
+	say("networkd: %s written\n", conf_path);
+	return 0;
 }
 
 static int urandom(uint8_t *b, size_t n)
@@ -211,15 +568,11 @@ static struct {
 	uint8_t ext_fails[MAX_AP];	/* consecutive SAE / OWE failures that count toward the fallback */
 	int ext;			/* the attempt in progress is SAE or OWE (a failure may fall back) */
 #endif
-#ifdef NETWORKD_OWE
 	uint8_t owe_priv[EC_SCALAR], owe_pub[EC_POINT];
-#endif
-#ifdef NETWORKD_WPA3
 	struct sae sae;
 	int sae_stage;			/* SAE: 0 commit sent, 1 confirm sent, 2 done */
 	int sae_tokens;			/* anti-clogging tokens answered in this attempt */
 	int sae_resent;			/* confirms sent again for a repeated AP commit */
-#endif
 } st;
 
 static struct bss scan_list[64];	/* one buffer for the pick, the roaming check and "scan" */
@@ -321,8 +674,12 @@ static void go(int s, int secs)
 	status_write();
 }
 
+static int no_ip;		/* -n: no address, route or DNS of our own (a second adapter, for tests) */
+
 static void addr_down(void)
 {
+	if (no_ip)
+		return;
 	if (st.dhcp_on)
 		dhcp_stop(&st.dhcp);
 	st.dhcp_on = 0;
@@ -334,6 +691,10 @@ static void addr_up(void)
 {
 	char a[16], m[16], g[16];
 
+	if (no_ip) {
+		say("ip: -n: no address configured\n");
+		return;
+	}
 	if (st.dhcp_on) {			/* never leak the previous DHCP socket */
 		dhcp_stop(&st.dhcp);
 		st.dhcp_on = 0;
@@ -385,18 +746,14 @@ static int bss_akm(int i, const struct ap *a, const struct bss *b)
 		ext = 1;			/* WPA3-only / OWE-only BSS: no fallback, so a failure does not rule SAE / OWE out */
 
 	if (a->enc == ENC_NONE) {
-#ifdef NETWORKD_OWE
 		if (ext && b->rsn_ok && (b->akms & 1u << WPA_AKM_OWE))
 			return WPA_AKM_OWE;
-#endif
 		return b->privacy || only ? -1 : 0;	/* an OWE BSS may set the privacy bit: only the OWE check above takes it */
 	}
 	if (!b->rsn_ok)
 		return -1;			/* security does not match / no suite we know */
-#ifdef NETWORKD_WPA3
 	if (ext && b->mfpc && (b->akms & 1u << WPA_AKM_SAE))
 		return WPA_AKM_SAE;		/* SAE needs PMF */
-#endif
 	return b->akm && !only ? b->akm : -1;
 }
 
@@ -432,12 +789,8 @@ static void ext_fail(int how)
 {
 	int i = st.cur;
 
-#ifdef NETWORKD_OWE
 	explicit_bzero(st.owe_priv, sizeof(st.owe_priv));
-#endif
-#ifdef NETWORKD_WPA3
 	explicit_bzero(&st.sae, sizeof(st.sae));
-#endif
 	if (!st.ext)
 		return;
 	st.ext = 0;
@@ -478,7 +831,6 @@ static const char *akm_label(int akm)
 	return akm ? "WPA2-PSK/CCMP" : "open";
 }
 
-#ifdef NETWORKD_WPA3
 /* an SAE attempt failed: mac80211 and the AP drop the authentication; ext_fail() decides about WPA2-PSK */
 static void sae_abort(int how)
 {
@@ -602,9 +954,7 @@ static void sae_rx(void)
 fail:
 	sae_abort(EXT_COUNT);
 }
-#endif
 
-#ifdef NETWORKD_OWE
 /* OWE: our DH element joins the RSN IE in CONNECT; the AP's comes back in the CONNECT event (RESP_IE) */
 static int owe_start(const struct ap *a)
 {
@@ -618,19 +968,14 @@ static int owe_start(const struct ap *a)
 	return nl_connect(&st.nl, st.ifindex, a->ssid, st.roam_to ? st.bss.bssid : NULL, st.bss.freq, ie, n,
 			  st.wpa.akm, st.wpa.mfp);
 }
-#endif
 
 /* the connect request for the attempt set up in st.wpa / st.bss */
 static int wifi_connect(const struct ap *a)
 {
-#ifdef NETWORKD_WPA3
 	if (st.wpa.akm == WPA_AKM_SAE)
 		return sae_start(a);
-#endif
-#ifdef NETWORKD_OWE
 	if (st.wpa.akm == WPA_AKM_OWE)
 		return owe_start(a);
-#endif
 	return nl_connect(&st.nl, st.ifindex, a->ssid, st.roam_to ? st.bss.bssid : NULL, st.bss.freq, st.wpa.ie,
 			  st.wpa.ie_len, st.wpa.akm, st.wpa.mfp);
 }
@@ -936,7 +1281,7 @@ static void scan_reply(void);
 
 static void nl_rx(void)
 {
-	int status, ev = nl_event(&st.nl, &status);
+	int status, ev = nl_event(&st.nl, st.ifindex, &status);
 
 	switch (ev) {
 	case NL_EV_SCAN_DONE:
@@ -976,7 +1321,6 @@ static void nl_rx(void)
 #endif
 		memcpy(st.bss.bssid, st.nl.bssid, 6);		/* the AP cfg80211 associated with */
 		memcpy(st.wpa.aa, st.nl.bssid, 6);
-#ifdef NETWORKD_OWE
 		if (st.wpa.akm == WPA_AKM_OWE) {
 			uint8_t peer[EC_POINT];
 			int bad = owe_find(st.nl.owe_dh, st.nl.owe_dh_len, peer) ||
@@ -993,7 +1337,6 @@ static void nl_rx(void)
 			go(S_HANDSHAKE, 10);		/* M1 comes from the AP */
 			break;
 		}
-#endif
 		if (st.c.ap[st.cur].enc == ENC_NONE) {
 			event("wifi: associated (open)%s", "");
 			wifi_up();
@@ -1001,7 +1344,6 @@ static void nl_rx(void)
 			go(S_HANDSHAKE, 10);		/* M1 comes from the AP */
 		}
 		break;
-#ifdef NETWORKD_WPA3
 	case NL_EV_AUTH:			/* SAE: the AP's answer to our commit / confirm */
 		if (st.state == S_CONNECT && st.ext && st.wpa.akm == WPA_AKM_SAE)
 			sae_rx();
@@ -1013,7 +1355,6 @@ static void nl_rx(void)
 		say("wifi: association timed out\n");
 		sae_abort(EXT_COUNT);
 		break;
-#endif
 	case NL_EV_DISCONNECT:
 		if (st.state >= S_CONNECT && st.state <= S_UP) {
 			say("wifi: disconnected (reason %d), reconnecting\n", status);
@@ -1076,10 +1417,8 @@ static void tick(void)
 #ifdef WPA_EXT_AKM
 		ext_fail(EXT_COUNT);
 #endif
-#ifdef NETWORKD_WPA3
 		if (st.state == S_CONNECT && st.wpa.akm == WPA_AKM_SAE)
 			nl_deauth(&st.nl, st.ifindex, st.bss.bssid);	/* an authentication may still be pending */
-#endif
 		nl_disconnect(&st.nl, st.ifindex);
 		go(S_WAIT, 3);
 		break;
@@ -1096,20 +1435,40 @@ static void nl_drain(void)		/* nl80211 events queued while Wi-Fi was not in use 
 	int s;
 
 	while (poll(&p, 1, 0) > 0 && (p.revents & POLLIN))
-		nl_event(&st.nl, &s);
+		nl_event(&st.nl, st.ifindex, &s);
 }
 
-/* eth0 with a carrier, else wlan0, else eth0 (waits for a cable); -i: only that one */
+/*
+ * The interface to use.  iface=eth0|wlan0 (or -i): only that one.  iface=auto by prefer=:
+ *   eth   eth0 with a cable, else wlan0, else eth0 (waits for a cable)
+ *   wlan  wlan0 when the adapter is there, else eth0
+ *   none  keep the one in use while it works (eth0: cable; wlan0: connected, or no cable on eth0); else as eth
+ */
 static const char *pick_if(void)
 {
-	int eth = nc_index("eth0") != 0;
+	int eth = nc_index("eth0") != 0, cable = eth && nc_carrier("eth0");
+	const char *wl = NULL;
+
+	if (st.ifn && st.wifi && nc_index(st.ifn))
+		wl = st.ifn;			/* the adapter in use */
+	for (size_t i = 0; !wl && i < sizeof(wl_names) / sizeof(wl_names[0]); i++)
+		if (nc_index(wl_names[i]))
+			wl = wl_names[i];
 
 	if (st.force)
 		return nc_index(st.force) ? st.force : NULL;
-	if (eth && nc_carrier("eth0"))
+	if (st.c.prefer == 2)
+		return wl ? wl : eth ? "eth0" : NULL;
+	if (st.c.prefer == 0 && st.ifn) {
+		if (!strcmp(st.ifn, "eth0") && cable)
+			return "eth0";
+		if (st.wifi && wl == st.ifn && (st.state == S_UP || !cable))
+			return wl;
+	}
+	if (cable)
 		return "eth0";
-	if (nc_index("wlan0"))
-		return "wlan0";
+	if (wl)
+		return wl;
 	return eth ? "eth0" : NULL;
 }
 
@@ -1129,17 +1488,40 @@ static void detach(void)
 	go(S_NONE, 0);
 }
 
+static void pmk_one(struct ap *a)
+{
+	if (a->enc != ENC_NONE && supported(a->enc))
+		wpa_pmk(a->key, (const uint8_t *)a->ssid, strlen(a->ssid), a->pmk);
+}
+
+static void pmk_all(void)
+{
+	for (int i = 0; i < st.c.n_ap; i++)
+		pmk_one(&st.c.ap[i]);
+	st.pmk_ok = 1;
+}
+
+static void iface_apply(void)
+{
+	st.force = st.c.iface[0] ? if_name(st.c.iface) : NULL;
+}
+
 static int attach(const char *ifn)
 {
 	st.ifn = ifn;
 	st.ifindex = nc_index(ifn);
-	st.wifi = !strncmp(ifn, "wlan", 4);
+	{
+		char ph[64];
+
+		snprintf(ph, sizeof(ph), "/sys/class/net/%s/phy80211", ifn);	/* wlanN, wlx..., any name */
+		st.wifi = access(ph, F_OK) == 0;
+	}
 	nc_up(ifn);
 	nc_hwaddr(ifn, st.mac);
 	event("interface: %s", ifn);
 	if (!st.wifi) {
 		if (!st.force && !nc_carrier(ifn))
-			say("%s: no cable; waiting for a cable or wlan0\n", ifn);
+			say("%s: no cable; waiting for a cable or Wi-Fi\n", ifn);
 		go(S_LINK, 0);
 		return 0;
 	}
@@ -1153,15 +1535,8 @@ static int attach(const char *ifn)
 		return -1;
 	}
 	st.nl_ok = 1;
-	if (!st.pmk_ok) {			/* PBKDF2, 4096 x HMAC-SHA1 each: only when Wi-Fi is used */
-		int i;
-
-		for (i = 0; i < st.c.n_ap; i++)
-			if (st.c.ap[i].enc != ENC_NONE && supported(st.c.ap[i].enc))
-				wpa_pmk(st.c.ap[i].key, (const uint8_t *)st.c.ap[i].ssid, strlen(st.c.ap[i].ssid),
-					st.c.ap[i].pmk);
-		st.pmk_ok = 1;
-	}
+	if (!st.pmk_ok)				/* PBKDF2, 4096 x HMAC-SHA1 each: only when Wi-Fi is used */
+		pmk_all();
 	/* an earlier networkd may have left the interface associated (cfg80211 keeps the link when we die): the new
 	 * CONNECT would fail with EALREADY and the old keys/address belong to a handshake nobody tracks - start clean */
 	addr_down();
@@ -1320,7 +1695,7 @@ static void cmd_status(struct ctl_client *k)
 	ctl_line(k, "mode=%s", st.c.dhcp ? "dhcp" : "static");
 	ctl_line(k, "eth0=%s", e < 0 ? "none" : e ? "up" : "down");
 	if (st.pref >= 0)
-		ctl_line(k, "prefer=%d", st.pref + 1);
+		ctl_line(k, "only=%d", st.pref + 1);
 	if (st.wifi && st.state >= S_CONNECT && st.state <= S_UP) {
 		const uint8_t *b = st.bss.bssid;
 		struct sta s;
@@ -1389,7 +1764,7 @@ static void scan_reply(void)
 		if (!(waiting & 1 << i))
 			continue;
 		if (n < 0) {
-			ctl_end(k, "err scan: %s", on ? "no results" : "wlan0 no longer in use");
+			ctl_end(k, "err scan: %s", on ? "no results" : "Wi-Fi no longer in use");
 		} else {
 			scan_lines(k, n);
 			ctl_end(k, "ok scan %d", n);
@@ -1405,7 +1780,7 @@ static void cmd_scan(struct ctl_client *k)
 	int n, i, cached = st.state == S_CONNECT || st.state == S_HANDSHAKE;	/* do not disturb a connect */
 
 	if (!st.ifn || !st.wifi) {
-		ctl_end(k, "err scan: wlan0 not in use");
+		ctl_end(k, "err scan: Wi-Fi not in use");
 		return;
 	}
 	if (!cached && st.state != S_SCAN && !st.roam && !st.scan_until) {	/* else a scan is running already */
@@ -1435,7 +1810,7 @@ static void cmd_connect(struct ctl_client *k, const char *arg)
 	int i = -1;
 
 	if (!st.ifn || !st.wifi) {
-		ctl_end(k, "err connect: wlan0 not in use");
+		ctl_end(k, "err connect: Wi-Fi not in use");
 		return;
 	}
 	if (*arg) {
@@ -1524,8 +1899,98 @@ static void cmd_static(struct ctl_client *k, char *arg)
 	st.c.gw = v[2];
 	st.c.dns[0] = v[3];
 	st.c.dns[1] = v[4];
+	conf_save(&st.c);
 	readdr();
 	ctl_end(k, "ok static");
+}
+
+/* a saved network by number (1..n) or SSID: its index, or -1 */
+static int ap_find(const char *a)
+{
+	long v = parse_num(a);
+
+	if (v >= 1 && v <= st.c.n_ap)
+		return (int)v - 1;
+	for (int j = 0; j < st.c.n_ap; j++)
+		if (!strcmp(st.c.ap[j].ssid, a))
+			return j;
+	return -1;
+}
+
+/* add SSID [PASSPHRASE]: open without one, else WPA2-PSK; a saved SSID gets the new key (its place stays) */
+static void cmd_add(struct ctl_client *k, char *arg)
+{
+	struct ap a;
+	int i;
+
+	memset(&a, 0, sizeof(a));
+	if (arg_take(&arg, a.ssid, sizeof(a.ssid)) || !a.ssid[0] || (*arg && arg_take(&arg, a.key, sizeof(a.key))) || *arg) {
+		ctl_end(k, "err add: usage: add SSID [PASSPHRASE] (quote with \"...\": \\\" \\\\ \\xHH)");
+		return;
+	}
+	a.enc = a.key[0] ? ENC_WPA2_AES : ENC_NONE;
+	if (a.key[0] && (strlen(a.key) < 8 || strlen(a.key) > 63)) {
+		ctl_end(k, "err add: the passphrase has 8..63 characters");
+		return;
+	}
+	for (i = 0; i < st.c.n_ap && strcmp(st.c.ap[i].ssid, a.ssid); i++)
+		;
+	if (i == MAX_AP) {
+		ctl_end(k, "err add: %d networks saved already (forget one)", MAX_AP);
+		return;
+	}
+	if (st.pmk_ok)
+		pmk_one(&a);			/* else the first Wi-Fi attach computes them all */
+	st.c.ap[i] = a;
+	if (i == st.c.n_ap)
+		st.c.n_ap++;
+	conf_save(&st.c);
+	say("control: add network %d\n", i + 1);
+	if (st.wifi && st.state != S_UP && !st.held)
+		restart();			/* try it now */
+	ctl_end(k, "ok add %d", i + 1);
+}
+
+static void cmd_forget(struct ctl_client *k, const char *arg)
+{
+	int i = *arg ? ap_find(arg) : -1, cur = st.wifi && st.state >= S_CONNECT && st.state <= S_UP && st.cur == i;
+
+	if (i < 0) {
+		ctl_end(k, "err forget: no such saved network (see list)");
+		return;
+	}
+	memmove(&st.c.ap[i], &st.c.ap[i + 1], sizeof(st.c.ap[0]) * (size_t)(st.c.n_ap - i - 1));
+	st.c.n_ap--;
+	memset(&st.c.ap[st.c.n_ap], 0, sizeof(st.c.ap[0]));
+	st.pref = -1;
+	conf_save(&st.c);
+	say("control: forget network %d\n", i + 1);
+	if (cur)
+		restart();
+	ctl_end(k, "ok forget %d", i + 1);
+}
+
+/* networkd.conf again (edited by hand): everything applied, the link started over */
+static void cmd_reload(struct ctl_client *k)
+{
+	struct cfg c;
+	int r = conf_load(&c);
+
+	if (r) {
+		ctl_end(k, "err reload: %s: %s", conf_path, r == -1 ? "no such file" : strerror(errno));
+		return;
+	}
+	st.c = c;
+	st.pref = -1;
+	st.pmk_ok = 0;
+	if (st.wifi)
+		pmk_all();
+	iface_apply();
+	st.retry_at = 0;
+	say("control: reload\n");
+	print_cfg(&st.c);
+	restart();
+	ctl_end(k, "ok reload");
 }
 
 void ctl_command(struct ctl_client *k, char *line)
@@ -1534,7 +1999,8 @@ void ctl_command(struct ctl_client *k, char *line)
 	int i;
 
 	if (*arg && (!strcmp(w, "status") || !strcmp(w, "scan") || !strcmp(w, "list") || !strcmp(w, "reconnect") ||
-		     !strcmp(w, "disconnect") || !strcmp(w, "dhcp") || !strcmp(w, "help"))) {
+		     !strcmp(w, "disconnect") || !strcmp(w, "dhcp") || !strcmp(w, "version") || !strcmp(w, "help") || !strcmp(w, "reload") ||
+		     !strcmp(w, "quit"))) {
 		ctl_end(k, "err %s: no arguments", w);
 	} else if (!strcmp(w, "status")) {
 		cmd_status(k);
@@ -1562,30 +2028,51 @@ void ctl_command(struct ctl_client *k, char *line)
 	} else if (!strcmp(w, "dhcp")) {
 		say("control: dhcp\n");
 		st.c.dhcp = 1;
+		conf_save(&st.c);
 		readdr();
 		ctl_end(k, "ok dhcp");
 	} else if (!strcmp(w, "static")) {
 		cmd_static(k, arg);
 	} else if (!strcmp(w, "iface")) {
-		if (!strcmp(arg, "auto"))
-			st.force = NULL;
-		else if (!strcmp(arg, "eth0"))
-			st.force = "eth0";
-		else if (!strcmp(arg, "wlan0"))
-			st.force = "wlan0";
-		else {
-			ctl_end(k, "err iface: auto, eth0 or wlan0");
+		if (strcmp(arg, "auto") && !if_name(arg)) {
+			ctl_end(k, "err iface: auto, eth0 or wlan0..wlan9");
 			return;
 		}
+		snprintf(st.c.iface, sizeof(st.c.iface), "%s", strcmp(arg, "auto") ? arg : "");
+		iface_apply();
+		conf_save(&st.c);
 		say("control: iface %s\n", st.force ? st.force : "auto");
 		st.retry_at = 0;		/* hotplug() switches in this loop pass */
 		ctl_end(k, "ok iface %s", st.force ? st.force : "auto");
+	} else if (!strcmp(w, "prefer")) {
+		int v = !strcmp(arg, "eth") ? 1 : !strcmp(arg, "wlan") ? 2 : !strcmp(arg, "none") ? 0 : -1;
+
+		if (v < 0) {
+			ctl_end(k, "err prefer: eth, wlan or none");
+			return;
+		}
+		st.c.prefer = v;
+		conf_save(&st.c);
+		say("control: prefer %s\n", arg);
+		st.retry_at = 0;		/* hotplug() switches in this loop pass */
+		ctl_end(k, "ok prefer %s", arg);
+	} else if (!strcmp(w, "add")) {
+		cmd_add(k, arg);
+	} else if (!strcmp(w, "forget")) {
+		cmd_forget(k, arg);
+	} else if (!strcmp(w, "reload")) {
+		cmd_reload(k);
 	} else if (!strcmp(w, "events") && (!*arg || !strcmp(arg, "on") || !strcmp(arg, "off"))) {
 		k->events = strcmp(arg, "off") != 0;
 		ctl_end(k, k->events ? "ok stream events" : "ok events off");
+	} else if (!strcmp(w, "version")) {
+		ctl_end(k, "ok networkd protocol " NETD_VERSION);
 	} else if (!strcmp(w, "help")) {
-		ctl_end(k, "ok status scan list connect [N|SSID] join SSID PASSPHRASE reconnect disconnect dhcp static IP MASK GW DNS [DNS2] "
-			"iface auto|eth0|wlan0 events [on|off]");
+		ctl_end(k, "ok status scan list connect [N|SSID] reconnect disconnect dhcp static IP MASK GW DNS [DNS2] "
+			"iface auto|eth0|wlanN prefer eth|wlan|none add SSID [PASSPHRASE] join SSID PASSPHRASE forget N|SSID reload events [on|off] version quit");
+	} else if (!strcmp(w, "quit")) {
+		ctl_end(k, "ok bye");
+		ctl_drop(k);
 	} else {
 		ctl_end(k, "err unknown command: %s (see help)", w);
 	}
@@ -1637,6 +2124,7 @@ int main(int argc, char **argv)
 	const char *file = "/dev/mtd7";
 	long off = 0xF0000;
 	int print_only = 0, i, rtnl;
+	const char *sock = NETD_SOCK;
 
 #ifdef NETWORKD_TEST
 	for (i = 1; i < argc; i++) {		/* -f FILE -o OFFSET -i IF -p -s (separate words) */
@@ -1652,8 +2140,14 @@ int main(int argc, char **argv)
 			st.force = argv[++i];
 		else if (!strcmp(a, "-o") && v && (off = parse_num(v)) >= 0)
 			i++;
+		else if (!strcmp(a, "-c") && v)
+			conf_path = argv[++i];
+		else if (!strcmp(a, "-S") && v)
+			sock = argv[++i];
+		else if (!strcmp(a, "-n"))
+			no_ip = 1;
 		else {
-			warn("usage: networkd [-f FILE] [-o OFFSET] [-i IF] [-p] [-s]\n");
+			warn("usage: networkd [-c CONF] [-S SOCKET] [-n] [-f FILE] [-o OFFSET] [-i IF] [-p] [-s]\n");
 			return 2;
 		}
 	}
@@ -1665,8 +2159,25 @@ int main(int argc, char **argv)
 	}
 #endif
 	signal(SIGPIPE, SIG_IGN);
-	if (load(file, off, &st.c))
-		return 1;
+	i = conf_load(&st.c);
+	if (i == -2)
+		warn("networkd: %s: %s: the flash settings, not saved\n", conf_path, strerror(errno));
+	if (i) {				/* none (first start): imported from the flash settings, once */
+		if (load(file, off, &st.c)) {
+			memset(&st.c, 0, sizeof(st.c));
+			st.c.dhcp = 1;
+		}
+		import_fix(&st.c);
+		if (i == -1 && !print_only && !conf_save(&st.c))
+			say("networkd: %s: imported from %s\n", conf_path, file);
+	}
+	{
+		const char *forced = st.force;	/* -i wins over iface= */
+
+		iface_apply();
+		if (forced)
+			st.force = forced;
+	}
 	print_cfg(&st.c);
 	if (print_only)
 		return 0;
@@ -1678,17 +2189,17 @@ int main(int argc, char **argv)
 	st.state = S_NONE;
 	hotplug();
 	if (!st.ifn)
-		say("waiting for %s\n", st.force ? st.force : "eth0 or wlan0");
+		say("waiting for %s\n", st.force ? st.force : "eth0 or a Wi-Fi adapter");
 	for (;;) {
 		struct pollfd p[5 + CTL_MAX];
 		int n = 0, to = 1000, nfix, acc = 0;
 
 		if (st.ctl < 0 && mono() >= st.ctl_retry) {	/* not fatal: the network comes up without it */
-			if ((st.ctl = ctl_open(NETD_SOCK)) < 0) {
-				warn("networkd: control socket %s: %s (retry in 10 s)\n", NETD_SOCK, strerror(errno));
+			if ((st.ctl = ctl_open(sock)) < 0) {
+				warn("networkd: control socket %s: %s (retry in 10 s)\n", sock, strerror(errno));
 				st.ctl_retry = mono() + 10;
 			} else {
-				say("control: %s\n", NETD_SOCK);
+				say("control: %s\n", sock);
 			}
 		}
 		if (st.ctl >= 0) {

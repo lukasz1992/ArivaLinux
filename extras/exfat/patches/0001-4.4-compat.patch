@@ -1,0 +1,1661 @@
+diff a/balloc.c b/balloc.c
+--- a/balloc.c
++++ b/balloc.c
+@@ -318,6 +318,7 @@
+ 	return 0;
+ }
+ 
++#ifndef EXFAT_SDK	/* no ioctls */
+ int exfat_trim_fs(struct inode *inode, struct fstrim_range *range)
+ {
+ 	unsigned int trim_begin, trim_end, count, next_free_clu;
+@@ -404,3 +405,4 @@
+ 
+ 	return err;
+ }
++#endif
+diff a/compat/bh-io.c b/compat/bh-io.c
+--- a/compat/bh-io.c
++++ b/compat/bh-io.c
+@@ -0,0 +1,374 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * bh-io.c - file data I/O for the ALiLinux SDK kernel (4.4): what iomap.c and the iomap parts of inode.c and file.c
++ * do upstream, done with buffer_heads and mpage.
++ *
++ *  - Clusters: exfat_sdk_buffered_write() allocates what the whole write needs before the first page is copied (as
++ *    upstream maps the whole range), so no get_block function here ever allocates.
++ *  - valid_size: what lies at or beyond it reads as zero.  Blocks beyond it are holes for reads and "new" for writes
++ *    (the parts the write does not cover are zeroed in the page).  The page with the block that straddles valid_size,
++ *    when that is below the file size, is read synchronously and its tail zeroed.  When valid_size is the file size,
++ *    the tail lies beyond the end of the file: writeback zeroes it on disk, exfat_pagecache_isize_extended() in the
++ *    page when the file grows.
++ *  - valid_size moves in ->write_end with the page locked, so a reader never needs the inode lock.
++ *  - Direct I/O: reads below valid_size and writes that only replace valid data; everything else goes through the
++ *    page cache.
++ *  - No SEEK_HOLE/SEEK_DATA, no swap files, no writable shared mmap.
++ */
++
++#include <linux/mpage.h>
++#include <linux/pagevec.h>
++#include <linux/writeback.h>
++#include <linux/backing-dev.h>
++#include <linux/iomap.h>
++
++#include "exfat_raw.h"
++#include "exfat_fs.h"
++
++/* Map the block @iblock and what follows it on disk, up to the byte @limit (a multiple of the block size). */
++static int exfat_bh_map(struct inode *inode, sector_t iblock, struct buffer_head *bh, loff_t limit)
++{
++	struct exfat_sb_info *sbi = EXFAT_SB(inode->i_sb);
++	loff_t ofs = (loff_t)iblock << inode->i_blkbits;
++	loff_t len = min_t(loff_t, bh->b_size, limit - ofs);
++	unsigned int first = exfat_bytes_to_cluster(sbi, ofs);
++	unsigned int count = exfat_bytes_to_cluster_round_up(sbi, ofs + len) - first;
++	unsigned int clu;
++	int err;
++
++	mutex_lock(&sbi->s_lock);
++	err = exfat_map_cluster(inode, first, &clu, &count, 0, NULL);
++	mutex_unlock(&sbi->s_lock);
++	if (err)
++		return err;
++	if (clu == EXFAT_EOF_CLUSTER || !count)
++		return -EIO;
++
++	map_bh(bh, inode->i_sb, exfat_bytes_to_block(inode->i_sb,
++			exfat_cluster_to_phys_bytes(sbi, clu) + exfat_cluster_offset(sbi, ofs)));
++	bh->b_size = min_t(loff_t, len, exfat_cluster_to_bytes(sbi, count) - exfat_cluster_offset(sbi, ofs));
++	return 0;
++}
++
++/* ->get_block for reads: nothing at or beyond valid_size is mapped. */
++static int exfat_get_block_read(struct inode *inode, sector_t iblock, struct buffer_head *bh, int create)
++{
++	loff_t limit = min(exfat_get_valid_size(EXFAT_I(inode)), i_size_read(inode));
++
++	limit = round_up(limit, i_blocksize(inode));
++	if (((loff_t)iblock << inode->i_blkbits) >= limit)
++		return 0;
++	return exfat_bh_map(inode, iblock, bh, limit);
++}
++
++/* ->get_block for writeback: the clusters of a dirty page are always allocated. */
++static int exfat_get_block_wb(struct inode *inode, sector_t iblock, struct buffer_head *bh, int create)
++{
++	loff_t limit = exfat_ondisk_size(inode);
++
++	if (((loff_t)iblock << inode->i_blkbits) >= limit)
++		return -EIO;
++	return exfat_bh_map(inode, iblock, bh, limit);
++}
++
++/* ->get_block for ->write_begin: a block without valid data is new, it must not be read. */
++static int exfat_get_block_write(struct inode *inode, sector_t iblock, struct buffer_head *bh, int create)
++{
++	int err = exfat_get_block_wb(inode, iblock, bh, create);
++
++	if (!err && ((loff_t)iblock << inode->i_blkbits) >= exfat_get_valid_size(EXFAT_I(inode)))
++		set_buffer_new(bh);
++	return err;
++}
++
++/* ------------------------------------------------------------------ reads */
++
++/* Does the page @index hold a block that is valid only in part, inside the file? */
++static bool exfat_page_straddles(struct inode *inode, pgoff_t index)
++{
++	loff_t valid = exfat_get_valid_size(EXFAT_I(inode));
++
++	return valid < i_size_read(inode) && (valid & (i_blocksize(inode) - 1)) &&
++		index == valid >> PAGE_SHIFT;
++}
++
++/* Bring the locked page that holds the end of the valid data up to date, zero beyond it.  The page stays locked. */
++static int exfat_fill_straddling_page(struct inode *inode, struct page *page)
++{
++	unsigned int bs = i_blocksize(inode);
++	struct buffer_head *bh, *head, *arr[MAX_BUF_PER_PAGE];
++	loff_t pos = page_offset(page);
++	loff_t valid = exfat_get_valid_size(EXFAT_I(inode));
++	sector_t iblock = pos >> inode->i_blkbits;
++	int nr = 0, i, err = 0;
++
++	if (!page_has_buffers(page))
++		create_empty_buffers(page, bs, 0);
++	bh = head = page_buffers(page);
++	do {
++		if (buffer_uptodate(bh))
++			continue;
++		if (pos >= valid) {
++			zero_user(page, bh_offset(bh), bs);
++			set_buffer_uptodate(bh);
++			continue;
++		}
++		if (!buffer_mapped(bh)) {
++			bh->b_size = bs;
++			err = exfat_bh_map(inode, iblock, bh, round_up(valid, bs));
++			if (err)
++				break;
++		}
++		arr[nr++] = bh;
++	} while (pos += bs, iblock++, (bh = bh->b_this_page) != head);
++
++	for (i = 0; i < nr; i++) {
++		lock_buffer(arr[i]);
++		if (buffer_uptodate(arr[i])) {
++			unlock_buffer(arr[i]);
++			continue;
++		}
++		get_bh(arr[i]);
++		arr[i]->b_end_io = end_buffer_read_sync;
++		submit_bh(READ, arr[i]);
++	}
++	for (i = 0; i < nr; i++) {
++		wait_on_buffer(arr[i]);
++		if (!buffer_uptodate(arr[i]))
++			err = -EIO;
++	}
++	if (err)
++		return err;
++	zero_user_segment(page, valid & (PAGE_SIZE - 1), PAGE_SIZE);
++	SetPageUptodate(page);
++	return 0;
++}
++
++static int exfat_sdk_readpage(struct file *file, struct page *page)
++{
++	struct inode *inode = page->mapping->host;
++	int err;
++
++	if (!exfat_page_straddles(inode, page->index))
++		return mpage_readpage(page, exfat_get_block_read);
++	err = exfat_fill_straddling_page(inode, page);
++	if (err)
++		SetPageError(page);
++	unlock_page(page);
++	return err;
++}
++
++static int exfat_sdk_readpages(struct file *file, struct address_space *mapping, struct list_head *pages,
++			       unsigned int nr_pages)
++{
++	struct page *page;
++
++	/* leave a range with the straddling page to ->readpage */
++	list_for_each_entry(page, pages, lru)
++		if (exfat_page_straddles(mapping->host, page->index))
++			return 0;
++	return mpage_readpages(mapping, pages, nr_pages, exfat_get_block_read);
++}
++
++/* ------------------------------------------------------------------ writeback */
++
++static int exfat_sdk_writepage(struct page *page, struct writeback_control *wbc)
++{
++	return block_write_full_page(page, exfat_get_block_wb, wbc);
++}
++
++static int exfat_sdk_writepages(struct address_space *mapping, struct writeback_control *wbc)
++{
++	return mpage_writepages(mapping, wbc, exfat_get_block_wb);
++}
++
++/* ------------------------------------------------------------------ buffered writes */
++
++static int exfat_sdk_write_begin(struct file *file, struct address_space *mapping, loff_t pos, unsigned int len,
++				 unsigned int flags, struct page **pagep, void **fsdata)
++{
++	struct inode *inode = mapping->host;
++	struct page *page;
++	int err = 0;
++
++	page = grab_cache_page_write_begin(mapping, pos >> PAGE_SHIFT, flags);
++	if (!page)
++		return -ENOMEM;
++	if (!PageUptodate(page) && len < PAGE_SIZE && exfat_page_straddles(inode, page->index))
++		err = exfat_fill_straddling_page(inode, page);
++	if (!err)
++		err = __block_write_begin(page, pos, len, exfat_get_block_write);
++	if (err) {
++		unlock_page(page);
++		put_page(page);
++		return err;
++	}
++	*pagep = page;
++	return 0;
++}
++
++static int exfat_sdk_write_end(struct file *file, struct address_space *mapping, loff_t pos, unsigned int len,
++			       unsigned int copied, struct page *page, void *fsdata)
++{
++	struct inode *inode = mapping->host;
++	struct exfat_inode_info *ei = EXFAT_I(inode);
++	bool dirtied = false;
++	loff_t end;
++
++	copied = block_write_end(file, mapping, pos, len, copied, page, fsdata);
++	if (copied) {
++		end = pos + copied;
++		dirtied = exfat_advance_valid_size(ei, end);
++		/* the rest of the last block is zero and dirty as well */
++		exfat_advance_zeroed_size(ei, dirtied ? round_up(end, i_blocksize(inode)) : end);
++		if (end > i_size_read(inode)) {
++			i_size_write(inode, end);
++			dirtied = true;
++		}
++	}
++	unlock_page(page);
++	put_page(page);
++	if (dirtied)
++		mark_inode_dirty(inode);
++	return copied;
++}
++
++/* Allocate the clusters up to the byte @end, or as many as there are.  Return the allocated size or -errno. */
++static loff_t exfat_alloc_range(struct inode *inode, loff_t end)
++{
++	struct exfat_sb_info *sbi = EXFAT_SB(inode->i_sb);
++	unsigned int want = exfat_bytes_to_cluster_round_up(sbi, end);
++	unsigned int have, count, avail, clu;
++	int err = 0;
++
++	mutex_lock(&sbi->s_lock);
++	while ((have = exfat_bytes_to_cluster(sbi, exfat_ondisk_size(inode))) < want) {
++		avail = EXFAT_DATA_CLUSTER_COUNT(sbi) - sbi->used_clusters;
++		count = min(want - have, avail);
++		if (!count)
++			break;
++		err = exfat_map_cluster(inode, have, &clu, &count, 1, NULL);
++		if (err)
++			break;
++	}
++	mutex_unlock(&sbi->s_lock);
++	if (err && err != -ENOSPC)
++		return err;
++	return exfat_cluster_to_bytes(sbi, have);
++}
++
++/* iomap_file_buffered_write() */
++ssize_t exfat_sdk_buffered_write(struct kiocb *iocb, struct iov_iter *from)
++{
++	struct file *file = iocb->ki_filp;
++	struct inode *inode = file_inode(file);
++	loff_t pos = iocb->ki_pos;
++	loff_t size = exfat_alloc_range(inode, pos + iov_iter_count(from));
++	ssize_t written;
++
++	if (size < 0)
++		return size;
++	if (size <= pos)
++		return -ENOSPC;
++	iov_iter_truncate(from, size - pos);
++
++	current->backing_dev_info = inode_to_bdi(inode);
++	written = generic_perform_write(file, from, pos);
++	current->backing_dev_info = NULL;
++	if (written > 0)
++		iocb->ki_pos = pos + written;
++	return written;
++}
++
++/* ------------------------------------------------------------------ direct I/O */
++
++/* 0: the caller goes on with buffered I/O */
++static ssize_t exfat_sdk_direct_IO(struct kiocb *iocb, struct iov_iter *iter, loff_t offset)
++{
++	struct inode *inode = file_inode(iocb->ki_filp);
++	loff_t valid = exfat_get_valid_size(EXFAT_I(inode));
++
++	if (iov_iter_rw(iter) == WRITE)
++		return blockdev_direct_IO(iocb, inode, iter, offset, exfat_get_block_wb);
++
++	if (valid < i_size_read(inode) && offset + iov_iter_count(iter) > round_down(valid, i_blocksize(inode)))
++		return 0;
++	return blockdev_direct_IO(iocb, inode, iter, offset, exfat_get_block_read);
++}
++
++/* iomap_dio_rw() for writes */
++ssize_t exfat_sdk_dio_write(struct kiocb *iocb, struct iov_iter *from)
++{
++	if (iocb->ki_pos + iov_iter_count(from) > exfat_get_valid_size(EXFAT_I(file_inode(iocb->ki_filp))))
++		return 0;
++	return generic_file_direct_write(iocb, from, iocb->ki_pos);
++}
++
++static sector_t exfat_sdk_bmap(struct address_space *mapping, sector_t block)
++{
++	return generic_block_bmap(mapping, block, exfat_get_block_read);
++}
++
++const struct address_space_operations exfat_sdk_aops = {
++	.readpage		= exfat_sdk_readpage,
++	.readpages		= exfat_sdk_readpages,
++	.writepage		= exfat_sdk_writepage,
++	.writepages		= exfat_sdk_writepages,
++	.write_begin		= exfat_sdk_write_begin,
++	.write_end		= exfat_sdk_write_end,
++	.direct_IO		= exfat_sdk_direct_IO,
++	.bmap			= exfat_sdk_bmap,
++	.is_partially_uptodate	= block_is_partially_uptodate,
++	.error_remove_page	= generic_error_remove_page,
++};
++
++/* ------------------------------------------------------------------ fs/buffer.c of 4.10 */
++
++/*
++ * Drop the dirty state of the buffers that the block device's own page cache holds for the blocks [@block,
++ * @block + @len): they were metadata once and now belong to file data.  (4.4 has only unmap_underlying_metadata()
++ * for one block.)
++ */
++void clean_bdev_aliases(struct block_device *bdev, sector_t block, sector_t len)
++{
++	struct inode *bd_inode = bdev->bd_inode;
++	struct address_space *mapping = bd_inode->i_mapping;
++	unsigned int shift = PAGE_SHIFT - bd_inode->i_blkbits;
++	pgoff_t index = block >> shift;
++	pgoff_t end = (block + len - 1) >> shift;
++	struct buffer_head *bh, *head;
++	struct pagevec pvec;
++	int i;
++
++	pagevec_init(&pvec, 0);
++	while (index <= end && pagevec_lookup(&pvec, mapping, index,
++					      min(end - index, (pgoff_t)PAGEVEC_SIZE - 1) + 1)) {
++		for (i = 0; i < pagevec_count(&pvec); i++) {
++			struct page *page = pvec.pages[i];
++
++			index = page->index;
++			if (index > end)
++				break;
++			if (!page_has_buffers(page))
++				continue;
++			lock_page(page);
++			/* checked again under the lock that pins the buffers */
++			if (page_has_buffers(page)) {
++				bh = head = page_buffers(page);
++				do {
++					if (!buffer_mapped(bh) || bh->b_blocknr < block)
++						continue;
++					if (bh->b_blocknr >= block + len)
++						break;
++					clear_buffer_dirty(bh);
++					wait_on_buffer(bh);
++					clear_buffer_req(bh);
++				} while ((bh = bh->b_this_page) != head);
++			}
++			unlock_page(page);
++		}
++		pagevec_release(&pvec);
++		cond_resched();
++		index++;
++	}
++}
+diff a/compat/compat.h b/compat/compat.h
+--- a/compat/compat.h
++++ b/compat/compat.h
+@@ -0,0 +1,398 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * compat.h - what upstream fs/exfat (Linux 7.3.10) uses that the ALiLinux SDK kernel (CIP 4.4, MIPS32, no MMU)
++ * does not have.  Included in front of every source file (Makefile: -include), so the upstream sources keep
++ * their code; changes of VFS callback signatures and the parts that are left out are made in the sources, marked
++ * with EXFAT_SDK.
++ *
++ * Folios: 4.4 has none.  A folio here is always one page: "folio" is #defined to "page", so struct folio *
++ * becomes struct page *, and the folio_*() helpers below work on pages.
++ */
++#ifndef _EXFAT_SDK_COMPAT_H
++#define _EXFAT_SDK_COMPAT_H
++
++#define EXFAT_SDK	1
++
++#include <linux/version.h>
++#include <linux/kernel.h>
++#include <linux/types.h>
++#include <linux/bug.h>
++#include <linux/err.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/mm.h>
++#include <linux/highmem.h>
++#include <linux/pagemap.h>
++#include <linux/fs.h>
++#include <linux/buffer_head.h>
++#include <linux/bio.h>
++#include <linux/blkdev.h>
++#include <linux/uio.h>
++#include <linux/sched.h>
++#include <linux/rwsem.h>
++#include <linux/time64.h>
++#include <linux/log2.h>
++#include <linux/writeback.h>
++
++/* ------------------------------------------------------------------ compiler, types */
++#ifndef fallthrough
++#define fallthrough	__attribute__((__fallthrough__))
++#endif
++#ifndef __counted_by
++#define __counted_by(m)
++#endif
++#ifndef __nonstring
++#define __nonstring
++#endif
++#define static_assert(expr, ...)	_Static_assert(expr, #expr)
++#define DECLARE_FLEX_ARRAY(T, name)	struct { struct { } __empty_##name; T name[]; }
++#define sizeof_field(t, f)	(sizeof(((t *)0)->f))
++#define ALIGN_DOWN(x, a)	__ALIGN_KERNEL((x) - ((a) - 1), (a))
++#define u64_to_user_ptr(x)	((void __user *)(uintptr_t)(x))
++#define str_plural(n)		((n) == 1 ? "" : "s")
++#define str_yes_no(v)		((v) ? "yes" : "no")
++#define str_enabled_disabled(v)	((v) ? "enabled" : "disabled")
++typedef unsigned int blk_opf_t;
++typedef int blk_status_t;
++typedef unsigned int vm_fault_t;
++struct mnt_idmap;				/* no idmapped mounts: always NULL */
++struct file_kattr;				/* only in prototypes of left out code */
++struct vm_area_desc;
++#define nop_mnt_idmap		(*(struct mnt_idmap *)NULL)
++#ifndef SECTOR_SHIFT
++#define SECTOR_SHIFT		9
++#endif
++#ifndef SECTOR_SIZE
++#define SECTOR_SIZE		(1 << SECTOR_SHIFT)
++#endif
++
++#include <linux/overflow.h>
++/* the 4.4 (CIP) helpers insist on one type; upstream ones take mixed types, as the builtins do */
++#undef check_add_overflow
++#undef check_sub_overflow
++#undef check_mul_overflow
++#define check_add_overflow(a, b, d)	__builtin_add_overflow(a, b, d)
++#define check_sub_overflow(a, b, d)	__builtin_sub_overflow(a, b, d)
++#define check_mul_overflow(a, b, d)	__builtin_mul_overflow(a, b, d)
++#ifndef struct_size
++#define struct_size(p, member, count)	(sizeof(*(p)) + sizeof((p)->member[0]) * (count))
++#endif
++#ifndef size_add
++#define size_add(a, b)		((a) + (b))
++#endif
++#ifndef array_size
++#define array_size(a, b)	((a) * (b))
++#endif
++
++/* ------------------------------------------------------------------ memory */
++/* no MMU: vmalloc() is a contiguous allocation anyway, so kvmalloc() is kmalloc() */
++#define kvmalloc(size, gfp)		kmalloc(size, gfp)
++#define kvzalloc(size, gfp)		kzalloc(size, gfp)
++#define kvcalloc(n, size, gfp)		kcalloc(n, size, gfp)
++#define kvmalloc_array(n, size, gfp)	kmalloc_array(n, size, gfp)
++#define kvfree(p)			kfree(p)
++static inline void *kvrealloc(const void *p, size_t size, gfp_t gfp)
++{
++	return krealloc(p, size, gfp);
++}
++static inline void *kmemdup_array(const void *src, size_t count, size_t size, gfp_t gfp)
++{
++	return kmemdup(src, count * size, gfp);
++}
++#define __compat_gfp(...)	((0 __VA_OPT__(| (__VA_ARGS__))) ?: GFP_KERNEL)
++#define kmalloc_obj(T, ...)	((typeof(T) *)kmalloc(sizeof(T), __compat_gfp(__VA_ARGS__)))
++#define kzalloc_obj(T, ...)	((typeof(T) *)kzalloc(sizeof(T), __compat_gfp(__VA_ARGS__)))
++#define kmalloc_objs(T, n, ...)	((typeof(T) *)kmalloc_array(n, sizeof(T), __compat_gfp(__VA_ARGS__)))
++#define kzalloc_objs(T, n, ...)	((typeof(T) *)kcalloc(n, sizeof(T), __compat_gfp(__VA_ARGS__)))
++#define kvmalloc_objs		kmalloc_objs
++#define kvzalloc_objs		kzalloc_objs
++#define memalloc_nofs_save()		0
++#define memalloc_nofs_restore(f)	do { (void)(f); } while (0)
++#define kmap_local_page(p)		page_address(p)
++#define kunmap_local(a)			do { (void)(a); } while (0)
++static inline void memcpy_from_page(char *to, struct page *page, size_t offset, size_t len)
++{
++	memcpy(to, page_address(page) + offset, len);
++}
++static inline void memcpy_to_page(struct page *page, size_t offset, const char *from, size_t len)
++{
++	memcpy(page_address(page) + offset, from, len);
++	flush_dcache_page(page);
++}
++static inline void memzero_page(struct page *page, size_t offset, size_t len)
++{
++	memset(page_address(page) + offset, 0, len);
++	flush_dcache_page(page);
++}
++
++/* ------------------------------------------------------------------ folios = pages */
++#define folio			page
++#define folio_page(f, n)	(f)
++#define page_folio(p)		(p)
++#define folio_lock(f)		lock_page(f)
++#define folio_trylock(f)	trylock_page(f)
++#define folio_unlock(f)		unlock_page(f)
++#define folio_get(f)		get_page(f)
++#define folio_put(f)		put_page(f)
++#define folio_size(f)		((size_t)PAGE_SIZE)
++#define folio_shift(f)		PAGE_SHIFT
++#define folio_nr_pages(f)	1
++#define folio_pos(f)		((loff_t)(f)->index << PAGE_SHIFT)
++#define folio_next_index(f)	((f)->index + 1)
++#define folio_address(f)	page_address(f)
++#define folio_test_uptodate(f)	PageUptodate(f)
++#define folio_mark_uptodate(f)	SetPageUptodate(f)
++#define folio_clear_uptodate(f)	ClearPageUptodate(f)
++#define folio_test_dirty(f)	PageDirty(f)
++#define folio_mark_dirty(f)	set_page_dirty(f)
++#define folio_test_locked(f)	PageLocked(f)
++#define folio_test_writeback(f)	PageWriteback(f)
++#define folio_wait_writeback(f)	wait_on_page_writeback(f)
++#define folio_start_writeback(f)	set_page_writeback(f)
++#define folio_end_writeback(f)	end_page_writeback(f)
++#define folio_clear_dirty_for_io(f)	clear_page_dirty_for_io(f)
++#define folio_mark_accessed(f)	mark_page_accessed(f)
++#define folio_buffers(f)	(page_has_buffers(f) ? page_buffers(f) : NULL)
++#define folio_mapping(f)	page_mapping(f)
++#define flush_dcache_folio(f)	flush_dcache_page(f)
++#define offset_in_folio(f, p)	((size_t)(p) & (PAGE_SIZE - 1))
++#define folio_zero_segment(f, s, e)	zero_user_segment(f, s, e)
++#define folio_zero_segments(f, s1, e1, s2, e2)	zero_user_segments(f, s1, e1, s2, e2)
++#define folio_zero_range(f, s, l)	zero_user(f, s, l)
++#define kmap_local_folio(f, off)	(page_address(f) + (off))
++#define folio_alloc(gfp, order)	alloc_pages(gfp, order)
++#define memcpy_to_folio(f, off, from, len)	memcpy_to_page(f, off, from, len)
++#define memcpy_from_folio(to, f, off, len)	memcpy_from_page(to, f, off, len)
++#define folio_fill_tail(f, off, from, len)	do {					\
++	memcpy_to_page(f, off, from, len);						\
++	memzero_page(f, (off) + (len), PAGE_SIZE - (off) - (len));			\
++} while (0)
++
++/* page cache lookups: the folio calls return ERR_PTR() where the page calls return NULL */
++#ifndef FGP_STABLE
++#define FGP_STABLE		0
++#endif
++#define FGP_WRITEBEGIN		(FGP_LOCK | FGP_WRITE | FGP_CREAT | FGP_STABLE)
++static inline struct page *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
++					       int fgp, gfp_t gfp)
++{
++	struct page *page = pagecache_get_page(mapping, index, fgp, gfp);
++
++	return page ? page : ERR_PTR((fgp & FGP_CREAT) ? -ENOMEM : -ENOENT);
++}
++#define filemap_get_folio(m, i)		__filemap_get_folio(m, i, 0, 0)
++#define filemap_lock_folio(m, i)	__filemap_get_folio(m, i, FGP_LOCK, 0)
++#define read_mapping_folio(m, i, f)	read_mapping_page(m, i, f)
++#define filemap_grab_folio(m, i)	__filemap_get_folio(m, i, FGP_LOCK | FGP_ACCESSED | FGP_CREAT, \
++							    mapping_gfp_mask(m))
++
++/* invalidate_lock (5.15): no shared mmap writes and no page faults on a no-MMU box, i_rwsem covers the rest */
++#define filemap_invalidate_lock(m)		do { (void)(m); } while (0)
++#define filemap_invalidate_unlock(m)		do { (void)(m); } while (0)
++#define filemap_invalidate_lock_shared(m)	do { (void)(m); } while (0)
++#define filemap_invalidate_unlock_shared(m)	do { (void)(m); } while (0)
++#define lockdep_assert_held_write(l)		do { } while (0)
++#define lockdep_assert_held_read(l)		do { } while (0)
++#define lockdep_assert_not_held(l)		do { } while (0)
++
++/* ------------------------------------------------------------------ block I/O (4.4: bi_rw + submit_bio(rw, bio)) */
++#define REQ_OP_READ		0
++#define REQ_OP_WRITE		REQ_WRITE
++#define REQ_OP_MASK		REQ_WRITE
++#define REQ_PREFLUSH		REQ_FLUSH
++#define REQ_IDLE		0
++#define BLK_STS_OK		0
++#define BLK_STS_IOERR		(-EIO)
++#define bi_status		bi_error
++#define blk_status_to_errno(s)	(s)
++#define errno_to_blk_status(e)	(e)
++#define bio_max_segs(n)		((unsigned int)min_t(unsigned int, n, BIO_MAX_PAGES))
++
++static inline struct bio *__compat_bio_alloc(struct block_device *bdev, unsigned int nr,
++					     blk_opf_t opf, gfp_t gfp)
++{
++	struct bio *bio = (bio_alloc)(gfp, nr ? nr : 1);
++
++	if (bio) {
++		bio->bi_bdev = bdev;
++		bio->bi_rw = opf;
++	}
++	return bio;
++}
++#define bio_alloc(bdev, nr, opf, gfp)	__compat_bio_alloc(bdev, nr, opf, gfp)
++#define bio_add_folio(bio, f, len, off)	(bio_add_page(bio, f, len, off) == (len))
++#define bio_set_dev(bio, bdev)		((bio)->bi_bdev = (bdev))
++#define submit_bio(bio)			((submit_bio)((bio)->bi_rw, bio))
++#define submit_bio_wait(bio)		((submit_bio_wait)((bio)->bi_rw, bio))
++#define blkdev_issue_flush(bdev)	((blkdev_issue_flush)(bdev, GFP_NOFS, NULL))
++#define BLKDEV_ZERO_NOUNMAP		0
++#define blkdev_issue_zeroout(bdev, sector, nr, gfp, flags) \
++	((blkdev_issue_zeroout)(bdev, sector, nr, gfp, false))
++#define bdev_max_discard_sectors(bdev)	(bdev_get_queue(bdev)->limits.max_discard_sectors)
++#define bdev_discard_granularity(bdev)	(bdev_get_queue(bdev)->limits.discard_granularity)
++#define bd_mapping			bd_inode->i_mapping
++#define bdev_nr_bytes(bdev)		i_size_read((bdev)->bd_inode)
++
++/* ------------------------------------------------------------------ time (4.4 inodes keep struct timespec) */
++static inline struct timespec64 __compat_ts64(struct timespec ts)
++{
++	return timespec_to_timespec64(ts);
++}
++static inline struct timespec __compat_ts(struct timespec64 ts)
++{
++	return timespec64_to_timespec(ts);
++}
++#define inode_get_atime(i)		__compat_ts64((i)->i_atime)
++#define inode_get_mtime(i)		__compat_ts64((i)->i_mtime)
++#define inode_get_ctime(i)		__compat_ts64((i)->i_ctime)
++#define inode_set_atime_to_ts(i, ts)	({ struct timespec64 __t = (ts); (i)->i_atime = __compat_ts(__t); __t; })
++#define inode_set_mtime_to_ts(i, ts)	({ struct timespec64 __t = (ts); (i)->i_mtime = __compat_ts(__t); __t; })
++#define inode_set_ctime_to_ts(i, ts)	({ struct timespec64 __t = (ts); (i)->i_ctime = __compat_ts(__t); __t; })
++#define inode_get_atime_sec(i)		((i)->i_atime.tv_sec)
++#define inode_get_mtime_sec(i)		((i)->i_mtime.tv_sec)
++#define inode_get_ctime_sec(i)		((i)->i_ctime.tv_sec)
++static inline struct timespec64 current_time(struct inode *inode)
++{
++	return timespec_to_timespec64(current_fs_time(inode->i_sb));
++}
++#define inode_set_ctime_current(i)	inode_set_ctime_to_ts(i, current_time(i))
++#define simple_inode_init_ts(i)	({ struct timespec64 __t = current_time(i);		\
++	(i)->i_atime = (i)->i_mtime = (i)->i_ctime = __compat_ts(__t); __t; })
++
++/* ------------------------------------------------------------------ VFS */
++#define SB_RDONLY		MS_RDONLY
++#define SB_SILENT		MS_SILENT
++#define SB_POSIXACL		MS_POSIXACL
++#define SB_NOATIME		MS_NOATIME
++#define SB_ACTIVE		MS_ACTIVE
++#define SB_SYNCHRONOUS		MS_SYNCHRONOUS
++#define SB_FORCE		(1 << 27)	/* fs_context shim only (compat/fs_context.c) */
++#define sb_rdonly(sb)		((sb)->s_flags & MS_RDONLY)
++#define I_CREATING		0
++#define FMODE_NOWAIT		0
++#define FMODE_CAN_ODIRECT	0
++#define IOCB_NOWAIT		0
++#define FS_ALLOW_IDMAP		0
++#define i_blocksize(i)		(1U << (i)->i_blkbits)
++#define inode_set_iversion(i, v)	((i)->i_version = (v))
++#define d_backing_inode(d)	d_inode(d)
++#define file_modified(f)	(file_remove_privs(f) ?: file_update_time(f))
++#define kiocb_modified(iocb)	file_modified((iocb)->ki_filp)
++#define fs_umode_to_dtype(m)	(((m) & S_IFMT) >> 12)
++#define u64_to_fsid(v)		((__kernel_fsid_t){ .val = { (u32)(v), (u32)((v) >> 32) } })
++#define file_write_and_wait_range(file, start, end) \
++	filemap_write_and_wait_range((file)->f_mapping, start, end)
++#define inode_dio_wait(i)	do { (void)(i); } while (0)	/* no O_DIRECT */
++
++#define inode_init_owner(idmap, inode, dir, mode)	(inode_init_owner)(inode, dir, mode)
++#define setattr_prepare(idmap, dentry, attr)	inode_change_ok(d_inode(dentry), attr)
++#define setattr_copy(idmap, inode, attr)	(setattr_copy)(inode, attr)
++#define generic_fillattr(idmap, mask, inode, stat)	(generic_fillattr)(inode, stat)
++#define generic_permission(idmap, inode, mask)	(generic_permission)(inode, mask)
++#define inode_owner_or_capable(idmap, inode)	(inode_owner_or_capable)(inode)
++
++/* ------------------------------------------------------------------ misc helpers newer than 4.4 */
++#define cmp_int(l, r)		(((l) > (r)) - ((l) < (r)))
++#define unsafe_memcpy(dst, src, bytes, justification)	memcpy(dst, src, bytes)
++#define check_shl_overflow(a, s, d) ({						\
++	typeof(a) __a = (a); typeof(s) __s = (s); typeof(d) __d = (d);		\
++	*__d = (typeof(*__d))((u64)__a << __s);					\
++	__s >= 8 * sizeof(*__d) || ((u64)*__d >> __s) != (u64)__a; })
++#define overflows_type(n, T)	((typeof(T))(n) != (n))
++#define ktime_get_coarse_real_ts64(ts)	(*(ts) = timespec_to_timespec64(current_kernel_time()))
++#define inode_state_read_once(i)	READ_ONCE((i)->i_state)
++#define alloc_inode_sb(sb, cache, gfp)	kmem_cache_alloc(cache, gfp)
++#define inode_generic_drop(i)		generic_drop_inode(i)
++#define blkdev_issue_discard(bdev, sector, nr, gfp) \
++	((blkdev_issue_discard)(bdev, sector, nr, gfp, 0))
++#define iterate_shared		iterate
++
++#define folio_redirty_for_writepage(wbc, f)	redirty_page_for_writepage(wbc, f)
++/* no iomap: pages carry buffer_heads (compat/bh-io.c), so dirtying a page dirties its buffers */
++#define iomap_dirty_folio(m, f)		set_page_dirty(f)
++
++static inline ssize_t __compat_write_sync(struct kiocb *iocb, ssize_t n)
++{
++	int err = (generic_write_sync)(iocb->ki_filp, iocb->ki_pos - n, n);
++
++	return err ? err : n;
++}
++#define generic_write_sync(iocb, n)	__compat_write_sync(iocb, n)
++static inline void simple_rename_timestamp(struct inode *old_dir, struct dentry *old_dentry,
++					   struct inode *new_dir, struct dentry *new_dentry)
++{
++	struct timespec now = current_fs_time(old_dir->i_sb);
++
++	old_dir->i_ctime = old_dir->i_mtime = now;
++	new_dir->i_ctime = new_dir->i_mtime = now;
++	d_inode(old_dentry)->i_ctime = now;
++	if (d_inode(new_dentry))
++		d_inode(new_dentry)->i_ctime = now;
++}
++#define inode_lock_shared(i)		inode_lock(i)
++#define inode_unlock_shared(i)		inode_unlock(i)
++
++
++/* ------------------------------------------------------------------ only fs/exfat */
++#include <linux/dcache.h>
++#include <linux/ratelimit.h>
++#include <linux/random.h>
++#include <linux/magic.h>
++#include <linux/time.h>
++
++/* compat/fs_context.c: fs/ntfs has its own copy, both are built in */
++#define fs_parse		exfat_fs_parse
++#define get_tree_bdev		exfat_get_tree_bdev
++#define compat_fc_mount		exfat_compat_fc_mount
++#define compat_fc_remount	exfat_compat_fc_remount
++
++#define EXFAT_SUPER_MAGIC	0x2011BAB0UL
++#define SB_NODIRATIME		MS_NODIRATIME
++#define __cold			__attribute__((__cold__))
++#undef init_name_hash
++#define init_name_hash(salt)	0
++#define set_default_d_op(sb, ops)	((sb)->s_d_op = (ops))
++#define get_random_u32()	prandom_u32()
++#define folio_mkclean(f)	0		/* no MMU: no page tables */
++#define __sync_dirty_buffer(bh, op)	((__sync_dirty_buffer)(bh, WRITE | (op)))
++#define write_dirty_buffer(bh, op)	((write_dirty_buffer)(bh, WRITE | (op)))
++#define simple_fsync_noflush(f, s, e, d)	__generic_file_fsync(f, s, e, d)
++#define sync_blockdev_range(bdev, s, e) \
++	filemap_write_and_wait_range((bdev)->bd_inode->i_mapping, s, e)
++
++/* i_version (4.4: a plain counter without the "queried" bit); d_fsdata holds the low 32 bits of it */
++#define inode_peek_iversion_raw(i)	((i)->i_version)
++#define inode_query_iversion(i)		((i)->i_version)
++#define inode_eq_iversion(i, old)	((unsigned long)(i)->i_version == (old))
++
++static inline bool __compat_atomic64_try_cmpxchg(atomic64_t *v, s64 *old, s64 new)
++{
++	s64 was = *old;
++
++	*old = atomic64_cmpxchg(v, was, new);
++	return *old == was;
++}
++#define atomic64_try_cmpxchg(v, old, new)	__compat_atomic64_try_cmpxchg(v, old, new)
++
++/* the times of 4.4 inodes are 32-bit (struct timespec) */
++#define time64_to_tm(t, off, tm)	time_to_tm((time_t)(t), off, tm)
++
++/* ->iterate of 4.4 is called with i_mutex held for writing, as the wrapped upstream ->iterate */
++#define WRAP_DIR_ITER(x)							\
++	static int shared_##x(struct file *file, struct dir_context *ctx)	\
++	{ return x(file, ctx); }
++
++/* no idmapped mounts */
++#define ia_vfsuid			ia_uid
++#define ia_vfsgid			ia_gid
++#define i_user_ns(i)			(&init_user_ns)
++#define from_vfsuid(idmap, ns, uid)	(uid)
++#define from_vfsgid(idmap, ns, gid)	(gid)
++#define i_uid_into_vfsuid(idmap, i)	((i)->i_uid)
++#define i_gid_into_vfsgid(idmap, i)	((i)->i_gid)
++#define vfsuid_eq_kuid(a, b)		uid_eq(a, b)
++#define vfsgid_in_group_p(gid)		in_group_p(gid)
++
++void clean_bdev_aliases(struct block_device *bdev, sector_t block, sector_t len);
++
++#endif /* _EXFAT_SDK_COMPAT_H */
+diff a/compat/fs_context.c b/compat/fs_context.c
+--- a/compat/fs_context.c
++++ b/compat/fs_context.c
+@@ -0,0 +1,191 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * fs_context.c - fs_context / fs_parser (5.1) on top of the 4.4 mount interface, for fs/exfat only.
++ *
++ * mount:   file_system_type.mount -> compat_fc_mount(): ->init_fs_context(), the option string is split at ','
++ *          into key[=value] and given to ->parse_param(), then ->get_tree(), which calls get_tree_bdev() ->
++ *          mount_bdev().
++ * remount: super_operations.remount_fs -> compat_fc_remount(): ->init_fs_context() with
++ *          FS_CONTEXT_FOR_RECONFIGURE, ->parse_param(), ->reconfigure().  The VFS applies MS_RDONLY from *flags.
++ */
++
++#include <linux/fs.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/fs_context.h>
++#include <linux/fs_parser.h>
++
++int fs_parse(struct fs_context *fc, const struct fs_parameter_spec *desc, struct fs_parameter *param,
++	     struct fs_parse_result *result)
++{
++	const struct fs_parameter_spec *p;
++	const struct constant_table *c;
++	int err = 0;
++
++	memset(result, 0, sizeof(*result));
++	for (p = desc; p->name; p++) {
++		if (!strcmp(p->name, param->key))
++			break;
++		if (p->type == compat_fsp_flag_no && !strncmp(param->key, "no", 2) &&
++		    !strcmp(p->name, param->key + 2)) {
++			result->negated = true;
++			break;
++		}
++	}
++	if (!p->name) {
++		pr_err("exfat: Unknown parameter '%s'\n", param->key);
++		return -EINVAL;
++	}
++
++	if (p->type == compat_fsp_flag || p->type == compat_fsp_flag_no) {
++		if (param->string) {
++			pr_err("exfat: %s: takes no value\n", param->key);
++			return -EINVAL;
++		}
++		result->boolean = !result->negated;
++		return p->opt;
++	}
++	if (!param->string || !*param->string) {
++		pr_err("exfat: %s: value required\n", param->key);
++		return -EINVAL;
++	}
++
++	switch (p->type) {
++	case compat_fsp_u32:
++		err = kstrtouint(param->string, 0, &result->uint_32);
++		break;
++	case compat_fsp_u32oct:
++		err = kstrtouint(param->string, 8, &result->uint_32);
++		break;
++	case compat_fsp_s32:
++		err = kstrtoint(param->string, 0, &result->int_32);
++		break;
++	case compat_fsp_enum:
++		err = -EINVAL;
++		for (c = p->data; c->name; c++) {
++			if (!strcmp(c->name, param->string)) {
++				result->uint_32 = c->value;
++				err = 0;
++				break;
++			}
++		}
++		break;
++	default:	/* string */
++		break;
++	}
++	if (err) {
++		pr_err("exfat: %s: bad value '%s'\n", param->key, param->string);
++		return -EINVAL;
++	}
++	return p->opt;
++}
++
++static int compat_fill_super(struct super_block *sb, void *data, int silent)
++{
++	struct fs_context *fc = data;
++
++	/* as sget_fc(): the super block owns s_fs_info from now on */
++	sb->s_fs_info = fc->s_fs_info;
++	fc->s_fs_info = NULL;
++	if (silent)
++		fc->sb_flags |= SB_SILENT;
++	return fc->fill_super(sb, fc);
++}
++
++int get_tree_bdev(struct fs_context *fc, int (*fill_super)(struct super_block *sb, struct fs_context *fc))
++{
++	struct dentry *root;
++
++	fc->fill_super = fill_super;
++	root = mount_bdev(fc->fs_type, fc->sb_flags, fc->source, fc, compat_fill_super);
++	if (IS_ERR(root))
++		return PTR_ERR(root);
++	fc->root = root;
++	return 0;
++}
++
++static int compat_fc_parse(struct fs_context *fc, char *data)
++{
++	char *opt;
++	int err;
++
++	while (data && (opt = strsep(&data, ",")) != NULL) {
++		struct fs_parameter param = { .key = opt };
++		char *v;
++
++		if (!*opt)
++			continue;
++		v = strchr(opt, '=');
++		if (v) {
++			*v++ = '\0';
++			param.string = v;
++			param.size = strlen(v);
++		}
++		err = fc->ops->parse_param(fc, &param);
++		if (err)
++			return err;
++	}
++	return 0;
++}
++
++static struct fs_context *compat_fc_alloc(struct file_system_type *fs_type, unsigned int flags,
++					  enum fs_context_purpose purpose,
++					  int (*init_fs_context)(struct fs_context *fc))
++{
++	struct fs_context *fc = kzalloc(sizeof(*fc), GFP_KERNEL);
++	int err;
++
++	if (!fc)
++		return ERR_PTR(-ENOMEM);
++	fc->fs_type = fs_type;
++	fc->sb_flags = flags;
++	fc->purpose = purpose;
++	err = init_fs_context(fc);
++	if (err) {
++		kfree(fc);
++		return ERR_PTR(err);
++	}
++	return fc;
++}
++
++static void compat_fc_free(struct fs_context *fc)
++{
++	if (fc->ops && fc->ops->free)
++		fc->ops->free(fc);
++	kfree(fc);
++}
++
++struct dentry *compat_fc_mount(struct file_system_type *fs_type, int flags, const char *dev_name, void *data,
++			       int (*init_fs_context)(struct fs_context *fc))
++{
++	struct fs_context *fc = compat_fc_alloc(fs_type, flags, FS_CONTEXT_FOR_MOUNT, init_fs_context);
++	struct dentry *root;
++	int err;
++
++	if (IS_ERR(fc))
++		return ERR_CAST(fc);
++	fc->source = dev_name;
++	err = compat_fc_parse(fc, data);
++	if (!err)
++		err = fc->ops->get_tree(fc);
++	root = err ? ERR_PTR(err) : fc->root;
++	compat_fc_free(fc);
++	return root;
++}
++
++int compat_fc_remount(struct super_block *sb, int *flags, char *data,
++		      int (*init_fs_context)(struct fs_context *fc))
++{
++	struct fs_context *fc = compat_fc_alloc(sb->s_type, *flags, FS_CONTEXT_FOR_RECONFIGURE,
++						init_fs_context);
++	int err;
++
++	if (IS_ERR(fc))
++		return PTR_ERR(fc);
++	fc->root = sb->s_root;
++	err = compat_fc_parse(fc, data);
++	if (!err)
++		err = fc->ops->reconfigure(fc);
++	compat_fc_free(fc);
++	return err;
++}
+diff a/compat/include/linux/fileattr.h b/compat/include/linux/fileattr.h
+--- a/compat/include/linux/fileattr.h
++++ b/compat/include/linux/fileattr.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/fileattr.h does not exist in 4.4; 5.13; no fileattr ioctls in the SDK build */
++
+diff a/compat/include/linux/filelock.h b/compat/include/linux/filelock.h
+--- a/compat/include/linux/filelock.h
++++ b/compat/include/linux/filelock.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/filelock.h does not exist in 4.4; split out of fs.h in 6.3 */
++#include <linux/fs.h>
+diff a/compat/include/linux/fs_context.h b/compat/include/linux/fs_context.h
+--- a/compat/include/linux/fs_context.h
++++ b/compat/include/linux/fs_context.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * ALiLinux SDK: the part of the fs_context API (5.1) that fs/exfat uses, on top of the 4.4 ->mount / ->remount_fs
++ * interface (compat/fs_context.c).
++ */
++#ifndef _COMPAT_LINUX_FS_CONTEXT_H
++#define _COMPAT_LINUX_FS_CONTEXT_H
++
++#include <linux/fs.h>
++
++struct fs_context;
++struct fs_parameter;
++
++enum fs_context_purpose {
++	FS_CONTEXT_FOR_MOUNT,
++	FS_CONTEXT_FOR_SUBMOUNT,
++	FS_CONTEXT_FOR_RECONFIGURE,
++};
++
++struct fs_context_operations {
++	void (*free)(struct fs_context *fc);
++	int (*parse_param)(struct fs_context *fc, struct fs_parameter *param);
++	int (*get_tree)(struct fs_context *fc);
++	int (*reconfigure)(struct fs_context *fc);
++};
++
++struct fs_context {
++	const struct fs_context_operations *ops;
++	struct file_system_type	*fs_type;
++	void			*s_fs_info;	/* moved to the super block by get_tree_bdev() */
++	struct dentry		*root;		/* the mounted root, or the root being reconfigured */
++	const char		*source;
++	unsigned int		sb_flags;
++	enum fs_context_purpose	purpose;
++	int (*fill_super)(struct super_block *sb, struct fs_context *fc);
++};
++
++int get_tree_bdev(struct fs_context *fc, int (*fill_super)(struct super_block *sb, struct fs_context *fc));
++
++/* glue for file_system_type.mount and super_operations.remount_fs */
++struct dentry *compat_fc_mount(struct file_system_type *fs_type, int flags, const char *dev_name, void *data,
++			       int (*init_fs_context)(struct fs_context *fc));
++int compat_fc_remount(struct super_block *sb, int *flags, char *data,
++		      int (*init_fs_context)(struct fs_context *fc));
++
++#endif
+diff a/compat/include/linux/fs_parser.h b/compat/include/linux/fs_parser.h
+--- a/compat/include/linux/fs_parser.h
++++ b/compat/include/linux/fs_parser.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: the part of the mount parameter parser (5.1) that fs/exfat uses (compat/fs_context.c) */
++#ifndef _COMPAT_LINUX_FS_PARSER_H
++#define _COMPAT_LINUX_FS_PARSER_H
++
++#include <linux/fs_context.h>
++
++enum compat_fs_param_type {
++	compat_fsp_flag,
++	compat_fsp_u32,
++	compat_fsp_u32oct,
++	compat_fsp_s32,
++	compat_fsp_flag_no,
++	compat_fsp_string,
++	compat_fsp_enum,
++};
++
++struct constant_table {
++	const char	*name;
++	int		value;
++};
++
++struct fs_parameter_spec {
++	const char		*name;
++	enum compat_fs_param_type type;
++	u8			opt;
++	const void		*data;
++};
++
++struct fs_parameter {
++	const char	*key;
++	char		*string;	/* NULL for a flag */
++	size_t		size;
++};
++
++struct fs_parse_result {
++	bool		negated;
++	union {
++		bool		boolean;
++		int		int_32;
++		unsigned int	uint_32;
++		kuid_t		uid;
++		kgid_t		gid;
++	};
++};
++
++#define __fsparam(t, n, o, d)	{ .name = n, .type = compat_fsp_##t, .opt = o, .data = d }
++#define fsparam_flag(n, o)	__fsparam(flag, n, o, NULL)
++#define fsparam_u32(n, o)	__fsparam(u32, n, o, NULL)
++#define fsparam_u32oct(n, o)	__fsparam(u32oct, n, o, NULL)
++#define fsparam_s32(n, o)	__fsparam(s32, n, o, NULL)
++#define fsparam_flag_no(n, o)	__fsparam(flag_no, n, o, NULL)	/* name or "no" name */
++#define fsparam_uid(n, o)	__fsparam(u32, n, o, NULL)
++#define fsparam_gid(n, o)	__fsparam(u32, n, o, NULL)
++#define fsparam_string(n, o)	__fsparam(string, n, o, NULL)
++#define fsparam_enum(n, o, t)	__fsparam(enum, n, o, t)
++
++int fs_parse(struct fs_context *fc, const struct fs_parameter_spec *desc, struct fs_parameter *param,
++	     struct fs_parse_result *result);
++
++#endif
+diff a/compat/include/linux/iomap.h b/compat/include/linux/iomap.h
+--- a/compat/include/linux/iomap.h
++++ b/compat/include/linux/iomap.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: no iomap in 4.4, compat/bh-io.c does the file data I/O with buffer_heads */
++#ifndef _COMPAT_LINUX_IOMAP_H
++#define _COMPAT_LINUX_IOMAP_H
++
++struct kiocb;
++struct iov_iter;
++struct address_space_operations;
++
++extern const struct address_space_operations exfat_sdk_aops;
++ssize_t exfat_sdk_buffered_write(struct kiocb *iocb, struct iov_iter *from);
++ssize_t exfat_sdk_dio_write(struct kiocb *iocb, struct iov_iter *from);
++
++/* as file.c calls them */
++#define iomap_file_buffered_write(iocb, from, ops, write_ops, private)	exfat_sdk_buffered_write(iocb, from)
++#define iomap_dio_rw(iocb, from, ops, dops, flags, private, done)	exfat_sdk_dio_write(iocb, from)
++
++#endif
+diff a/compat/include/linux/iversion.h b/compat/include/linux/iversion.h
+--- a/compat/include/linux/iversion.h
++++ b/compat/include/linux/iversion.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/iversion.h does not exist in 4.4; 4.16; inode_set_iversion() is in compat/compat.h */
++#include <linux/fs.h>
+diff a/compat/include/linux/unaligned.h b/compat/include/linux/unaligned.h
+--- a/compat/include/linux/unaligned.h
++++ b/compat/include/linux/unaligned.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/unaligned.h does not exist in 4.4; moved from asm/unaligned.h in 6.12 */
++#include <asm/unaligned.h>
+diff a/compat/include/uapi/linux/exfat.h b/compat/include/uapi/linux/exfat.h
+--- a/compat/include/uapi/linux/exfat.h
++++ b/compat/include/uapi/linux/exfat.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (C) 2024 Unisoc Technologies Co., Ltd.
++ */
++
++#ifndef _UAPI_LINUX_EXFAT_H
++#define _UAPI_LINUX_EXFAT_H
++#include <linux/types.h>
++#include <linux/ioctl.h>
++
++/*
++ * exfat-specific ioctl commands
++ */
++
++#define EXFAT_IOC_SHUTDOWN _IOR('X', 125, __u32)
++
++/*
++ * Flags used by EXFAT_IOC_SHUTDOWN
++ */
++
++#define EXFAT_GOING_DOWN_DEFAULT	0x0	/* default with full sync */
++#define EXFAT_GOING_DOWN_FULLSYNC	0x1     /* going down with full sync*/
++#define EXFAT_GOING_DOWN_NOSYNC         0x2     /* going down */
++
++#endif /* _UAPI_LINUX_EXFAT_H */
+diff a/dir.c b/dir.c
+--- a/dir.c
++++ b/dir.c
+@@ -281,10 +281,12 @@
+ 	.llseek		= generic_file_llseek,
+ 	.read		= generic_read_dir,
+ 	.iterate_shared	= shared_exfat_iterate,
++#ifndef EXFAT_SDK
+ 	.unlocked_ioctl = exfat_ioctl,
+ #ifdef CONFIG_COMPAT
+ 	.compat_ioctl = exfat_compat_ioctl,
+ #endif
++#endif
+ 	.fsync		= exfat_file_fsync,
+ 	.setlease	= generic_setlease,
+ };
+@@ -1220,6 +1222,7 @@
+ 	return count;
+ }
+ 
++#ifndef EXFAT_SDK	/* no ioctls */
+ static int exfat_get_volume_label_dentry(struct super_block *sb,
+ 		struct exfat_entry_set_cache *es)
+ {
+@@ -1379,3 +1382,4 @@
+ 	mutex_unlock(&sbi->s_lock);
+ 	return ret;
+ }
++#endif
+diff a/exfat_fs.h b/exfat_fs.h
+--- a/exfat_fs.h
++++ b/exfat_fs.h
+@@ -82,9 +82,14 @@
+ #define EXFAT_HINT_NONE		-1
+ #define EXFAT_MIN_SUBDIR	2
+ 
++#ifndef EXFAT_SDK
+ #define EXFAT_BLK_RA_SIZE(sb)		\
+ 	(min_t(blkcnt_t, (sb)->s_bdi->ra_pages, (sb)->s_bdi->io_pages) \
+ 	<< (PAGE_SHIFT - (sb)->s_blocksize_bits))
++#else	/* 4.4: no io_pages */
++#define EXFAT_BLK_RA_SIZE(sb)		\
++	((blkcnt_t)(sb)->s_bdi->ra_pages << (PAGE_SHIFT - (sb)->s_blocksize_bits))
++#endif
+ 
+ /*
+  * helpers for fat entry.
+@@ -611,6 +616,10 @@
+ /* file.c */
+ extern const struct file_operations exfat_file_operations;
+ int __exfat_truncate(struct inode *inode);
++#ifdef EXFAT_SDK
++int exfat_setattr_sdk(struct dentry *dentry, struct iattr *attr);
++int exfat_getattr_sdk(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat);
++#endif
+ int exfat_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		  struct iattr *attr);
+ int exfat_getattr(struct mnt_idmap *idmap, const struct path *path,
+diff a/file.c b/file.c
+--- a/file.c
++++ b/file.c
+@@ -62,7 +62,11 @@
+ 	 * normally does this, but the extension would expose the tail to
+ 	 * readers before writeback gets a chance to zero it.
+ 	 */
++#ifdef EXFAT_SDK	/* the read path leaves the tail beyond the end of the file as it is on disk: clean pages too */
++	if (1) {
++#else
+ 	if (folio_test_dirty(folio)) {
++#endif
+ 		loff_t offset, end;
+ 
+ 		offset = from - folio_pos(folio);
+@@ -158,6 +162,7 @@
+ 	return -EIO;
+ }
+ 
++#ifndef EXFAT_SDK	/* no fallocate */
+ /*
+  * Preallocate space for a file. This implements exfat's fallocate file
+  * operation, which gets called from sys_fallocate system call. User space
+@@ -196,6 +201,7 @@
+ 
+ 	return err;
+ }
++#endif
+ 
+ static bool exfat_allow_set_time(struct mnt_idmap *idmap,
+ 				 struct exfat_sb_info *sbi, struct inode *inode)
+@@ -375,6 +381,7 @@
+ 	mutex_unlock(&sbi->s_lock);
+ }
+ 
++#ifndef EXFAT_SDK
+ int exfat_getattr(struct mnt_idmap *idmap, const struct path *path,
+ 		  struct kstat *stat, unsigned int request_mask,
+ 		  unsigned int query_flags)
+@@ -402,6 +409,18 @@
+ 	fa->flags |= FS_CASEFOLD_FL;
+ 	return 0;
+ }
++#else
++int exfat_getattr_sdk(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
++{
++	struct inode *inode = d_inode(dentry);
++
++	generic_fillattr(NULL, 0, inode, stat);
++	stat->atime.tv_sec = round_down(stat->atime.tv_sec, 2);
++	stat->atime.tv_nsec = 0;
++	stat->blksize = EXFAT_SB(inode->i_sb)->cluster_size;
++	return 0;
++}
++#endif
+ 
+ int exfat_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		  struct iattr *attr)
+@@ -485,6 +504,7 @@
+ 	return error;
+ }
+ 
++#ifndef EXFAT_SDK	/* no ioctls */
+ /*
+  * modified ioctls from fat/file.c by Welmer Almesberger
+  */
+@@ -691,6 +711,12 @@
+ 	return exfat_ioctl(filp, cmd, (unsigned long)compat_ptr(arg));
+ }
+ #endif
++#else
++int exfat_setattr_sdk(struct dentry *dentry, struct iattr *attr)
++{
++	return exfat_setattr(NULL, dentry, attr);
++}
++#endif
+ 
+ int exfat_file_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
+ {
+@@ -945,6 +971,7 @@
+ 	return ret;
+ }
+ 
++#ifndef EXFAT_SDK
+ static ssize_t exfat_file_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+ {
+ 	struct inode *inode = file_inode(iocb->ki_filp);
+@@ -1111,3 +1138,20 @@
+ 	.getattr	= exfat_getattr,
+ 	.fileattr_get	= exfat_fileattr_get,
+ };
++#else
++const struct file_operations exfat_file_operations = {
++	.open		= generic_file_open,
++	.llseek		= generic_file_llseek,
++	.read_iter	= generic_file_read_iter,
++	.write_iter	= exfat_file_write_iter,
++	.mmap		= generic_file_readonly_mmap,
++	.fsync		= exfat_file_fsync,
++	.splice_read	= generic_file_splice_read,
++	.splice_write	= iter_file_splice_write,
++};
++
++const struct inode_operations exfat_file_inode_operations = {
++	.setattr	= exfat_setattr_sdk,
++	.getattr	= exfat_getattr_sdk,
++};
++#endif
+diff a/inode.c b/inode.c
+--- a/inode.c
++++ b/inode.c
+@@ -242,6 +242,7 @@
+ 	return 0;
+ }
+ 
++#ifndef EXFAT_SDK
+ static int exfat_read_folio(struct file *file, struct folio *folio)
+ {
+ 	struct iomap_read_folio_ctx ctx = {
+@@ -312,6 +313,10 @@
+ 	.invalidate_folio	= iomap_invalidate_folio,
+ 	.swap_activate		= exfat_iomap_swap_activate,
+ };
++#else
++/* compat/bh-io.c */
++#define exfat_aops	exfat_sdk_aops
++#endif
+ 
+ static inline unsigned long exfat_hash(loff_t i_pos)
+ {
+diff a/Kconfig b/Kconfig
+--- a/Kconfig
++++ b/Kconfig
+@@ -2,9 +2,8 @@
+ 
+ config EXFAT_FS
+ 	tristate "exFAT filesystem support"
+-	select BUFFER_HEAD
++	depends on BLOCK
+ 	select NLS
+-	select FS_IOMAP
+ 	help
+ 	  This allows you to mount devices formatted with the exFAT file system.
+ 	  exFAT is typically used on SD-Cards or USB sticks.
+diff a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -1,8 +1,17 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ #
+-# Makefile for the linux exFAT filesystem support.
++# ALiLinux SDK (CIP 4.4, MIPS no-MMU).
++#
++# Upstream fs/exfat without ioctls (attributes, label, FITRIM, shutdown), fallocate, swap files, SEEK_HOLE/SEEK_DATA
++# and writable shared mmap.  compat/ holds what 4.4 lacks: buffer_head I/O instead of iomap, fs_context on
++# mount_bdev, folios on pages.
+ #
+ obj-$(CONFIG_EXFAT_FS) += exfat.o
+ 
+ exfat-y	:= inode.o namei.o dir.o super.o fatent.o cache.o nls.o misc.o \
+-	   file.o balloc.o iomap.o
++	   file.o balloc.o
++
++# left out: iomap.o
++exfat-y += compat/bh-io.o compat/fs_context.o
++
++ccflags-y += -std=gnu11 -Wno-declaration-after-statement -include $(src)/compat/compat.h -I$(src) -I$(src)/compat/include
+diff a/namei.c b/namei.c
+--- a/namei.c
++++ b/namei.c
+@@ -31,9 +31,17 @@
+  * If it happened, the negative dentry isn't actually negative anymore.  So,
+  * drop it.
+  */
++#ifndef EXFAT_SDK
+ static int exfat_d_revalidate(struct inode *dir, const struct qstr *name,
+ 			      struct dentry *dentry, unsigned int flags)
++#else
++static int exfat_d_revalidate(struct dentry *dentry, unsigned int flags)
++#endif
+ {
++#ifdef EXFAT_SDK
++	int ret;
++
++#endif
+ 	if (flags & LOOKUP_RCU)
+ 		return -ECHILD;
+ 
+@@ -57,7 +65,14 @@
+ 	if (flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET))
+ 		return 0;
+ 
++#ifndef EXFAT_SDK
+ 	return inode_eq_iversion(dir, exfat_d_version(dentry));
++#else
++	spin_lock(&dentry->d_lock);
++	ret = inode_eq_iversion(d_inode(dentry->d_parent), exfat_d_version(dentry));
++	spin_unlock(&dentry->d_lock);
++	return ret;
++#endif
+ }
+ 
+ /* returns the length of a struct qstr, ignoring trailing dots if necessary */
+@@ -98,7 +113,11 @@
+ 	return 0;
+ }
+ 
++#ifndef EXFAT_SDK
+ static int exfat_d_cmp(const struct dentry *dentry, unsigned int len,
++#else
++static int exfat_d_cmp(const struct dentry *parent, const struct dentry *dentry, unsigned int len,
++#endif
+ 		const char *str, const struct qstr *name)
+ {
+ 	struct super_block *sb = dentry->d_sb;
+@@ -159,7 +178,11 @@
+ 	return 0;
+ }
+ 
++#ifndef EXFAT_SDK
+ static int exfat_utf8_d_cmp(const struct dentry *dentry, unsigned int len,
++#else
++static int exfat_utf8_d_cmp(const struct dentry *parent, const struct dentry *dentry, unsigned int len,
++#endif
+ 		const char *str, const struct qstr *name)
+ {
+ 	struct super_block *sb = dentry->d_sb;
+@@ -1338,6 +1361,7 @@
+ 	return err;
+ }
+ 
++#ifndef EXFAT_SDK
+ const struct inode_operations exfat_dir_inode_operations = {
+ 	.create		= exfat_create,
+ 	.lookup		= exfat_lookup,
+@@ -1349,3 +1373,31 @@
+ 	.getattr	= exfat_getattr,
+ 	.fileattr_get	= exfat_fileattr_get,
+ };
++#else
++static int exfat_create_sdk(struct inode *dir, struct dentry *dentry, umode_t mode, bool excl)
++{
++	return exfat_create(NULL, dir, dentry, mode);
++}
++
++static int exfat_mkdir_sdk(struct inode *dir, struct dentry *dentry, umode_t mode)
++{
++	return PTR_ERR_OR_ZERO(exfat_mkdir(NULL, dir, dentry, mode));
++}
++
++static int exfat_rename_sdk(struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir,
++			    struct dentry *new_dentry, unsigned int flags)
++{
++	return exfat_rename(NULL, old_dir, old_dentry, new_dir, new_dentry, flags);
++}
++
++const struct inode_operations exfat_dir_inode_operations = {
++	.create		= exfat_create_sdk,
++	.lookup		= exfat_lookup,
++	.unlink		= exfat_unlink,
++	.mkdir		= exfat_mkdir_sdk,
++	.rmdir		= exfat_rmdir,
++	.rename2	= exfat_rename_sdk,
++	.setattr	= exfat_setattr_sdk,
++	.getattr	= exfat_getattr_sdk,
++};
++#endif
+diff a/super.c b/super.c
+--- a/super.c
++++ b/super.c
+@@ -152,6 +152,7 @@
+ 	return 0;
+ }
+ 
++#ifndef EXFAT_SDK	/* no EXFAT_IOC_SHUTDOWN, no ->shutdown */
+ int exfat_force_shutdown(struct super_block *sb, u32 flags)
+ {
+ 	int ret;
+@@ -186,6 +187,7 @@
+ {
+ 	exfat_force_shutdown(sb, EXFAT_GOING_DOWN_NOSYNC);
+ }
++#endif
+ 
+ static struct inode *exfat_alloc_inode(struct super_block *sb)
+ {
+@@ -203,15 +205,43 @@
+ 	kmem_cache_free(exfat_inode_cachep, EXFAT_I(inode));
+ }
+ 
++#ifdef EXFAT_SDK
++/* 4.4: no ->free_inode, ->destroy_inode frees after an RCU grace period itself */
++static void exfat_free_inode_rcu(struct rcu_head *head)
++{
++	exfat_free_inode(container_of(head, struct inode, i_rcu));
++}
++
++static void exfat_destroy_inode(struct inode *inode)
++{
++	call_rcu(&inode->i_rcu, exfat_free_inode_rcu);
++}
++
++static int exfat_init_fs_context(struct fs_context *fc);
++
++static int exfat_remount_sdk(struct super_block *sb, int *flags, char *data)
++{
++	*flags |= SB_NODIRATIME;
++	return compat_fc_remount(sb, flags, data, exfat_init_fs_context);
++}
++#endif
++
+ static const struct super_operations exfat_sops = {
+ 	.alloc_inode	= exfat_alloc_inode,
++#ifndef EXFAT_SDK
+ 	.free_inode	= exfat_free_inode,
++#else
++	.destroy_inode	= exfat_destroy_inode,
++	.remount_fs	= exfat_remount_sdk,
++#endif
+ 	.write_inode	= exfat_write_inode,
+ 	.evict_inode	= exfat_evict_inode,
+ 	.put_super	= exfat_put_super,
+ 	.statfs		= exfat_statfs,
+ 	.show_options	= exfat_show_options,
++#ifndef EXFAT_SDK
+ 	.shutdown	= exfat_shutdown,
++#endif
+ };
+ 
+ enum {
+@@ -257,6 +287,12 @@
+ 	fsparam_flag("sys_tz",			Opt_sys_tz),
+ 	fsparam_s32("time_offset",		Opt_time_offset),
+ 	fsparam_flag_no("zero_size_dir",	Opt_zero_size_dir),
++#ifdef EXFAT_SDK
++	fsparam_flag("utf8",			Opt_utf8),
++	fsparam_flag("debug",			Opt_debug),
++	fsparam_u32("namecase",			Opt_namecase),
++	fsparam_u32("codepage",			Opt_codepage),
++#else
+ 	__fsparam(NULL, "utf8",			Opt_utf8, fs_param_deprecated,
+ 		  NULL),
+ 	__fsparam(NULL, "debug",		Opt_debug, fs_param_deprecated,
+@@ -265,6 +301,7 @@
+ 		  fs_param_deprecated, NULL),
+ 	__fsparam(fs_param_is_u32, "codepage",	Opt_codepage,
+ 		  fs_param_deprecated, NULL),
++#endif
+ 	{}
+ };
+ 
+@@ -281,9 +318,19 @@
+ 
+ 	switch (opt) {
+ 	case Opt_uid:
++#ifdef EXFAT_SDK
++		result.uid = make_kuid(current_user_ns(), result.uint_32);
++		if (!uid_valid(result.uid))
++			return -EINVAL;
++#endif
+ 		opts->fs_uid = result.uid;
+ 		break;
+ 	case Opt_gid:
++#ifdef EXFAT_SDK
++		result.gid = make_kgid(current_user_ns(), result.uint_32);
++		if (!gid_valid(result.gid))
++			return -EINVAL;
++#endif
+ 		opts->fs_gid = result.gid;
+ 		break;
+ 	case Opt_umask:
+@@ -300,6 +347,11 @@
+ 		opts->allow_utime = result.uint_32 & 0022;
+ 		break;
+ 	case Opt_charset:
++#ifdef EXFAT_SDK	/* the string is a part of the option page here */
++		param->string = kstrdup(param->string, GFP_KERNEL);
++		if (!param->string)
++			return -ENOMEM;
++#endif
+ 		exfat_free_iocharset(sbi);
+ 		exfat_set_iocharset(opts, param->string);
+ 		param->string = NULL;
+@@ -681,8 +733,10 @@
+ 	sb->s_op = &exfat_sops;
+ 
+ 	sb->s_time_gran = 10 * NSEC_PER_MSEC;
++#ifndef EXFAT_SDK
+ 	sb->s_time_min = EXFAT_MIN_TIMESTAMP_SECS;
+ 	sb->s_time_max = EXFAT_MAX_TIMESTAMP_SECS;
++#endif
+ 
+ 	err = __exfat_fill_super(sb, &root_clu);
+ 	if (err) {
+@@ -871,11 +925,23 @@
+ 		call_rcu(&sbi->rcu, delayed_free);
+ }
+ 
++#ifdef EXFAT_SDK
++static struct dentry *exfat_mount_sdk(struct file_system_type *fs_type, int flags, const char *dev_name,
++				      void *data)
++{
++	return compat_fc_mount(fs_type, flags, dev_name, data, exfat_init_fs_context);
++}
++#endif
++
+ static struct file_system_type exfat_fs_type = {
+ 	.owner			= THIS_MODULE,
+ 	.name			= "exfat",
++#ifndef EXFAT_SDK
+ 	.init_fs_context	= exfat_init_fs_context,
+ 	.parameters		= exfat_parameters,
++#else
++	.mount			= exfat_mount_sdk,
++#endif
+ 	.kill_sb		= exfat_kill_sb,
+ 	.fs_flags		= FS_REQUIRES_DEV | FS_ALLOW_IDMAP,
+ };

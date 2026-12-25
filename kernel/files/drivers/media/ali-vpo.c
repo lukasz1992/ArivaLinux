@@ -751,13 +751,7 @@ static void vphase(u32 *ph, s32 y, u32 vy, bool frame_based, bool prog_out, bool
 	ph[3] = enc_vphase(ce);
 }
 
-static u32 slot_phys(unsigned int slot)
-{
-	return ali_pool_phys(ALI_FRAMES_OFF + slot * ALI_FRAME_SIZE);
-}
-
-/* default chroma offset (c_off 0): chroma right after the picture's luma tiles - 32 x 16 px (MPEG-2) or 16 x 32 px
- * (H.264 frame stores: mbw x ceil(mbh / 2) x 512 B) */
+/* the picture's luma tiles: 32 x 16 px (MPEG-2) or 16 x 32 px (H.264 frame stores: mbw x ceil(mbh / 2) x 512 B) */
 static u32 luma_size(const struct ali_vpo_config *c)
 {
 	if (c->codec == ALI_VPO_CODEC_H264)
@@ -1299,6 +1293,7 @@ static void vpo_disable(struct vpo *v)
 	v->clk_run = v->stc_ok = v->clk_hold = false;
 	rel_push(v, v->busy);
 	spin_unlock_irqrestore(&v->lock, flags);
+	ali_pool_put(ALI_POOL_VPO);
 }
 
 /*
@@ -1324,21 +1319,23 @@ static u32 vpo_build_maf(struct vpo *v, unsigned int slot)
 	return ali_pool_phys(ALI_DE_MAF(slot));
 }
 
-static int vpo_queue(struct vpo *v, const struct ali_vpo_frame *f)
+/* ali_pool_mutex held: the frame stores do not move between the look at their layout and the busy bit */
+static int vpo_queue_locked(struct vpo *v, const struct ali_vpo_frame *f)
 {
+	const struct ali_pool_frames *st = &ali_pool_frames;
 	unsigned long flags;
 	struct vpo_pic p;
 	u32 coff;
 	int ret = 0;
 
-	if (f->slot >= ALI_NFRAMES || f->flags & ~(ALI_VPO_PROGRESSIVE | ALI_VPO_BFF | ALI_VPO_SYNC) || !v->cfg.width)
+	if (f->slot >= st->count || f->flags & ~(ALI_VPO_PROGRESSIVE | ALI_VPO_BFF | ALI_VPO_SYNC) || !v->cfg.width)
 		return -EINVAL;
-	coff = f->c_off ? f->c_off : luma_size(&v->cfg);
-	if (coff & 0x1ff || luma_size(&v->cfg) / 2 > ALI_FRAME_SIZE ||
-	    coff > ALI_FRAME_SIZE - luma_size(&v->cfg) / 2)		/* no u32 wrap */
+	coff = f->c_off ? f->c_off : st->luma;
+	if (coff & 0x1ff || luma_size(&v->cfg) > st->luma || luma_size(&v->cfg) / 2 > st->stride ||
+	    coff > st->stride - luma_size(&v->cfg) / 2)		/* no u32 wrap */
 		return -EINVAL;
 	p.slot = f->slot;
-	p.y = slot_phys(f->slot);
+	p.y = ali_pool_phys(ALI_FRAMES_OFF + f->slot * st->stride);
 	p.c = p.y + coff;
 	p.flags = f->flags;
 	p.fields = f->fields ? min_t(u32, f->fields, 1000) : 1;
@@ -1368,6 +1365,19 @@ static int vpo_queue(struct vpo *v, const struct ali_vpo_frame *f)
 	return ret;
 }
 
+static int vpo_queue(struct vpo *v, const struct ali_vpo_frame *f)
+{
+	bool taken = ali_pool_get(ALI_POOL_VPO);	/* until vpo_disable() */
+	int ret;
+
+	mutex_lock(&ali_pool_mutex);
+	ret = vpo_queue_locked(v, f);
+	mutex_unlock(&ali_pool_mutex);
+	if (ret && taken)
+		ali_pool_put(ALI_POOL_VPO);	/* no picture of this stream was taken */
+	return ret;
+}
+
 static long vpo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct vpo *v = container_of(file->private_data, struct vpo, misc);
@@ -1394,6 +1404,14 @@ static long vpo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		c.alpha = 0;
 		c.order = 0;
 		mutex_lock(&v->mlock);
+		/* the pictures held stay on screen: the new size must not reach past their stores */
+		mutex_lock(&ali_pool_mutex);
+		ret = v->busy && luma_size(&c) > ali_pool_frames.luma ? -EBUSY : 0;
+		mutex_unlock(&ali_pool_mutex);
+		if (ret) {
+			mutex_unlock(&v->mlock);
+			return ret;
+		}
 		{
 			struct ali_vpo_config old = v->cfg;
 

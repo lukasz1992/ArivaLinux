@@ -10,6 +10,7 @@
 #include "tsrc.h"
 #include "tsmux.h"
 #include "tsutil.h"
+#include "pages.h"
 
 #define RB_SIZE		8192
 #define PES_CAP		3072		/* payload of a PES: whole frames, at most this many bytes (and ~100 ms) */
@@ -400,7 +401,7 @@ static void mp3_close(struct tsrc *s)
 	struct mp3src *m = (struct mp3src *)s;
 
 	free(m->vbri);
-	free(m->rb);
+	pages_free(m->rb, RB_SIZE);
 	close(s->fd);
 	free(m);
 }
@@ -450,7 +451,7 @@ struct tsrc *tsrc_mp3_open(int fd)
 	m = calloc(1, sizeof(*m));
 	if (!m)
 		goto oom;
-	m->rb = malloc(RB_SIZE);
+	m->rb = pages_alloc(RB_SIZE);
 	if (!m->rb) {
 		free(m);
 		goto oom;
@@ -487,14 +488,14 @@ struct tsrc *tsrc_mp3_open(int fd)
 
 oom_free:
 	free(m->vbri);
-	free(m->rb);
+	pages_free(m->rb, RB_SIZE);
 	free(m);
 oom:
 	if (!tsrc_err)
 		tsrc_err = "MP3: out of memory";
 	return NULL;
 fail:
-	free(m->rb);
+	pages_free(m->rb, RB_SIZE);
 	free(m);
 	return NULL;
 }

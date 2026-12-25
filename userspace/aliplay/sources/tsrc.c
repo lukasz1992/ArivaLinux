@@ -1,4 +1,5 @@
 /* tsrc.c: the format detection: the first constructor that knows the file wins (tsrc.h) */
+#include <fcntl.h>
 #include <unistd.h>
 #include "tsrc.h"
 
@@ -16,8 +17,10 @@ struct tsrc *tsrc_open(int fd)
 
 		lseek(fd, 0, SEEK_SET);
 		s = open_fn[i](fd);
-		if (s)
+		if (s) {
+			posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);	/* the format probe read: those pages are not needed again */
 			return s;
+		}
 		if (tsrc_err)
 			return NULL;
 	}

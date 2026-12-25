@@ -6,9 +6,9 @@
 # directory in /dev/shm (no O_DIRECT there: test mode falls back to buffered I/O).
 # Cases: list/info for ext2 clean, ext3 dirty (needs_recovery), FAT32, FAT16 dirty, exFAT, NTFS, ext4 without
 # partitions, unknown content, an empty slot (size 0), partitions of a disk; the mount / unmount / sleep / wake
-# decisions; the benchmark; events (add and remove of a device created in the fake sysfs); automount (a second
-# daemon with automount=1); busy; protocol edge cases (empty, long, NUL, split, CRLF, 5 clients, a client that
-# never reads); no sanitizer report in the logs.
+# decisions; the benchmark; events (add and remove of a device created in the fake sysfs); automount and the
+# optional settings timeout, eh_timeout (a second daemon with automount=1); busy; protocol edge cases
+# (empty, long, NUL, split, CRLF, 5 clients, a client that never reads); no sanitizer report in the logs.
 # Usage: userspace/diskd/sock_test.sh   (works in /dev/shm/diskd-test, as a normal user)
 set -uo pipefail
 H="$(cd "$(dirname "$0")" && pwd)"
@@ -119,7 +119,9 @@ MP1=$W/mp1; MP2=$W/mp2; BENCH=$W/bench; mkdir -p "$MP1" "$BENCH"
 
 # ---- the daemon --------------------------------------------------------------------------------------------------
 rm -f "$SOCK"
-./diskd-host -R "$ROOT" -S "$SOCK" > daemon.log 2>&1 &
+# stdin open and silent, as under initd (a console or a pipe): a "&" alone would give /dev/null, whose EOF hid a bug
+rm -f "$W/stdin.fifo"; mkfifo "$W/stdin.fifo"; exec 9<>"$W/stdin.fifo"
+./diskd-host -R "$ROOT" -S "$SOCK" > daemon.log 2>&1 <&9 &
 D=$!
 for i in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
 N="timeout 60 ./disk-host"
@@ -138,14 +140,14 @@ check "help"                          0 '^ok help$' $N help
 check "list: 8 devices"               0 '^ok list 8$' $N list
 check "  no ram0, no empty sdd"       1 '' bash -c "$N list | grep -E 'ram0|sdd'"
 check "info sda: 5 partitions"        0 '^ok info 5$' $N info sda
-check "info sda1: ext2 clean, mounted" 0 '^\+ dev=sda1 disk=sda size_bytes=51200000 fs=ext2 label=home uuid=00010203-0405-0607-0809-0a0b0c0d0e0f type=rotating state=clean mounted=yes mountpoint=/mnt/home ro=0 vendor=SanDisk model=Ultra_Flair removable=1$' $N info sda1
+check "info sda1: ext2 clean, mounted" 0 '^\+ dev=sda1 disk=sda size_bytes=51200000 fs=ext2 label=home uuid=00010203-0405-0607-0809-0a0b0c0d0e0f type=rotating state=clean mounted=yes mountpoint=/mnt/home ro=0 vendor=SanDisk model=Ultra_Flair$' $N info sda1
 check "info sda2: ext3 dirty"         0 '^\+ dev=sda2 .* fs=ext3 .* state=dirty mounted=no mountpoint=- ro=0' $N info /dev/sda2
 check "info sda3: FAT32 label, serial, ro" 0 '^\+ dev=sda3 .* fs=vfat label=MY_DISK uuid=1234-ABCD .* state=clean mounted=yes mountpoint=/mnt/ro ro=1' $N info sda3
 check "info sda4: exFAT"              0 '^\+ dev=sda4 .* fs=exfat .* uuid=DEAD-BEEF .* state=clean' $N info sda4
 check "info sda5: NTFS, state unknown" 0 '^\+ dev=sda5 .* fs=ntfs .* uuid=0123456789ABCDEF .* state=unknown' $N info sda5
 check "info sdc: superfloppy, flash"  0 '^\+ dev=sdc disk=sdc .* fs=ext4 label=usb .* type=flash state=clean' $N info sdc
 check "info sde: partitions (sde1 unknown)" 0 '^\+ dev=sde1 .* fs=unknown .* state=unknown ' $N info sde
-check "info sdf: FAT16 dirty, vendor"  0 '^\+ dev=sdf disk=sdf .* fs=vfat .* state=dirty .* vendor=Kingston model=DataTraveler removable=1' $N info sdf
+check "info sdf: FAT16 dirty, vendor"  0 '^\+ dev=sdf disk=sdf .* fs=vfat .* state=dirty .* vendor=Kingston model=DataTraveler$' $N info sdf
 check "info unknown device"           1 '^err no such device: nope$' $N info nope
 check "info sdd: empty slot is not a device" 1 '^err no such device: sdd$' $N info sdd
 check "info bad name"                 1 '^err no such device' $N info '../etc'
@@ -156,7 +158,7 @@ check "too many arguments"            1 '^err too many arguments$' $N info $(for
 check "mount: no argument"            1 '^err usage: mount' $N mount
 check "mount sda2 (dirty ext3, rw): allowed, state_before=dirty" 1 "^err test mode: mount\\(2\\) not called \\(would mount sda2 at $MP1 fs=ext3 ro=0 state_before=dirty\\)$" $N mount sda2 $MP1 rw
 check "mount sda2 ro (dirty, read-only): allowed" 1 "^err test mode: mount\\(2\\) not called \\(would mount sda2 at $MP1 fs=ext3 ro=1 state_before=dirty\\)$" $N mount sda2 $MP1 ro
-check "mount: force is not an option any more" 1 '^err mount: unknown option force$' $N mount sda2 $MP1 rw force
+check "mount: force needs rw"               1 '^err mount: force needs rw$' $N mount sda2 $MP1 force
 check "mount sda2 default: read-only"  1 "would mount sda2 at $MP1 fs=ext3 ro=1 state_before=dirty" $N mount sda2 $MP1
 check "mount sda4 (exFAT): not supported" 1 '^err fs not supported: exfat$' $N mount sda4 $MP1
 check "mount sda5 (NTFS): not supported"  1 '^err fs not supported: ntfs$' $N mount sda5 $MP1
@@ -182,11 +184,13 @@ check "sleep sda1 (rotating, via disk sda): test mode" 1 '^err test mode: SG_IO 
 check "wake sdf: test mode"           1 '^err test mode: SG_IO not called \(would wake sdf\)$' $N wake sdf
 check "sleep: no argument"            1 '^err usage: sleep DEV$' $N sleep
 # benchmark
-check "benchmark a directory: whole MB/s, no bytes/cache field" 0 '^ok write_mbps=[0-9]+ read_mbps=[0-9]+ dev=-$' $N benchmark $BENCH
+check "benchmark a directory: whole MB/s, no bytes/cache field" 0 '^ok write_mibs=[0-9]+ read_mibs=[0-9]+ dev=-$' $N benchmark $BENCH
 check "  the scratch file is removed"    0 '' bash -c "! ls -a '$BENCH' | grep -q diskd-bench"
 check "benchmark: not a mountpoint"   1 '^err not a mountpoint' $N benchmark $W/nonexistent
 check "benchmark sda3: read-only mount refused" 1 '^err mounted read-only \(use readwrite sda3\)$' $N benchmark sda3
 check "readwrite sda3 (ro mount): test mode"  1 '^err test mode: mount\(2\) not called \(would remount /mnt/ro rw\)$' $N readwrite sda3
+check "readwrite sda3 force: test mode"      1 '^err test mode: mount\(2\) not called \(would remount /mnt/ro rw\)$' $N readwrite sda3 force
+check "readwrite: unknown word"             1 '^err usage: readwrite DEV' $N readwrite sda3 now
 check "readonly sda1 (rw mount): test mode"   1 '^err test mode: mount\(2\) not called \(would remount /mnt/home ro\)$' $N readonly sda1
 check "readonly /mnt/home by mountpoint"      1 'would remount /mnt/home ro' $N readonly /mnt/home
 check "readwrite sda2: not mounted"           1 '^err not mounted: sda2$' $N readwrite sda2
@@ -211,12 +215,12 @@ check "events: add sdg (after settle)" 0 '^event add dev=sdg disk=sdg size_bytes
 check "events: remove sdg"            0 '^event remove dev=sdg$' cat events.out
 # busy: client A's benchmark runs in the worker; client B's request, sent at once, finds the worker busy
 mkdir -p "$W/bench2"
-check "busy while a benchmark runs"   0 'A: b.ok write_mbps' raw 'import socket,sys; a=socket.socket(socket.AF_UNIX); a.connect(sys.argv[1]); b=socket.socket(socket.AF_UNIX); b.connect(sys.argv[1])
+check "busy while a benchmark runs"   0 'A: b.ok write_mibs' raw 'import socket,sys; a=socket.socket(socket.AF_UNIX); a.connect(sys.argv[1]); b=socket.socket(socket.AF_UNIX); b.connect(sys.argv[1])
 a.sendall(b"benchmark '"$W/bench2"'\n"); b.sendall(b"mount sda1 /tmp/x\n")
 b.settimeout(30); a.settimeout(30); rb=b.recv(999); ra=a.recv(999)
 print("B: %r  A: %r" % (rb, ra[:20]), end="")
 assert rb == b"err busy\n", rb
-assert ra.startswith(b"ok write_mbps"), ra'
+assert ra.startswith(b"ok write_mibs"), ra'
 # protocol edge cases
 check "empty line"                    0 '^err empty$' raw 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"\n  \nhelp\n"); s.settimeout(3); b=b""
 while b.count(b"\n")<3: b+=s.recv(999)
@@ -226,12 +230,15 @@ while b"ok help" not in b: b+=s.recv(999)
 l=b.decode().splitlines(); print(sum(x.startswith("err") for x in l), l[0]); assert l[-1].startswith("ok help")'
 check "line of 255 bytes is accepted" 0 '^err unknown command: a{20}' raw 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"a"*255+b"\n"); s.settimeout(3); print(s.recv(999).decode(),end="")'
 check "NUL byte"                      0 '^err bad line' raw 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"ver\0sion\n"); s.settimeout(3); print(s.recv(999).decode(),end="")'
-check "split + pipelined + CRLF"      0 '^ok help' raw 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"he"); time.sleep(0.2); s.sendall(b"lp\r\nlist\n"); s.settimeout(5); b=b""
-while b.count(b"ok help")<1: b+=s.recv(999)
-print(b.decode(),end="")'
-check "a job's client waits; a pipelined request after it is answered in order" 0 '^ok write_mbps' raw 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"benchmark '"$BENCH"'\nhelp\n"); s.settimeout(30); b=b""
-while b"ok help" not in b: b+=s.recv(999)
-l=b.decode().splitlines(); assert l[0].startswith("ok write_mbps") and l[-1]=="ok help", l
+check "split + pipelined + CRLF"      0 '^ok diskd' raw 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"ver"); time.sleep(0.2); s.sendall(b"sion\r\nlist\nquit\n"); s.settimeout(5); b=b""
+while True:
+    c=s.recv(999)
+    if not c: break
+    b+=c
+print(b.decode(),end=""); assert b.endswith(b"ok bye\n")'
+check "a job's client waits; a pipelined request after it is answered in order" 0 '^ok write_mibs' raw 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"benchmark '"$BENCH"'\nversion\n"); s.settimeout(30); b=b""
+while b.count(b"\n")<2: b+=s.recv(999)
+l=b.decode().splitlines(); assert l[0].startswith("ok write_mibs") and l[1]=="ok diskd protocol 1", l
 print(b.decode(),end="")'
 check "5 clients: the 5th refused, then a slot frees" 0 '^refused ok, after close: ok help' raw 'import socket,sys,time
 c=[socket.socket(socket.AF_UNIX) for i in range(4)]
@@ -258,7 +265,10 @@ print("dropped after %d requests; other client: ok help" % n, end="")'
 check "daemon alive"                  0 '' kill -0 $D
 
 # automount: a second daemon with automount=1 mounts the clean file systems (in test mode: decisions in the log)
-mkdir -p "$ROOT/etc"; printf 'automount=1\n' > "$ROOT/etc/diskd.conf"
+# with the optional settings: timeout/eh_timeout on the new disks that have device/ (SCSI)
+mkdir -p "$ROOT/etc"
+printf 'automount=1\ntimeout=10\neh_timeout=5\ntimeout=0\ndirty_bytes=2M\n' > "$ROOT/etc/diskd.conf"
+for d in sda sdc sde sdf; do mkdir -p "$ROOT/sys/block/$d/device"; for f in timeout eh_timeout; do echo 30 > "$ROOT/sys/block/$d/device/$f"; done; done
 kill $D; wait $D 2>/dev/null
 rm -f "$SOCK"
 ./diskd-host -R "$ROOT" -S "$SOCK" > daemon2.log 2>&1 &
@@ -269,6 +279,12 @@ check "automount: clean ext4 sdc tried"       0 'diskd: job 1 sdc: err test mode
 check "automount: exFAT tried, refused"        0 'diskd: job 1 sda4: err fs not supported: exfat' cat daemon2.log
 check "automount: dirty sda2 mounted read-only" 0 'job 1 sda2: err test mode: .*would mount sda2 at /mnt/journal fs=ext3 ro=1 state_before=dirty' cat daemon2.log
 check "automount: mounted sda1 not tried"      0 '' bash -c "! grep -q 'job 1 sda1' daemon2.log"
+check "conf: values read"                      0 'timeout=10 eh_timeout=5$' cat daemon2.log
+check "conf: bad values refused"               0 'bad line: timeout=0' cat daemon2.log
+check "conf: unknown key refused"              0 'bad line: dirty_bytes=2M' cat daemon2.log
+check "conf: sde1's disk timeout"              0 '^10$' cat "$ROOT/sys/block/sde/device/timeout"
+check "conf: sdc eh_timeout"                   0 '^5$' cat "$ROOT/sys/block/sdc/device/eh_timeout"
+check "conf: no device/ dir: not created"      0 '' bash -c "! [ -e '$ROOT/sys/block/sdd/device/timeout' ]"
 check "automount: daemon alive"                0 '' kill -0 $D2
 kill $D2; wait $D2 2>/dev/null
 echo "--- daemon log"; cat daemon.log daemon2.log

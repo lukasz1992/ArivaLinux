@@ -149,7 +149,7 @@ void info_audio(const struct info_audio *a)
 	publish(INFO_AUDIO, b);
 }
 
-/* pool_bytes: what this source holds of the boot-time video pool, as the caller summed it (core/play.c) */
+/* pool_bytes: what this source holds of the boot-time video pool, as the caller summed it (sinks/video/vmem.c) */
 void info_kernel(const struct info_kernel *k)
 {
 	char b[INFO_LINE];

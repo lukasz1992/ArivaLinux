@@ -51,7 +51,7 @@ index 2b349b9e..746db98d 100644
 --- a/arch/mips/ali-c3503d/Makefile
 +++ b/arch/mips/ali-c3503d/Makefile
 @@ -5,2 +5,3 @@
- obj-y := setup.o irq.o dev-usb.o dev-flash.o dev-gma.o dev-display.o dev-ir.o dev-dvb.o gpio.o wdt.o rtc.o pmu.o i2c-scb.o otp.o
+ obj-y := setup.o irq.o dev-usb.o dev-flash.o dev-gma.o dev-display.o dev-ir.o dev-dvb.o pool.o blkcache.o gpio.o wdt.o rtc.o pmu.o i2c-scb.o otp.o
  obj-$(CONFIG_DEBUG_FS) += debug.o
 +obj-$(CONFIG_ALI_BOARD_ARIVA54) += board-ariva54.o
 diff --git a/drivers/media/rc/keymaps/Makefile b/drivers/media/rc/keymaps/Makefile

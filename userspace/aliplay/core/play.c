@@ -26,13 +26,10 @@
 #include "ali-ve.h"
 #include "disp.h"
 #include "ring.h"
+#include "vmem.h"
 #include "audio_dec.h"
 #include "info.h"
 
-#define ALI_VBV_REGION	0x300000u	/* ALI_VBV_SIZE: the whole VBV region, the ring is its start */
-/* ali-dmx's TS ring (RING_SIZE = 8192 x 188, the ALI_TS_RING_SIZE region of the video pool): every packet the TSG
-   plays goes through it.  No ioctl reports it: the kernel's constant, for "event info kernel" */
-#define TS_RING_BYTES	(8192u * 188u)
 
 /* m2vplay (built as a library) */
 int avc_open(void);
@@ -65,7 +62,10 @@ static int start_thread(pthread_t *t, void *(*fn)(void *), void *arg, size_t sta
 
 	if (pthread_attr_init(&a))
 		return -1;
-	pthread_attr_setstacksize(&a, stack);
+	/* no-MMU: a thread is one mapping of guard + stack + TLS.  musl's 8 KiB guard (which protects nothing here) would
+	   push it into the next power of two: without it, and 2 KiB left for the TLS, "stack" is the whole mapping */
+	pthread_attr_setguardsize(&a, 0);
+	pthread_attr_setstacksize(&a, stack - 2048);
 	r = pthread_create(t, &a, fn, arg);
 	pthread_attr_destroy(&a);
 	return r;
@@ -280,7 +280,6 @@ static int play_body(const char *file, const struct play_opts *o, int64_t start_
 	struct feeder fd_feed;
 	struct audio au = { .dmx = -1 };
 	pthread_t feed_th, audio_th;
-	struct ali_ve_alloc alloc;
 	struct stat sb;
 	struct tsrc *src = NULL;
 	int ts = -1, ve = -1, vdmx = -1, have_audio = 0;
@@ -439,15 +438,12 @@ psi_done:
 		return audio_only(src, apid);
 
 	/* from here every way out goes through `out`: the threads are stopped and joined, the devices closed */
-	/* decoder: every slot and the whole VBV region first (ALLOC detaches a ring), then the ring */
+	/* decoder: the stream buffer first (ALLOC detaches a ring), then the ring; the decoder takes the frame stores when
+	   it knows the picture size (vmem_frames) */
 	ve = open("/dev/alive", O_RDWR);
 	if (ve < 0) { perror("/dev/alive"); goto out; }
-	memset(&alloc, 0, sizeof(alloc));
-	alloc.width = 1920;
-	alloc.height = 1088;
-	alloc.frames = 8;
-	alloc.vbv_size = ALI_VBV_REGION;
-	if (ioctl(ve, ALI_VE_IOCALLOC, &alloc) < 0) { perror("ALI_VE_IOCALLOC"); goto out; }
+	if (vmem_open(ve))
+		goto out;
 	{
 		int rr = ring_attach(ve);
 
@@ -456,24 +452,6 @@ psi_done:
 				play_err = "out of memory";
 			goto out;
 		}
-	}
-	{
-		/* "event info kernel": what this source holds.  pool_bytes = the frames (frames x frame_bytes; the
-		   slots themselves are ALI_FRAME_SIZE apart), the whole VBV region (the stream ring and its AU / SC
-		   records, ALI_VE_IOCRING) and the demux's TS ring.  Not counted: the pool's fixed regions every
-		   source shares whatever its format (OSD frame buffer, DE aux, AVC command ring, MAF, MB col /
-		   neighbour) */
-		struct ali_ve_pool pool;
-		struct info_kernel k = { .frames = alloc.frames, .vbv_ring_bytes = ring_size(),
-					 .ts_ring_bytes = TS_RING_BYTES };
-
-		if (ioctl(ve, ALI_VE_IOCPOOL, &pool) == 0) {
-			k.frame_bytes = pool.frame_size;
-			k.vbv_bytes = pool.vbv_size;
-		}
-		ring_records(&k.au_records, &k.sc_records);
-		k.pool_bytes = k.frames * k.frame_bytes + k.vbv_bytes + k.ts_ring_bytes;
-		info_kernel(&k);
 	}
 
 	/* dvr0 for writing switches DMX0's input to the TS generator (live: the demod's stays) */

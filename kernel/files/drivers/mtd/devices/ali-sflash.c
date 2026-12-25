@@ -29,7 +29,9 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/sched.h>
+#include <linux/slab.h>
 #include <linux/string.h>
+#include <asm/unaligned.h>
 
 #define SF_INS		0
 #define SF_FMT		1
@@ -291,9 +293,98 @@ static int ali_sf_write(struct mtd_info *mtd, loff_t to, size_t len,
 	return ret;
 }
 
+/*
+ * The maincode chunk's own header decides where the region ends (docs/rootfs-layout.md): the loader walks the
+ * chunk chain by span (header +8), so the next chunk (osd_string) sits at maincode + span, which differs between
+ * the vendor images (0x58D400, 0x59BC00, 0x59C200).  The board table gives the defaults; "maincode" is cut at the
+ * last erase block before the next chunk's header and "osd_string" starts at that header.
+ */
+#define CHUNK_HDR	128
+#define SQUASHFS_MAGIC_LE	0x73717368	/* "hsqs" */
+
+static struct mtd_partition *ali_sf_part(struct mtd_partition *p, int n, const char *name)
+{
+	for (; n > 0; n--, p++)
+		if (!strcmp(p->name, name))
+			return p;
+	return NULL;
+}
+
+static int ali_sf_read_be32(struct ali_sf *sf, loff_t off, u32 *v)
+{
+	size_t got = 0;		/* ali_sf_read adds to *retlen (mtd_read() zeroes it, a direct call must) */
+	__be32 b;
+	int ret = ali_sf_read(&sf->mtd, off, 4, &got, (u_char *)&b);
+
+	if (ret || got != 4) {
+		pr_warn("ali-sflash: read at %#llx failed (%d)\n", (unsigned long long)off, ret);
+		return ret ? ret : -EIO;
+	}
+	*v = be32_to_cpu(b);
+	return 0;
+}
+
+static void ali_sf_fix_maincode(struct ali_sf *sf, struct mtd_partition *parts, int n)
+{
+	struct mtd_partition *mc = ali_sf_part(parts, n, "maincode"), *osd = ali_sf_part(parts, n, "osd_string");
+	u64 next, osd_end;
+	u32 span;
+
+	if (!mc || !osd || ali_sf_read_be32(sf, mc->offset + 8, &span))
+		return;
+	next = mc->offset + span;
+	osd_end = osd->offset + osd->size;
+	if (span < CHUNK_HDR || next <= mc->offset + SF_SECTOR || next >= osd_end) {
+		pr_warn("ali-sflash: maincode span %#x not plausible, board table kept\n", span);
+		return;
+	}
+	mc->size = round_down(next, SF_SECTOR) - mc->offset;
+	osd->offset = next;
+	osd->size = osd_end - next;
+}
+
+/* squashfs at the first erase block after the chunk stream -> "rootfs" (read-only), the rest of the region ->
+ * "rootfs_data" (read-write, jffs2), appended to parts[] (room for 2 more): they are registered together with the
+ * board table (mtd8, mtd9), so root=/dev/mtdblock8 is there before the kernel mounts the root.  Returns the new count. */
+static int ali_sf_split_maincode(struct ali_sf *sf, struct mtd_partition *parts, int n)
+{
+	struct mtd_partition *mc = ali_sf_part(parts, n, "maincode");
+	u8 sb[48];
+	u64 sq, sqlen, used, end;
+	u32 len;
+	size_t got = 0;		/* see ali_sf_read_be32 */
+
+	if (!mc || ali_sf_read_be32(sf, mc->offset + 4, &len))
+		return n;
+	end = mc->offset + mc->size;
+	sq = mc->offset + round_up((u64)16 + len, SF_SECTOR);
+	if (len < CHUNK_HDR - 16 || sq >= end ||
+	    ali_sf_read(&sf->mtd, sq, sizeof(sb), &got, sb) || got != sizeof(sb) ||
+	    get_unaligned_le32(sb) != SQUASHFS_MAGIC_LE) {
+		pr_info("ali-sflash: no squashfs after the maincode chunk\n");
+		return n;
+	}
+	used = get_unaligned_le64(sb + 40);
+	sqlen = round_up(used, SF_SECTOR);
+	if (!used || sq + sqlen > end) {
+		pr_warn("ali-sflash: squashfs at %#llx: bad size %#llx\n", sq, used);
+		return n;
+	}
+	parts[n++] = (struct mtd_partition){ .name = "rootfs", .offset = sq, .size = sqlen,
+					     .mask_flags = MTD_WRITEABLE };
+	if (end - (sq + sqlen) >= 5 * SF_SECTOR)	/* jffs2 needs at least 5 erase blocks */
+		parts[n++] = (struct mtd_partition){ .name = "rootfs_data", .offset = sq + sqlen,
+						     .size = end - (sq + sqlen) };
+	else
+		pr_warn("ali-sflash: no room for rootfs_data after the squashfs\n");
+	return n;
+}
+
 static int ali_sf_probe(struct platform_device *pdev)
 {
 	const struct physmap_flash_data *pdata = dev_get_platdata(&pdev->dev);
+	struct mtd_partition *parts;
+	int n;
 	struct resource *win, *regs;
 	struct ali_sf *sf;
 
@@ -344,8 +435,15 @@ static int ali_sf_probe(struct platform_device *pdev)
 	sf->mtd._erase = ali_sf_erase;
 	platform_set_drvdata(pdev, sf);
 
-	return mtd_device_register(&sf->mtd, pdata ? pdata->parts : NULL,
-				   pdata ? pdata->nr_parts : 0);
+	if (!pdata || !pdata->nr_parts)
+		return mtd_device_register(&sf->mtd, NULL, 0);
+	parts = devm_kcalloc(&pdev->dev, pdata->nr_parts + 2, sizeof(*parts), GFP_KERNEL);
+	if (!parts)
+		return -ENOMEM;
+	memcpy(parts, pdata->parts, pdata->nr_parts * sizeof(*parts));
+	ali_sf_fix_maincode(sf, parts, pdata->nr_parts);
+	n = ali_sf_split_maincode(sf, parts, pdata->nr_parts);
+	return mtd_device_register(&sf->mtd, parts, n);
 }
 
 static int ali_sf_remove(struct platform_device *pdev)

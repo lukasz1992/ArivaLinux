@@ -13,9 +13,7 @@
 #include <linux/nl80211.h>
 #include "nl.h"
 #include "wpa.h"
-#ifdef NETWORKD_OWE
 #include "owe.h"
-#endif
 
 #ifndef SOL_NETLINK
 #define SOL_NETLINK 270
@@ -207,10 +205,8 @@ static void parse_ies(struct bss *b, const uint8_t *p, int len)
 			}
 			b->rsn_ok = !wpa_rsn_parse(p, p[1] + 2, &b->akm, &b->mfpc, &b->mfpr);
 #endif
-#ifdef NETWORKD_WPA3
 		} else if (p[0] == 244 && p[1] >= 1) {	/* RSNXE: bit 5 SAE H2E */
 			b->h2e = !!(p[2] & 0x20);
-#endif
 		}
 		len -= p[1] + 2;
 		p += p[1] + 2;
@@ -281,7 +277,6 @@ int nl_connect(struct nl *n, int ifindex, const char *ssid, const uint8_t *bssid
 	return talk(n, &m, NULL, NULL);
 }
 
-#if defined(NETWORKD_WPA3) || defined(NETWORKD_OWE)
 int nl_auth_sae(struct nl *n, int ifindex, const uint8_t *bssid, uint32_t freq, const char *ssid,
 		const uint8_t *sae, int sae_len)
 {
@@ -324,7 +319,6 @@ int nl_deauth(struct nl *n, int ifindex, const uint8_t *bssid)
 	put16(&m, NL80211_ATTR_REASON_CODE, 3);		/* deauth leaving */
 	return talk(n, &m, NULL, NULL);
 }
-#endif
 
 int nl_disconnect(struct nl *n, int ifindex)
 {
@@ -418,7 +412,7 @@ int nl_get_station(struct nl *n, int ifindex, const uint8_t *mac, struct sta *s)
 	return talk(n, &m, sta_cb, s);
 }
 
-int nl_event(struct nl *n, int *status)
+int nl_event(struct nl *n, int ifindex, int *status)
 {
 	static uint8_t rb[8192];
 	struct nlmsghdr *h;
@@ -432,6 +426,8 @@ int nl_event(struct nl *n, int *status)
 		if (h->nlmsg_type != n->family)
 			continue;
 		parse((const uint8_t *)g + GENL_HDRLEN, (int)(h->nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN), tb, NL80211_ATTR_MAX);
+		if (tb[NL80211_ATTR_IFINDEX] && (int)get32(tb[NL80211_ATTR_IFINDEX]) != ifindex)
+			continue;			/* another adapter's */
 		switch (g->cmd) {
 		case NL80211_CMD_NEW_SCAN_RESULTS: ev = NL_EV_SCAN_DONE; break;
 		case NL80211_CMD_SCAN_ABORTED: ev = NL_EV_SCAN_ABORTED; break;
@@ -440,9 +436,7 @@ int nl_event(struct nl *n, int *status)
 			if (tb[NL80211_ATTR_MAC])
 				memcpy(n->bssid, DATA(tb[NL80211_ATTR_MAC]), 6);
 			*status = tb[NL80211_ATTR_STATUS_CODE] ? *(const uint16_t *)DATA(tb[NL80211_ATTR_STATUS_CODE]) : 1;
-#if defined(NETWORKD_WPA3) || defined(NETWORKD_OWE)
 			n->owe_dh_len = 0;
-#ifdef NETWORKD_OWE
 			if (tb[NL80211_ATTR_RESP_IE]) {
 				const uint8_t *e = owe_elem(DATA(tb[NL80211_ATTR_RESP_IE]), (int)DLEN(tb[NL80211_ATTR_RESP_IE]));
 
@@ -451,8 +445,6 @@ int nl_event(struct nl *n, int *status)
 					memcpy(n->owe_dh, e, (size_t)n->owe_dh_len);
 				}
 			}
-#endif
-#endif
 			break;
 		case NL80211_CMD_NOTIFY_CQM:
 			if (tb[NL80211_ATTR_CQM]) {
@@ -470,7 +462,6 @@ int nl_event(struct nl *n, int *status)
 			ev = NL_EV_DISCONNECT;
 			*status = tb[NL80211_ATTR_REASON_CODE] ? *(const uint16_t *)DATA(tb[NL80211_ATTR_REASON_CODE]) : 0;
 			break;
-#if defined(NETWORKD_WPA3) || defined(NETWORKD_OWE)
 		case NL80211_CMD_AUTHENTICATE:		/* SAE reply (mlme group); no frame: timed out */
 			ev = NL_EV_AUTH;
 			n->frame_len = tb[NL80211_ATTR_FRAME] ? (int)DLEN(tb[NL80211_ATTR_FRAME]) : 0;
@@ -494,7 +485,6 @@ int nl_event(struct nl *n, int *status)
 			ev = NL_EV_DISCONNECT;
 			*status = tb[NL80211_ATTR_REASON_CODE] ? *(const uint16_t *)DATA(tb[NL80211_ATTR_REASON_CODE]) : 0;
 			break;
-#endif
 		}
 	}
 	return ev;

@@ -8,9 +8,9 @@
      gcc -std=gnu11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
          -Idecoders -Idemux -Isources -Isinks/video -Isinks/audio -Icore -o /tmp/parse_test test/parse_test.c \
          demux/ts.c demux/pes.c core/state.c core/info.c sinks/video/avc_dpb.c sinks/video/disp.c \
-         sinks/video/ring.c sinks/video/hwdbg.c sinks/video/m2vplay.c decoders/audio_dec.c decoders/mp2.c \
+         sinks/video/ring.c sinks/video/vmem.c sinks/video/hwdbg.c sinks/video/m2vplay.c decoders/audio_dec.c decoders/mp2.c \
          decoders/mp2_tab.c decoders/synth32.c decoders/ac3.c decoders/ac3_tab.c decoders/aac.c decoders/aac_sbr.c \
-         decoders/aac_ps.c decoders/aac_tab.c -lpthread
+         decoders/aac_ps.c decoders/aac_tab.c decoders/mp3.c decoders/mp3_tab.c -lpthread
      /tmp/parse_test FILE.ts...  (exit 0 = no sanitizer report) */
 #include "../sinks/video/avc.c"
 #include "state.h"

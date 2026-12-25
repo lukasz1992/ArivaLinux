@@ -8,7 +8,7 @@ CONFIG_SMP=n
 # -Os (the 'Optimize for size' choice): set here, not in configs/kernel.frag, so the merge does not override a choice
 CONFIG_CC_OPTIMIZE_FOR_SIZE=y
 CONFIG_CMDLINE_BOOL=y
-CONFIG_CMDLINE="console=ttyS0,115200e8 nowait rdinit=/sbin/initd"
+CONFIG_CMDLINE="console=ttyS0,115200e8 nowait root=/dev/mtdblock8 rootfstype=squashfs ro init=/sbin/initd"
 # EXPERT unhides the prompts of VT/VGA_CONSOLE; without it their
 # "default y" wins and the dummy VT console grabs the console before
 # ttyS0 exists, silencing the boot log.
@@ -20,11 +20,9 @@ CONFIG_SERIAL_8250_CONSOLE=y
 # CONFIG_VT is not set
 # CONFIG_VGA_CONSOLE is not set
 
-# Built-in initramfs: the kernel starts /sbin/initd (rdinit=), see the list file.
-CONFIG_BLK_DEV_INITRD=y
-CONFIG_INITRAMFS_SOURCE="arch/mips/ali-c3503d/initramfs.list arch/mips/ali-c3503d/rootfs/"
-CONFIG_INITRAMFS_ROOT_UID=0
-CONFIG_INITRAMFS_ROOT_GID=0
+# No initramfs: root is the squashfs partition "rootfs" (root= in CMDLINE, configs/kernel.frag), init /sbin/initd.
+# The /dev/console the kernel opens before mounting it comes from init/noinitramfs.c.
+# CONFIG_BLK_DEV_INITRD is not set
 
 # Networking (kernel side only for now): r8152 and the wireless stack
 # for the rt5370 stick need the core; INET for future userland.

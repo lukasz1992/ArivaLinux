@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <time.h>
 #include <sound/asound.h>
+#include "pages.h"
 #include "state.h"
 #include "mp2.h"
 #include "mp3.h"
@@ -112,12 +113,12 @@ void *audio_main(void *arg)
 {
 	struct audio *a = arg;
 	/* es_buf: a whole PES (E-AC-3 at 1.4 Mbit/s with 6 frames a PES: about 24 KB) */
-	enum { IN_SZ = 65536, ES_SZ = 32768 };
-	uint8_t *in = malloc(IN_SZ), *es_buf = malloc(ES_SZ);
+	enum { IN_SZ = 65536, ES_SZ = 32768, PCM_IN_SZ = sizeof(int16_t) * 2 * AAC_MAX_SAMPLES, BURST_SZ = 8192 };
+	uint8_t *in = pages_alloc(IN_SZ), *es_buf = pages_alloc(ES_SZ);
 	/* a frame: 384 / 1152 (MPEG audio), 256..1536 (AC-3 / E-AC-3), 1024 / 2048 a raw block (AAC) stereo frames;
 	   resampled to 48 kHz in pieces that fit res (pcm_out) */
-	int16_t *pcm_in = malloc(sizeof(int16_t) * 2 * AAC_MAX_SAMPLES), *res = malloc(sizeof(int16_t) * 2 * RES_FRAMES);
-	uint8_t *burst = malloc(8192);		/* the longest burst: a DTS frame of 2048 samples */
+	int16_t *pcm_in = pages_alloc(PCM_IN_SZ), *res = malloc(sizeof(int16_t) * 2 * RES_FRAMES);
+	uint8_t *burst = pages_alloc(BURST_SZ);		/* the longest burst: a DTS frame of 2048 samples */
 	size_t in_len = 0, es_n = 0, pts_at = (size_t)-1;
 	uint64_t pts = 0, next_pts = 0;
 	/* ac3: AC-3 or E-AC-3 (one decoder); the bypass takes AC-3 only (an E-AC-3 burst is Pc 21, 4x longer) */
@@ -135,7 +136,7 @@ void *audio_main(void *arg)
 	if (pcm < 0 || !in || !es_buf || !pcm_in || !res || !burst || !ck.zero) {
 		if (pcm >= 0)
 			close(pcm);
-		free(in); free(es_buf); free(pcm_in); free(res); free(burst); free(ck.zero);
+		pages_free(in, IN_SZ); pages_free(es_buf, ES_SZ); pages_free(pcm_in, PCM_IN_SZ); free(res); pages_free(burst, BURST_SZ); free(ck.zero);
 		audio_gone = 1;		/* no sound: the video runs free (disp.c; the display may not be open yet) */
 		if (a->sync)
 			disp_set_clock(disp_clock() >= 0 ? disp_clock() : 0, 0);
@@ -388,6 +389,6 @@ void *audio_main(void *arg)
 	printf("tsplay: audio: %lu frames played, %lu dropped (before the first picture or repeated), %lu clock holds, "
 	       "%lu steers, %lu gaps, %lu ms silence, %lu video releases, %lu ms video skipped at the start\n", frames,
 	       ck.dropped, ck.holds, ck.steers, ck.gaps, ck.silence_ms, ck.releases, ck.skipped_ms);
-	free(in); free(es_buf); free(pcm_in); free(res); free(burst); free(ck.zero);
+	pages_free(in, IN_SZ); pages_free(es_buf, ES_SZ); pages_free(pcm_in, PCM_IN_SZ); free(res); pages_free(burst, BURST_SZ); free(ck.zero);
 	return NULL;
 }

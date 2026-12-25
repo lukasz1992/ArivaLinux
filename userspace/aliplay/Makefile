@@ -3,6 +3,7 @@
 #   make            the target build (CC from the SDK stage, else mipsel-sdk-cc), outputs ./aliplayerd and ./aliplay
 #   make install    copy both to $(OUT)
 #   make host       host check build: aliplayerd with test/play_stub.c instead of the playback
+#   make pool-test  the video decoders on ES files + video pool check, for the box / AliSimulator (test/pool_test.c)
 #   make check      host build of the audio decoders and the md5 check (test/md5_check.sh)
 CROSS_CC ?= mipsel-sdk-cc		# the SDK stage passes CC=; by hand: the wrapper from out/<board>/bin on the PATH
 HOST_CC ?= gcc
@@ -23,7 +24,7 @@ DEC = decoders/mp2.c decoders/mp2_tab.c decoders/synth32.c decoders/ac3.c decode
 DEMUX = demux/ts.c demux/dmx.c demux/pes.c
 SRC = sources/dvr_pump.c sources/tsmux.c sources/tsrc.c sources/tsrc_ts.c sources/mp4.c sources/ps.c sources/mp3_src.c \
       sources/wav.c
-VIDEO = sinks/video/avc.c sinks/video/avc_dpb.c sinks/video/disp.c sinks/video/ring.c sinks/video/hwdbg.c \
+VIDEO = sinks/video/avc.c sinks/video/avc_dpb.c sinks/video/disp.c sinks/video/ring.c sinks/video/vmem.c sinks/video/hwdbg.c \
         sinks/video/m2vplay.c
 AUDIO = sinks/audio/alsa.c
 CORE = core/state.c core/aclock.c core/audio.c core/play.c core/info.c
@@ -55,6 +56,13 @@ aliplayerd: $(OBJ_DEC) $(OBJ_REST)
 aliplay: $(OBJ_CLIENT) build/daemon/pfmt.o
 	$(CC) $(LDFLAGS) -o $@ $(OBJ_CLIENT) build/daemon/pfmt.o
 
+# the decoders on ES files, with a check of the video pool's free part (see the file); not in the image
+POOL_TEST = test/pool_test.c sinks/video/avc.c sinks/video/avc_dpb.c sinks/video/disp.c sinks/video/vmem.c \
+	    sinks/video/hwdbg.c sinks/video/m2vplay.c core/state.c core/info.c daemon/pfmt.c
+pool-test:
+	$(CC) $(WARN) $(OPT_REST) $(PFMT) $(INC) $(LDFLAGS) -o pool_test $(POOL_TEST) $(LDLIBS)
+	$(CC) $(WARN) $(OPT_REST) $(INC) $(LDFLAGS) -o pool_stress test/pool_stress.c
+
 host: CC = $(HOST_CC)
 host: CFLAGS = -Wall -Wextra -O2 -g -DALIPLAY_SOCK=\"/tmp/aliplayerd-host.sock\"
 host:
@@ -65,8 +73,8 @@ check:
 	test/md5_check.sh /tmp/aliplay_md5
 
 clean:
-	rm -rf build aliplayerd aliplay aliplayerd-host aliplay-host
+	rm -rf build aliplayerd aliplay aliplayerd-host aliplay-host pool_test pool_stress
 
 -include $(DEPS)
 
-.PHONY: all install host check clean
+.PHONY: all install pool-test host check clean

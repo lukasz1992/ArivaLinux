@@ -1,41 +1,72 @@
 /* initd: one small PID 1 instead of busybox init + watchdog + telnetd + a permanent login.
  *
- *  - mounts the pseudo file systems, runs /etc/init.d/S05modules, starts the daemons listed in /etc/initd.conf
- *    (default: networkd) and restarts any of them that dies (not more often than every RESTART_MS)
- *  - SIGTERM / SIGUSR1 / SIGUSR2 (busybox reboot / halt / poweroff): stop the other programs, then the daemons in reverse order
- *    (SIGTERM, 10 s each: diskd, listed first, unmounts the disks last), kill what is left, sync, unmount what is under /mnt, reboot(2)
+ *  - boot sequence (PID 1 only; see rootfs/layout in docs/rootfs-layout.md):
+ *      1. mount proc, sys, debugfs, devtmpfs, devpts; open /dev/watchdog (timeout 5 s)
+ *      2. root switch (root_switch): the kernel mounted the squashfs partition "rootfs" as / (read-only, no initramfs);
+ *         jffs2 partition "rootfs_data" on /overlay (if it does not mount: MEMERASE of the partition, mount again,
+ *         else tmpfs), overlay on /newroot (lowerdir=/, upperdir=/overlay/upper), /proc /sys /dev /overlay moved into
+ *         /newroot, pivot_root (squashfs -> /rom).  rootfs_data is found by NAME in /proc/mtd.
+ *         Any failure: fail-open, stay on the read-only squashfs.
+ *         Then /tmp, /run, /var/log: tmpfs (logs never go to flash).
+ *         During the switch the watchdog timeout is ROOT_WDT_TIMEOUT (a first jffs2 mount or an erase can take seconds).
+ *      3. lo up, hostname from /etc/hostname (the new root's copy)
+ *      4. /etc/initd.conf (written with the defaults when it is missing); uart=0: the console goes blind
+ *      5. kernel modules (modules_start): MODALIAS becomes the kernel's modprobe and uevent helper, then one MODALIAS
+ *         run over the aliases of the devices already in /sys (a device that shows up later loads its module itself)
+ *      5a. /etc/sysctl.conf (sysctl_load): "key = value" lines written to /proc/sys (a missing file: nothing)
+ *      6. the startNN= commands in number order, one at a time; a command still running after CMD_WAIT_MS is killed
+ *         (the watchdog is fed while waiting); its output goes to the log only when it fails
+ *      7. the daemons listed in /etc/initd.conf, restarted when they die (not more often than every RESTART_MS)
+ *  - SIGTERM / SIGUSR1 / SIGUSR2 (busybox reboot / halt / poweroff): the stopNN= commands in number order, stop the other
+ *    programs, then the daemons in reverse order (SIGTERM, STOP_MS each: diskd, listed first, unmounts the disks last;
+ *    pvrd writes its recording out on SIGTERM), kill what is left, sync, unmount what is under /mnt, reboot(2)
  *  - feeds /dev/watchdog from its main loop (reset when init stops feeding: WDT_TIMEOUT seconds)
  *  - logging: /dev/log (syslog datagrams), /dev/kmsg (kernel messages, new ones only; boot messages stay in dmesg) and
  *    the stdout/stderr of the daemons go to /var/log/messages; at LOG_MAX bytes it is renamed to messages.1 (the old
  *    messages.1 is removed), so at most 2 * LOG_MAX bytes of RAM
- *  - UART console: prints a prompt, waits for a byte, then runs /bin/login on it; back to waiting after logout
- *  - telnet: listens on port 23 (or as set in /etc/initd.conf, can be off), runs "telnetd -i" with the connection as stdio only while a client is connected
+ *  - UART console (uart=1): prints a prompt, waits for a byte, then runs /bin/login on it; back to waiting after logout
+ *  - telnet (telnetd=1): listens on port 23, runs "telnetd -i" with the connection as stdio only while a client is connected
  *
- * /etc/initd.conf: one daemon per line, "PATH [ARG...]" split on blanks (no quoting); empty lines and lines starting
- * with # are ignored; at most MAX_DAEMONS lines.  The line "telnet off" (or "telnet PORT") sets the telnet listener
- * (default: port 23).  Each daemon's output is logged under its file name.
+ * /etc/initd.conf: one daemon per line, "PATH [ARG...]"; empty lines and lines starting with # are ignored; at most
+ * MAX_DAEMONS daemons.  Options are "key=value" lines: uart=0|1 (login prompt and console on ttyS0; 0: blind - kernel
+ * console off, no output there; default 1), telnetd=0|1 (default 1), startNN=PATH [ARG...] / stopNN=PATH [ARG...]
+ * (NN 1..MAX_CMD: a command run once at boot / at shutdown, in number order).  Arguments are split on blanks; "..."
+ * keeps blanks, \" and \\ inside it.  No shell: PATH is executed directly (sh -c "..." for shell syntax).  Each
+ * daemon's output is logged under its file name, a command's under startNN/stopNN.  The defaults: conf_default.
  * Only init and the listed daemons stay resident; busybox is in RAM only while a session is open (no-MMU: every process
  * has its own copy of the binary).  Everything runs in one poll() loop, children are started with vfork.
- * INITD_TEST=1 (or a PID other than 1): no mounts, no modules, no watchdog, ports from INITD_TELNET_PORT.
+ * /etc/sysctl.conf: the format of procps sysctl -p: "key = value" (key with dots, net.ipv4.tcp_rmem, or slashes; the
+ * value is written as it is, inner blanks kept: "4096 87380 262144"); # and ; start a comment line; a key starting
+ * with '-' is not reported when it does not exist.  Each line that fails is logged under "sysctl".
+ * INITD_TEST=1 (or a PID other than 1): no mounts, no modules, no watchdog, ports from INITD_TELNET_PORT; with
+ * INITD_CONF=FILE its daemons and startNN/stopNN commands run (stop at SIGTERM, then exit); with INITD_SYSCTL=FILE
+ * that file is applied under INITD_SYSCTL_DIR (default /proc/sys).
  */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/klog.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <net/if.h>
 #include <linux/watchdog.h>
+#include <mtd/mtd-abi.h>
+#include <dirent.h>
 #include <sys/un.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -51,23 +82,77 @@
 #define LOG_FILE	LOG_DIR "/messages"
 #define MAX_TELNET	2
 #define MAX_DAEMONS	8
-#define MAX_ARGS	8
+#define MAX_ARGS	16
+#define MAX_CMD		99		/* startNN= / stopNN=: NN 1..MAX_CMD */
 #define RESTART_MS	1000
 #define BACKOFF_MAX_MS	60000		/* a daemon that keeps dying: restarted at most this rarely */
 #define STABLE_MS	30000		/* a daemon that ran this long starts again from RESTART_MS */
 #define STOP_MS		10000		/* shutting down: how long a program is given to end after SIGTERM */
 #ifndef CONF_FILE
 #define CONF_FILE	"/etc/initd.conf"
+#define SYSCTL_FILE	"/etc/sysctl.conf"
 #endif
 #define UART		"/dev/ttyS0"
 #define PROMPT		"\nPress any key to activate the console\n"	/* OPOST/ONLCR adds the \r */
-#define MODULES_WAIT_MS	30000		/* S05modules: the watchdog is fed while waiting, at most this long */
+#define CMD_WAIT_MS	5000		/* each startNN command: the watchdog is fed while waiting, at most this long */
+#define MODULES_WAIT_MS	30000		/* the one modalias run over the devices already there (probes, firmware) */
+#define STOP_WAIT_MS	5000		/* each stopNN command at shutdown */
+#define ROOT_WDT_TIMEOUT 30		/* watchdog timeout during the root switch (jffs2 mount / MEMERASE may take seconds) */
+#define MTD_LIST	"/proc/mtd"
+#ifndef MODALIAS
+#define MODALIAS	"/sbin/modalias"	/* userspace/modalias: next to initd */
+#endif
+#define NEWROOT		"/newroot"
 
 static int test;
 static struct termios tio_sane;			/* the UART settings before initd changed them: login gets these */
 static int tio_have;
 static pid_t pid_login, pid_tel[MAX_TELNET];
 static int wdt = -1;
+static int log_nofile;				/* set when /var/log is not a tmpfs: nothing is logged to flash */
+
+static void feed(void)				/* keep the watchdog happy */
+{
+	if (wdt >= 0)
+		write(wdt, "k", 1);
+}
+
+static void log_line(const char *tag, const char *msg, size_t n);	/* defined in the log section below */
+
+/* lines that start with "root:" (the root switch) or "exec:" (a program that could not be started) also go to the kernel log: dmesg and the UART show them even when
+   the switch failed: early on there is no /var/log at all (read-only squashfs), and the box may be off the network */
+static void log_kernel(const char *s, size_t n)
+{
+	int fd;
+
+	if ((strncmp(s, "root:", 5) && strncmp(s, "exec:", 5)) || (fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC)) < 0)
+		return;
+	char m[200];
+	int k = snprintf(m, sizeof(m), "<3>initd: %.*s\n", (int)n, s);	/* <3> = KERN_ERR: on the console */
+
+	if (write(fd, m, (size_t)(k < (int)sizeof(m) ? k : (int)sizeof(m) - 1)) < 0) {
+		/* nothing else to report it to */
+	}
+	close(fd);
+}
+
+static void logm(const char *s)
+{
+	log_kernel(s, strlen(s));
+	log_line("init", s, strlen(s));
+}
+
+/* "<what>: <strerror>" */
+static void logerr(const char *what, int err)
+{
+	char m[160];
+	size_t n = (size_t)snprintf(m, sizeof(m), "%s: %s", what, strerror(err));
+
+	if (n >= sizeof(m))
+		n = sizeof(m) - 1;
+	log_kernel(m, n);
+	log_line("init", m, n);
+}
 
 static long now_ms(void)
 {
@@ -109,6 +194,10 @@ static void log_open(void)
 {
 	struct stat st;
 
+	if (log_nofile) {
+		logfd = -1;
+		return;
+	}
 	logfd = open(LOG_FILE, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
 	logsize = logfd >= 0 && !fstat(logfd, &st) ? (size_t)st.st_size : 0;
 }
@@ -207,18 +296,136 @@ struct daemon {
 };
 static struct daemon dm[MAX_DAEMONS];
 static int ndm;
-static int telnet_port = 23;			/* 0: no telnet listener ("telnet off" in the configuration file) */
+static int telnet_port = 23;			/* 0: no telnet listener (telnetd=0 in the configuration file) */
+static int uart_on = 1;				/* 0: no login prompt on the UART (uart=0) */
+static char *cmds[2][MAX_CMD + 1];		/* [0] startNN, [1] stopNN: the text after '=' (heap) */
+
+/* split a line in place into av[] (at most max, NULL terminated): blanks separate, "..." keeps blanks, \" and \\
+   inside quotes; the number of arguments */
+static int split_args(char *s, char **av, int max)
+{
+	int n = 0;
+
+	for (;;) {
+		char *o;
+
+		s += strspn(s, " \t");
+		if (!*s || n == max)
+			break;
+		av[n++] = o = s;
+		while (*s && *s != ' ' && *s != '\t') {
+			if (*s != '"') {
+				*o++ = *s++;
+				continue;
+			}
+			for (s++; *s && *s != '"'; *o++ = *s++)
+				if (*s == '\\' && (s[1] == '"' || s[1] == '\\'))
+					s++;
+			if (*s)
+				s++;
+		}
+		if (*s)
+			s++;
+		*o = 0;
+	}
+	av[n] = NULL;
+	return n;
+}
+
+/* an option line "key=value" of the configuration file: 1 taken (or rejected with a message), 0 not an option */
+static int conf_option(const char *p)
+{
+	const char *v = strchr(p, '=');
+	size_t k;
+	int on = -1;
+
+	if (!v || (strchr(p, '/') && strchr(p, '/') < v))
+		return 0;			/* a daemon: "PATH [ARG...]" */
+	for (k = (size_t)(v - p); k && (p[k - 1] == ' ' || p[k - 1] == '\t'); k--)
+		;				/* "key = value" too */
+	v += 1 + strspn(v + 1, " \t");
+	for (int w = 0; w < 2; w++) {			/* startNN= / stopNN= */
+		size_t kl = w ? 4 : 5;
+		char m[96], *e;
+		long nn;
+
+		if (k <= kl || strncmp(p, w ? "stop" : "start", kl) || p[kl] < '0' || p[kl] > '9')
+			continue;
+		nn = strtol(p + kl, &e, 10);
+		if (e != p + k || nn < 1 || nn > MAX_CMD || !*v) {
+			snprintf(m, sizeof(m), "initd.conf: %.*s: start1..%d=PATH [ARG...] expected: ignored",
+				 (int)(k < 20 ? k : 20), p, MAX_CMD);
+			logm(m);
+		} else {
+			if (cmds[w][nn]) {
+				snprintf(m, sizeof(m), "initd.conf: %.*s given twice: the last one counts", (int)k, p);
+				logm(m);
+				free(cmds[w][nn]);
+			}
+			cmds[w][nn] = strdup(v);
+		}
+		return 1;
+	}
+	if ((*v == '0' || *v == '1') && !v[1 + strspn(v + 1, " \t")])
+		on = *v == '1';
+	if (on >= 0 && k == 4 && !strncmp(p, "uart", 4))
+		uart_on = on;
+	else if (on >= 0 && k == 7 && !strncmp(p, "telnetd", 7))
+		telnet_port = on ? 23 : 0;
+	else
+		logm("initd.conf: unknown option (uart=0|1, telnetd=0|1, startNN=, stopNN=): ignored");
+	return 1;
+}
+
+/* /etc/initd.conf as written when there is none (the schema is in the file) */
+static const char conf_default[] =
+	"# initd: what runs all the time.  Read at boot only (reboot after a change).\n"
+	"# A missing file is written again with these defaults.\n"
+	"#\n"
+	"# Options (key=value):\n"
+	"#   uart=1     login prompt and console on the UART (ttyS0, 115200 8E1); 0 = blind: after this file is read no\n"
+	"#              prompt, no kernel messages, no script output there (the log still has everything)\n"
+	"#   telnetd=1  telnet on port 23 (login root); 0 = none\n"
+	"#   startNN=PATH [ARG...]  run once at boot, after the kernel modules and before the daemons (NN 1..99, in\n"
+	"#              number order, one at a time, killed after 5 s); stopNN=... the same at shutdown (5 s each).\n"
+	"#              Its output is logged only when it fails (exit status other than 0, or killed)\n"
+	"# Daemons, one per line: PATH [ARG...].  initd restarts a daemon that exits (at most every second).\n"
+	"# Arguments: split on blanks; \"...\" keeps blanks (\\\" and \\\\ inside).  No shell: sh -c \"...\" for redirections.\n"
+	"# Output (stdout/stderr) goes to /var/log/messages under the program's name or startNN/stopNN.\n"
+	"# Kernel modules: loaded by the device that needs them (modalias), nothing to list here.\n"
+	"uart=1\n"
+	"telnetd=1\n"
+	"/sbin/networkd\n"
+	"/sbin/diskd\n"
+	"/sbin/aliplayerd\n"
+	"/bin/application\n"
+	"# WireGuard from the overlay (extras/wireguard):\n"
+	"#start10=/sbin/modalias wireguard\n"
+	"#start11=/bin/wgctl up wg0\n"
+	"#stop10=/bin/wgctl down wg0\n";
 
 static void conf_load(const char *path)
 {
 	FILE *f = fopen(path, "r");
 	char l[256];
 
+	if (!f && errno == ENOENT && !test) {		/* none: the defaults, written down for the next boot */
+		int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+
+		if (fd >= 0) {
+			if (write(fd, conf_default, sizeof(conf_default) - 1) != (ssize_t)sizeof(conf_default) - 1)
+				logerr(path, errno);
+			fsync(fd);
+			close(fd);
+			logm("initd.conf: none, the defaults written");
+		}
+		f = fopen(path, "r");
+	}
+
 	if (f) {
 		while (ndm < MAX_DAEMONS && fgets(l, sizeof(l), f)) {
 			struct daemon *d = &dm[ndm];
-			char *p, *save;
-			int k = 0;
+			char *p;
 
 			if (!strchr(l, '\n') && !feof(f)) {	/* longer than the buffer: the line is skipped whole */
 				int c;
@@ -232,23 +439,17 @@ static void conf_load(const char *path)
 			p = l + strspn(l, " \t");
 			if (!*p || *p == '#')
 				continue;
-			if (!strncmp(p, "telnet", 6) && (p[6] == ' ' || p[6] == '\t' || !p[6])) {	/* option, not a daemon */
-				p += 6 + strspn(p + 6, " \t");
-				telnet_port = !strcmp(p, "off") ? 0 : atoi(p) > 0 ? atoi(p) : 23;
+			if (conf_option(p))
 				continue;
-			}
 			strcpy(d->line, p);
-			for (p = strtok_r(d->line, " \t", &save); p && k < MAX_ARGS; p = strtok_r(NULL, " \t", &save))
-				d->argv[k++] = p;
-			d->argv[k] = NULL;
-			if (p)
-				LOG_STR("init", "initd.conf: too many arguments, the rest ignored");
+			if (!split_args(d->line, d->argv, MAX_ARGS))
+				continue;
 			d->tag = strrchr(d->argv[0], '/') ? strrchr(d->argv[0], '/') + 1 : d->argv[0];
 			ndm++;
 		}
 		fclose(f);
 	} else {
-		strcpy(dm[0].line, "/sbin/networkd");		/* no file: the one daemon every image has */
+		strcpy(dm[0].line, "/sbin/networkd");		/* no file (and none could be written): the network at least */
 		dm[0].argv[0] = dm[0].line;
 		dm[0].tag = "networkd";
 		ndm = 1;
@@ -348,18 +549,499 @@ static void lo_up(void)
 	close(fd);
 }
 
+/* watchdog timeout in seconds; the feed is sent at once (a longer timeout takes effect for the next feed window) */
+static void wdt_timeout(int sec)
+{
+	int t = sec;
+
+	if (wdt < 0)
+		return;
+	if (ioctl(wdt, WDIOC_SETTIMEOUT, &t))
+		logerr("watchdog: cannot set timeout", errno);
+	feed();
+}
+
+/* partition "name" in /proc/mtd ("mtdN: SIZE ERASESIZE \"name\"", hex): 0 when found */
+static int mtd_find(const char *path, const char *name, int *num, unsigned long *size, unsigned long *esize)
+{
+	FILE *f = fopen(path, "r");
+	char l[160];
+	int found = 0;
+
+	if (!f)
+		return -1;
+	while (!found && fgets(l, sizeof(l), f)) {
+		char *e, *q;
+		unsigned long n, sz, es;
+
+		/* no sscanf: it would link the whole floating point scanner (17 KB) into PID 1 */
+		if (strncmp(l, "mtd", 3))
+			continue;
+		n = strtoul(l + 3, &e, 10);
+		if (e == l + 3 || *e != ':')
+			continue;
+		sz = strtoul(e + 1, &e, 16);
+		es = strtoul(e, &e, 16);
+		q = strchr(e, '"');
+		if (!q)
+			continue;
+		q++;
+		if (strncmp(q, name, strlen(name)) || q[strlen(name)] != '"')
+			continue;
+		*num = (int)n;
+		*size = sz;
+		*esize = es;
+		found = 1;
+	}
+	fclose(f);
+	return found ? 0 : -1;
+}
+
+/* MEMERASE of every erase block of /dev/mtdN (the whole partition), the watchdog is fed before each block */
+static int mtd_erase_all(int num)
+{
+	char dev[32];
+	struct mtd_info_user mi;
+	int fd, ok = 0;
+
+	snprintf(dev, sizeof(dev), "/dev/mtd%d", num);
+	fd = open(dev, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		logerr(dev, errno);
+		return -1;
+	}
+	if (ioctl(fd, MEMGETINFO, &mi)) {
+		logerr("MEMGETINFO", errno);
+	} else if (!mi.erasesize) {
+		logm("MEMGETINFO: erasesize 0");
+	} else {
+		ok = 1;
+		for (unsigned long off = 0; ok && off + mi.erasesize <= mi.size; off += mi.erasesize) {
+			struct erase_info_user e = { .start = (__u32)off, .length = mi.erasesize };
+
+			feed();
+			if (ioctl(fd, MEMERASE, &e)) {
+				char m[96];
+
+				snprintf(m, sizeof(m), "MEMERASE at 0x%lx", off);
+				logerr(m, errno);
+				ok = 0;
+			}
+		}
+		feed();
+	}
+	close(fd);
+	return ok ? 0 : -1;
+}
+
+/* put /proc /sys /dev /overlay into the new root (MS_MOVE); undo on a failure */
+static const char *const moved_dirs[] = { "/proc", "/sys", "/dev", "/overlay" };
+#define NMOVED	((int)(sizeof(moved_dirs) / sizeof(moved_dirs[0])))
+
+static void move_back(int n)				/* the first n moves in reverse order */
+{
+	for (int i = n - 1; i >= 0; i--) {
+		char dst[64];
+
+		snprintf(dst, sizeof(dst), "%s%s", NEWROOT, moved_dirs[i]);
+		if (mount(dst, moved_dirs[i], NULL, MS_MOVE, NULL))
+			logerr("undo MS_MOVE", errno);
+	}
+}
+
+/* The root switch.  The kernel mounted the squashfs ("rootfs", root=/dev/mtdblockN, read-only) as /; on top of it:
+ * jffs2 "rootfs_data" on /overlay, overlay on /newroot (lowerdir=/), /proc /sys /dev /overlay moved in, pivot_root:
+ * the overlay is /, the squashfs /rom.  1 when the overlay is the root now, 0 when still on the bare squashfs (fail-open:
+ * read-only system, a log line says why).  All directories used here exist in the squashfs (rootfs/skeleton). */
+static int root_switch(void)
+{
+	int dn = -1, jffs2 = 0, nmoved = 0;
+	unsigned long dsz, desz;
+	char dir[32];
+
+	if (mtd_find(MTD_LIST, "rootfs_data", &dn, &dsz, &desz))
+		logm("root: no partition \"rootfs_data\": overlay upper on tmpfs");
+	if (dn >= 0 && mount("mtd:rootfs_data", "/overlay", "jffs2", 0, NULL)) {
+		logm("root: jffs2 mount failed: erasing rootfs_data and mounting again");
+		if (mtd_erase_all(dn))
+			logm("root: erase of rootfs_data failed: tmpfs for /overlay");
+		else if (mount("mtd:rootfs_data", "/overlay", "jffs2", 0, NULL))
+			logerr("root: jffs2 mount after erase", errno);
+		else
+			jffs2 = 1;
+	} else if (dn >= 0) {
+		jffs2 = 1;
+	}
+	feed();
+	if (!jffs2 && mount("tmpfs", "/overlay", "tmpfs", 0, "mode=0755")) {
+		logerr("root: tmpfs for /overlay", errno);
+		return 0;
+	}
+	if (!jffs2)
+		logm("root: /overlay is tmpfs: changes are lost at reboot");
+
+	if (mkdir("/overlay/upper", 0755) && errno != EEXIST) {
+		logerr("root: /overlay/upper", errno);
+		goto fail_mounts;
+	}
+	if (mkdir("/overlay/work", 0755) && errno != EEXIST) {
+		logerr("root: /overlay/work", errno);
+		goto fail_mounts;
+	}
+	if (mount("overlay", NEWROOT, "overlay", 0, "lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work")) {
+		logerr("root: overlay mount", errno);
+		goto fail_mounts;
+	}
+	feed();
+
+	for (int i = 0; i < NMOVED; i++) {
+		snprintf(dir, sizeof(dir), "%s%s", NEWROOT, moved_dirs[i]);
+		if (mount(moved_dirs[i], dir, NULL, MS_MOVE, NULL)) {
+			logerr("root: MS_MOVE", errno);
+			move_back(nmoved);
+			goto fail_overlay;
+		}
+		nmoved++;
+	}
+	feed();
+
+	/* pivot_root changes the root of every process that had the old one, the kernel threads too (usermode helpers
+	   such as the hotplug /sbin/modalias then run in the overlay) */
+	if (chdir(NEWROOT) || syscall(SYS_pivot_root, ".", "rom") || chdir("/")) {
+		logerr("root: pivot_root", errno);
+		chdir("/");
+		move_back(nmoved);
+		goto fail_overlay;
+	}
+	return 1;
+
+fail_overlay:
+	umount2(NEWROOT, MNT_DETACH);
+fail_mounts:
+	umount("/overlay");				/* rootfs_data or the tmpfs */
+	return 0;
+}
+
+/* run a program, wait for it (at most ms; then its process group is killed), the watchdog fed meanwhile.  Its output is
+   kept (the first OUT_KEEP bytes) and goes to the log under tag (and to the UART with uart=1) only when it fails: an
+   exit status other than 0, or killed */
+#define OUT_KEEP	2048
+
+static void out_take(int fd, char *buf, size_t *have)
+{
+	char b[256];
+	ssize_t r;
+
+	while ((r = read(fd, b, sizeof(b))) > 0)
+		if (*have < OUT_KEEP) {
+			size_t k = (size_t)r < OUT_KEEP - *have ? (size_t)r : OUT_KEEP - *have;
+
+			memcpy(buf + *have, b, k);
+			*have += k;
+		}
+}
+
+static void out_log(const char *tag, const char *buf, size_t have)
+{
+	const char *p = buf, *e = buf + have;
+
+	if (uart_on && !test)
+		write(1, buf, have);
+	while (p < e) {
+		const char *nl = memchr(p, '\n', (size_t)(e - p));
+		size_t n = (size_t)((nl ? nl : e) - p);
+
+		if (n)
+			log_line(tag, p, n);
+		p += n + (nl != NULL);
+	}
+}
+
+static int run_wait(const char *tag, char *const av[], long ms)
+{
+	char out[OUT_KEEP], m[160];
+	size_t have = 0;
+	int pp[2], st = 0, r = 0, bad;
+	pid_t p;
+	long end;
+
+	if (pipe2(pp, O_CLOEXEC | O_NONBLOCK))
+		pp[0] = pp[1] = -1;
+	p = spawn(av[0], av, -1, 0, pp[1]);
+	if (pp[1] >= 0)
+		close(pp[1]);
+	if (p < 0) {
+		logerr(av[0], errno);
+		if (pp[0] >= 0)
+			close(pp[0]);
+		return -1;
+	}
+	end = now_ms() + ms;
+	while ((r = waitpid(p, &st, WNOHANG)) == 0 && now_ms() < end) {
+		feed();					/* module loading must not run into the watchdog timeout */
+		if (pp[0] >= 0)
+			out_take(pp[0], out, &have);
+		usleep(50000);
+	}
+	if (pp[0] >= 0)
+		out_take(pp[0], out, &have);
+	if (r == 0) {
+		log_line("init", m, (size_t)snprintf(m, sizeof(m), "%s: still running after %ld ms, killed", tag, ms));
+		kill(-p, SIGKILL);			/* spawn() made it a session leader: its group */
+		waitpid(p, NULL, 0);
+	}
+	bad = r == 0 || !WIFEXITED(st) || WEXITSTATUS(st);
+	if (bad && r != 0)
+		log_line("init", m, (size_t)snprintf(m, sizeof(m), "%s: failed (%s %d)", tag,
+						     WIFEXITED(st) ? "exit status" : "signal",
+						     WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st)));
+	if (bad && have)
+		out_log(tag, out, have);
+	if (pp[0] >= 0)
+		close(pp[0]);
+	return bad;
+}
+
+/* the startNN (w 0) or stopNN (w 1) commands of initd.conf in number order */
+static void run_cmds(int w)
+{
+	for (int nn = 1; nn <= MAX_CMD; nn++) {
+		char line[256], tag[8], *av[MAX_ARGS + 1];
+
+		if (!cmds[w][nn])
+			continue;
+		snprintf(line, sizeof(line), "%s", cmds[w][nn]);
+		snprintf(tag, sizeof(tag), "%s%02d", w ? "stop" : "start", nn);
+		if (split_args(line, av, MAX_ARGS))
+			run_wait(tag, av, w ? STOP_WAIT_MS : CMD_WAIT_MS);
+	}
+}
+
+/* ---- kernel modules: MODALIAS is the kernel's modprobe and uevent helper; devices already there ---- */
+static void put_file(const char *path, const char *s)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+
+	if (fd < 0 || write(fd, s, strlen(s)) < 0)
+		logerr(path, errno);
+	if (fd >= 0)
+		close(fd);
+}
+
+/* ---- /etc/sysctl.conf ---- */
+static void sysctl_load(const char *path, const char *dir)
+{
+	FILE *f = fopen(path, "r");
+	char l[256], p[192], msg[320];
+	int ok = 0, bad = 0;
+
+	if (!f) {
+		if (errno != ENOENT)
+			logerr(path, errno);
+		return;
+	}
+	while (fgets(l, sizeof(l), f)) {
+		char *k, *v, *e, *c;
+		int quiet = 0, fd, err = 0;
+		size_t n;
+
+		if (!strchr(l, '\n') && !feof(f)) {	/* longer than the buffer: skipped whole */
+			int ch;
+
+			while ((ch = getc(f)) != EOF && ch != '\n')
+				;
+			LOG_STR("sysctl", "a line longer than 255 bytes ignored");
+			bad++;
+			continue;
+		}
+		l[strcspn(l, "\r\n")] = 0;
+		k = l + strspn(l, " \t");
+		if (!*k || *k == '#' || *k == ';')
+			continue;
+		if (*k == '-') {
+			quiet = 1;
+			k++;
+		}
+		e = strchr(k, '=');
+		if (!e) {
+			snprintf(msg, sizeof(msg), "no '=': %s", k);
+			log_line("sysctl", msg, strlen(msg));
+			bad++;
+			continue;
+		}
+		v = e + 1;
+		while (e > k && (e[-1] == ' ' || e[-1] == '\t'))
+			e--;
+		*e = 0;
+		v += strspn(v, " \t");
+		n = strlen(v);
+		while (n && (v[n - 1] == ' ' || v[n - 1] == '\t'))
+			v[--n] = 0;
+		if (!*k || strstr(k, "..") || snprintf(p, sizeof(p), "%s/%s", dir, k) >= (int)sizeof(p)) {
+			snprintf(msg, sizeof(msg), "bad key: %s", k);
+			log_line("sysctl", msg, strlen(msg));
+			bad++;
+			continue;
+		}
+		if (!strchr(k, '/'))			/* net.ipv4.x -> net/ipv4/x; a key with slashes keeps its dots */
+			for (c = p + strlen(dir) + 1; *c; c++)
+				if (*c == '.')
+					*c = '/';
+		v[n++] = '\n';				/* the NUL's place: l has room (n < 255) */
+		fd = open(p, O_WRONLY | O_CLOEXEC);
+		if (fd < 0 || write(fd, v, n) != (ssize_t)n)
+			err = errno ? errno : EIO;
+		if (fd >= 0)
+			close(fd);
+		v[--n] = 0;
+		if (!err) {
+			ok++;
+			continue;
+		}
+		if (quiet && err == ENOENT)
+			continue;
+		bad++;
+		snprintf(msg, sizeof(msg), "%s = %s: %s", k, v, strerror(err));
+		log_line("sysctl", msg, strlen(msg));
+	}
+	fclose(f);
+	snprintf(msg, sizeof(msg), "%s: %d set, %d failed", path, ok, bad);
+	log_line("sysctl", msg, strlen(msg));
+}
+
+struct aliases {
+	char *buf;					/* unique aliases, NUL separated */
+	size_t len, cap;
+	int n;
+};
+
+/* every "modalias" file under /sys/devices (real directories only: the symlinks lead back into the tree) */
+static void sys_walk(char *path, size_t pl, struct aliases *a, int depth)
+{
+	DIR *d = opendir(path);
+	struct dirent *e;
+
+	if (!d)
+		return;
+	while ((e = readdir(d))) {
+		size_t nl = strlen(e->d_name);
+
+		if (e->d_name[0] == '.' || pl + nl + 2 > PATH_MAX)
+			continue;
+		path[pl] = '/';
+		memcpy(path + pl + 1, e->d_name, nl + 1);
+		if (e->d_type == DT_DIR && depth < 16) {
+			sys_walk(path, pl + 1 + nl, a, depth + 1);
+		} else if (e->d_type == DT_REG && !strcmp(e->d_name, "modalias")) {
+			char v[256];
+			int fd = open(path, O_RDONLY | O_CLOEXEC);
+			ssize_t r = fd >= 0 ? read(fd, v, sizeof(v) - 1) : -1;
+
+			if (fd >= 0)
+				close(fd);
+			if (r > 0) {
+				size_t k = strcspn(v, "\n"), off = 0;
+
+				v[r] = 0;
+				v[k] = 0;
+				while (off < a->len && strcmp(a->buf + off, v))
+					off += strlen(a->buf + off) + 1;
+				if (k && off >= a->len && a->n < 64) {
+					if (a->len + k + 1 > a->cap) {
+						char *nb = realloc(a->buf, a->cap + 4096);
+
+						if (!nb)
+							continue;
+						a->buf = nb;
+						a->cap += 4096;
+					}
+					memcpy(a->buf + a->len, v, k + 1);
+					a->len += k + 1;
+					a->n++;
+				}
+			}
+		}
+	}
+	path[pl] = 0;
+	closedir(d);
+}
+
+static void modules_start(void)
+{
+	put_file("/proc/sys/kernel/modprobe", MODALIAS);
+	put_file("/proc/sys/kernel/hotplug", MODALIAS);
+	{
+		char path[PATH_MAX] = "/sys/devices";
+		struct aliases a = { 0 };
+
+		sys_walk(path, strlen(path), &a, 0);
+		if (a.n) {				/* one run with every alias (at most 64): modalias ALIAS... */
+			char **v = calloc((size_t)a.n + 2, sizeof(*v));
+			size_t off = 0;
+
+			if (v) {
+				v[0] = MODALIAS;
+				for (int i = 1; i <= a.n; i++, off += strlen(a.buf + off) + 1)
+					v[i] = a.buf + off;
+				run_wait("modules", v, MODULES_WAIT_MS);
+				free(v);
+			}
+		}
+		free(a.buf);
+	}
+}
+
+/* uart=0: nothing more on the UART - the kernel console off (only panics still get through), stdio to /dev/null */
+static void blind(void)
+{
+	int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+
+	log_line("init", "uart=0: console off", 20);
+	klogctl(6, NULL, 0);			/* SYSLOG_ACTION_CONSOLE_OFF */
+	if (fd >= 0) {
+		dup2(fd, 0);
+		dup2(fd, 1);
+		dup2(fd, 2);
+		close(fd);
+	}
+}
+
 static void sys_start(void)
 {
-	char *mods[] = { "/bin/sh", "/etc/init.d/S05modules", "start", NULL };
-	pid_t p;
+	int rooted;
 
 	mount("proc", "/proc", "proc", 0, NULL);
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
 	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
-	mkdir("/dev/pts", 0755); mkdir("/run", 0755); mkdir("/tmp", 01777); mkdir("/var/log", 0755);
-	chmod("/tmp", 01777);				/* mkdir is subject to the umask */
+	mkdir("/dev/pts", 0755);			/* on the devtmpfs; the rest exists in the read-only squashfs */
 	mount("devpts", "/dev/pts", "devpts", 0, NULL);
+	wdt = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
+	if (wdt >= 0) {
+		int t = WDT_TIMEOUT;
+
+		ioctl(wdt, WDIOC_SETTIMEOUT, &t);
+		feed();
+	}
+	wdt_timeout(ROOT_WDT_TIMEOUT);
+	rooted = root_switch();
+	wdt_timeout(WDT_TIMEOUT);
+	/* RAM for what changes at run time, on the overlay or (fail-open) on the read-only squashfs: logs never go to
+	   flash.  /var/log first, before anything is logged in the new root. */
+	if (logfd >= 0) {
+		close(logfd);
+		logfd = -1;
+	}
+	if (mount("tmpfs", "/var/log", "tmpfs", 0, "mode=0755")) {
+		log_nofile = 1;				/* set first: no logging at all rather than logging to flash */
+		logerr("root: tmpfs /var/log", errno);
+	}
+	if (mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777"))
+		logerr("root: tmpfs /tmp", errno);
+	if (mount("tmpfs", "/run", "tmpfs", 0, "mode=0755"))
+		logerr("root: tmpfs /run", errno);
+	logm(rooted ? "root: running from the overlay (rootfs + rootfs_data)"
+		    : "root: running from the read-only rootfs (no overlay)");
 	lo_up();
 	{
 		FILE *f = fopen("/etc/hostname", "r");
@@ -373,19 +1055,6 @@ static void sys_start(void)
 			fclose(f);
 		}
 	}
-	wdt = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);	/* the daemons must not inherit it */
-	if (wdt >= 0) {
-		int t = WDT_TIMEOUT;
-
-		ioctl(wdt, WDIOC_SETTIMEOUT, &t);
-		write(wdt, "k", 1);
-	}
-	p = spawn(mods[0], mods, -1, 0, -1);
-	for (long end = now_ms() + MODULES_WAIT_MS; waitpid(p, NULL, WNOHANG) == 0 && now_ms() < end; ) {
-		if (wdt >= 0)				/* module loading must not run into the watchdog timeout */
-			write(wdt, "k", 1);
-		usleep(100000);
-	}						/* still running after MODULES_WAIT_MS: reaped later by the main loop */
 }
 
 static int uart_open(void)
@@ -552,8 +1221,10 @@ static void umount_mnt(void)
 static void shutdown_now(int cmd)
 {
 	log_line("init", "shutting down", 13);
-	if (test)
-		_exit(0);				/* a test instance must not kill the session it runs in */
+	if (test) {					/* a test instance must not kill the session it runs in */
+		run_cmds(1);
+		_exit(0);
+	}
 	if (wdt >= 0) {
 		write(wdt, "k", 1);
 		if (cmd != RB_AUTOBOOT) {		/* halt / power off: magic close stops the watchdog, no reset later */
@@ -562,7 +1233,8 @@ static void shutdown_now(int cmd)
 			wdt = -1;
 		}
 	}
-	/* first everything else, then the daemons in the reverse order of the configuration file (diskd is listed
+	run_cmds(1);					/* stopNN= in number order */
+	/* then everything else, then the daemons in the reverse order of the configuration file (diskd is listed
 	   first, so it stops last and unmounts the disks the others wrote to: pvrd writes its recording out on
 	   SIGTERM), each given STOP_MS; what is left is killed, written out and unmounted */
 	stop_others();
@@ -636,13 +1308,25 @@ int main(int argc, char **argv)
 	conf_load(getenv("INITD_CONF") ? getenv("INITD_CONF") : test ? "/nonexistent" : CONF_FILE);
 	if (test && !getenv("INITD_CONF"))
 		ndm = 0;					/* test mode starts no daemons unless a file is given */
+	if (!test) {
+		if (!uart_on)
+			blind();
+		modules_start();			/* the kernel modules, then sysctl.conf and startNN=, before the daemons */
+		sysctl_load(SYSCTL_FILE, "/proc/sys");
+	} else if (getenv("INITD_SYSCTL")) {
+		sysctl_load(getenv("INITD_SYSCTL"), getenv("INITD_SYSCTL_DIR") ? getenv("INITD_SYSCTL_DIR") : "/proc/sys");
+	}
+	if (!test || getenv("INITD_CONF"))
+		run_cmds(0);
 	port = telnet_port;
 	if (test && getenv("INITD_TELNET_PORT"))
 		port = atoi(getenv("INITD_TELNET_PORT"));
 	log_line("init", "started", 7);
 	if (!test && wdt < 0)
 		log_line("init", "no /dev/watchdog: the box will not reset if init hangs", 52);
-	use_uart = !test || getenv("ARIVA_UART");
+	use_uart = test ? getenv("ARIVA_UART") != NULL : uart_on;
+	if (!port)
+		log_line("init", "telnetd=0: no telnet", 20);
 	ufd = use_uart ? uart_open() : -1;
 	if (ufd >= 0)
 		write(ufd, PROMPT, sizeof(PROMPT) - 1);

@@ -2,22 +2,45 @@
 set -euo pipefail
 SDK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$SDK_ROOT/sdk.conf"
+# depmod (kmod) lives in /sbin or /usr/sbin, which a user PATH often lacks (README: prerequisites)
+case ":$PATH:" in *:/usr/sbin:*) ;; *) PATH="$PATH:/usr/sbin:/sbin" ;; esac
 
 log()  { printf '\033[1;34m[sdk]\033[0m %s\n' "$*"; }
 die()  { printf '\033[1;31m[sdk] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 need() { for c in "$@"; do command -v "$c" >/dev/null || die "missing tool: $c"; done; }
 
-# fetch URL NAME — downloads to $DL_DIR/NAME and checks sha256 from scripts/checksums.sha256
+# fetch URL NAME — downloads to $DL_DIR/NAME and checks sha256 from scripts/checksums.sha256 (or extras/*/firmware.sha256)
 fetch() {
     local url=$1 name=$2 dst="$DL_DIR/$2" want
     mkdir -p "$(dirname "$dst")"
-    want=$(awk -v n="$name" '$2==n{print $1}' "$SDK_ROOT/scripts/checksums.sha256")
-    [ -n "$want" ] || die "no checksum for $name in scripts/checksums.sha256"
+    want=$(awk -v n="$name" '$2==n{print $1}' "$SDK_ROOT/scripts/checksums.sha256" "$SDK_ROOT"/extras/*/firmware.sha256)
+    [ -n "$want" ] || die "no checksum for $name in scripts/checksums.sha256 or extras/*/firmware.sha256"
     if [ ! -f "$dst" ] || [ "$(sha256sum "$dst" | cut -d' ' -f1)" != "$want" ]; then
         log "downloading $name"
         curl -sS -L -f --retry 3 -o "$dst.part" "$url" && mv "$dst.part" "$dst"
     fi
     [ "$(sha256sum "$dst" | cut -d' ' -f1)" = "$want" ] || die "bad sha256 checksum: $name"
+}
+
+# needs_upstream — true if an extra that is on takes its source from linux-$UPSTREAM_VER (extras/<name>/upstream)
+needs_upstream() {
+    local x
+    for x in $EXTRAS $([ "${OPT_NTFS:-0}" != 1 ] || echo ntfs) $([ "${OPT_EXFAT:-0}" != 1 ] || echo exfat); do [ ! -f "$SDK_ROOT/extras/$x/upstream" ] || return 0; done
+    return 1
+}
+
+# upstream_src NAME DIR — puts the source of extras/NAME into DIR (replaced): the directory named in extras/NAME/upstream,
+# taken from the linux-$UPSTREAM_VER tarball (downloaded if missing), then extras/NAME/patches/0*.patch on top
+upstream_src() {
+    local x="$SDK_ROOT/extras/$1" dst=$2 path tb="linux-$UPSTREAM_VER.tar.xz" p
+    path=$(cat "$x/upstream") && [ -n "$path" ] || die "extras/$1/upstream: no directory named"
+    fetch "https://cdn.kernel.org/pub/linux/kernel/v${UPSTREAM_VER%%.*}.x/$tb" "$tb"
+    rm -rf "$dst"; mkdir -p "$dst"
+    tar -xJf "$DL_DIR/$tb" -C "$dst" --strip-components=$(($(tr -cd / <<<"$path" | wc -c) + 2)) "linux-$UPSTREAM_VER/$path" \
+        || die "extras/$1: cannot unpack $path from $tb"
+    for p in "$x"/patches/0*.patch; do
+        [ -e "$p" ] || continue
+        patch -p1 -s -d "$dst" < "$p" || die "extras/$1: $(basename "$p") does not apply"; done
 }
 
 # have_musl_tc - sets TC (directory) and returns 0 if a musl toolchain is available, else returns 1 (no exit)
@@ -49,6 +72,11 @@ make_cc() {
 GCC="$TC/bin/${MUSL_PREFIX}gcc"
 VFORK="$OUT_DIR/bin/vfork.o"
 FINAL="$SDK_LDFLAGS_FINAL"
+for a in "\$@"; do
+    case "\$a" in
+        -mips16|-mips16e|-mips16e2) echo "mipsel-sdk-cc: \$a refused: MIPS16 code faults on this CPU (SIGBUS at its first instruction)" >&2; exit 1;;
+    esac
+done
 for a in "\$@"; do
     case "\$a" in
         -c|-S|-E|-M|-MM|-dumpmachine|-dumpversion|-print-*|--version|-v|-###) exec \$GCC $SDK_CFLAGS "\$@";;

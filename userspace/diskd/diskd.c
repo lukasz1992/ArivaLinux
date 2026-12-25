@@ -10,7 +10,11 @@
  *
  * Options:  -R ROOT   a test tree instead of / (sysfs, dev, proc, etc under ROOT; no mount(2), SG_IO, netlink)
  *           -S PATH   the socket (default DISKD_SOCK)
- * Config:   ROOT/etc/diskd.conf, "automount=0|1" (default 1)
+ * Config:   ROOT/etc/diskd.conf: automount=0|1|2 (none, read-only, read-write; default 1), autoupgrade=0|1 (default 1:
+ *           ALiLinux.abs in the root of a new device is written with aliupdate, the file deleted, the box restarted);
+ *           with FORCE.000 next to it the settings are erased, else they stay;
+ *           optional (absent: the kernel's values stay): timeout, eh_timeout (seconds, written to
+ *           /sys/block/DISK/device/ of each new disk).  The write-back limits (vm.dirty_*) are in /etc/sysctl.conf (initd).
  * No stdio: the messages go to stderr with say() (util.c), the options are read by hand.
  */
 #define _GNU_SOURCE			/* accept4() */
@@ -22,6 +26,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -73,10 +78,14 @@ struct mnt {				/* a mount made by diskd (main thread only) */
 static const char *sock_path = DISKD_SOCK;
 static const char *root = "";
 static int testmode;
-static int automount = 1;		/* new devices: mounted read-only at once, then announced */
+static int automount = 1;		/* new devices: 1 mounted read-only at once, then announced; 2 read-write; 0 not */
+static int autoupgrade = 1;		/* UPGRADE_FILE on a new device: aliupdate -p -d (automount=0: a probe mount) */
+static unsigned long long scsi_timeout;	/* seconds for each new disk's device/timeout; 0: the kernel's (30) */
+static unsigned long long scsi_eh_timeout;	/* the same for device/eh_timeout; 0: the kernel's (10) */
 static int job_pipe[2] = { -1, -1 };
 static int nl_fd = -1;
 static unsigned long next_scan;		/* ms */
+static unsigned long next_trim;		/* ms: the next release of the buffer cache of the read-only mounted partitions */
 static unsigned int next_serial = 1;
 static struct client cl[CL_MAX];
 static struct known kn[KNOWN_MAX];
@@ -186,6 +195,38 @@ static long ms_until(unsigned long t)
 	long d = (long)(t - now_ms());
 
 	return d < 0 ? 0 : d;
+}
+
+/* ---- buffer cache ------------------------------------------------------------------------------------------------
+ * The kernel keeps what it reads from a partition itself (the FAT of a vfat volume: the first statfs / df reads all of it,
+ * ~8 MB for an 8 GB stick with 4 KiB clusters) as buffers, and on this box (24 MB for everything, one contiguous block per
+ * exec) that is a lot.  For a file system mounted read-only they are clean, so every TRIM_MS the buffers of each
+ * /dev/sd* partition mounted "ro" are dropped (POSIX_FADV_DONTNEED: only what nobody holds).  Not BLKFLSBUF: that also
+ * empties the kernel's block cache in the idle video pool, from which the next access gets them back.  A read-write mount
+ * is left alone (its dirty buffers would first have to be written). */
+#define TRIM_MS		5000
+
+static void trim_buffers(void)
+{
+	static char buf[4096];			/* /proc/mounts: static, the main stack is small */
+	char dev[64], opt[128];
+	const char *l;
+
+	if (!mounts_read(buf, sizeof buf))
+		return;
+	for (l = buf; *l; l += strcspn(l, "\n"), l += (*l == '\n')) {
+		int fd;
+
+		if (strncmp(l, "/dev/sd", 7) || !mounts_field(l, 0, dev, sizeof dev) || !mounts_field(l, 3, opt, sizeof opt))
+			continue;
+		if (strcmp(opt, "ro") && strncmp(opt, "ro,", 3))
+			continue;
+		fd = open(dev, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		if (fd < 0)
+			continue;
+		posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+		close(fd);
+	}
 }
 
 /* ---- output ------------------------------------------------------------------------------------------------ */
@@ -386,6 +427,8 @@ static char *job_opts(struct job *j, char *s)
 				j->ro = 1;
 			else if (!strcmp(t, "rw"))
 				j->ro = 0;
+			else if (!strcmp(t, "force"))
+				j->force = 1;
 			else
 				return t;
 		}
@@ -419,13 +462,13 @@ static const char *usage_of(enum job_kind k)
 {
 	switch (k) {
 	case JOB_MOUNT:
-		return "err usage: mount DEV [MOUNTPOINT|-] [ro|rw]";
+		return "err usage: mount DEV [MOUNTPOINT|-] [ro|rw [force]]";
 	case JOB_UNMOUNT:
 		return "err usage: unmount DEV|MOUNTPOINT [force]";
 	case JOB_BENCH:
 		return "err usage: benchmark DEV|MOUNTPOINT";
 	case JOB_REMOUNT_RW:
-		return "err usage: readwrite DEV|MOUNTPOINT";
+		return "err usage: readwrite DEV|MOUNTPOINT [force]";
 	case JOB_REMOUNT_RO:
 		return "err usage: readonly DEV|MOUNTPOINT";
 	case JOB_SLEEP:
@@ -472,6 +515,10 @@ static void job_request(struct client *c, enum job_kind k, int ac, char **av)
 				return;
 			}
 		}
+		if (j.force && j.ro) {
+			endl(c, "err mount: force needs rw");
+			return;
+		}
 	} else if (k == JOB_UNMOUNT) {
 		if (ac < 2 || ac > 3) {
 			endl(c, "%s", usage_of(k));
@@ -492,7 +539,9 @@ static void job_request(struct client *c, enum job_kind k, int ac, char **av)
 		}
 		arg = devarg(av[1]);
 	} else {				/* benchmark, readwrite, readonly: a device or a mountpoint */
-		if (ac != 2) {
+		if (k == JOB_REMOUNT_RW && ac == 3 && !strcmp(av[2], "force")) {
+			j.force = 1;
+		} else if (ac != 2) {
 			endl(c, "%s", usage_of(k));
 			return;
 		}
@@ -531,10 +580,10 @@ static void job_request(struct client *c, enum job_kind k, int ac, char **av)
 
 static void cmd_help(struct client *c)
 {
-	line(c, "help | list | info [DEV] | events");
-	line(c, "mount DEV [MOUNTPOINT|-] [ro|rw]    (read-only unless rw; always noatime, nodiratime)");
+	line(c, "version | help | list | info [DEV] | events | quit");
+	line(c, "mount DEV [MOUNTPOINT|-] [ro|rw [force]]    (read-only unless rw; always noatime, nodiratime)");
 	line(c, "unmount DEV|MOUNTPOINT [force] | benchmark DEV|MOUNTPOINT");
-	line(c, "readwrite DEV|MOUNTPOINT | readonly DEV|MOUNTPOINT    (remount)");
+	line(c, "readwrite DEV|MOUNTPOINT [force] | readonly DEV|MOUNTPOINT    (remount)");
 	line(c, "sleep DEV | wake DEV      (DEV: sda1, /dev/sda1; MOUNTPOINT: an absolute path)");
 	endl(c, "ok help");
 }
@@ -548,7 +597,9 @@ static void command(struct client *c, char *s)
 		endl(c, "err too many arguments");
 		return;
 	}
-	if (!strcmp(av[0], "help"))
+	if (!strcmp(av[0], "version") && ac == 1)
+		endl(c, "ok diskd protocol %s", DISKD_VERSION);
+	else if (!strcmp(av[0], "help"))
 		cmd_help(c);
 	else if (!strcmp(av[0], "list") && ac == 1)
 		do_info(c, NULL, 1);
@@ -571,6 +622,9 @@ static void command(struct client *c, char *s)
 	else if (!strcmp(av[0], "events") && ac == 1) {
 		c->events = 1;
 		endl(c, "ok stream events");
+	} else if (!strcmp(av[0], "quit") && ac == 1) {
+		endl(c, "ok bye");
+		drop(c);
 	} else {
 		endl(c, "err unknown command: %s", av[0]);
 	}
@@ -653,10 +707,11 @@ static struct client *client_of(unsigned int serial)
 }
 
 static void announce_now(const char *name);
-
-/* the worker finished a job: its line goes to the client; a mount, unmount or remount becomes an event */
+static void unmount_probe(const char *dev);
+static int upgrade_check(const struct job *m);
 static struct known *kn_find(const char *name);
 
+/* the worker finished a job: its line goes to the client; a mount, unmount or remount becomes an event */
 static void job_done(void)
 {
 	struct job j;
@@ -684,10 +739,24 @@ static void job_done(void)
 		say("diskd: %s gone during its mount: detached from %s", j.dev, j.evmp);
 		return;
 	}
-	if (!c && j.kind == JOB_MOUNT && !j.serial) {	/* an automount: the device is announced after it */
+	if (!c && j.kind == JOB_UPGRADE) {
+		if (j.ok) {
+			event("upgrade dev=%s mountpoint=%s ok=1 reboot=%d", j.evdev, j.evmp, j.reboot);
+			say("diskd: autoupgrade: %s", j.line);
+			if (j.probe && !j.reboot)
+				unmount_probe(j.evdev);
+		} else {
+			event("upgrade dev=%s mountpoint=%s ok=0", j.evdev, j.evmp);
+			if (j.probe)
+				unmount_probe(j.evdev);
+		}
+	} else if (!c && j.kind == JOB_MOUNT && !j.serial) {	/* an automount: the device is announced after it */
 		if (j.ok) {
 			mt_add(j.evdev, j.evmp, j.made_dir);
-			event("mount dev=%s mountpoint=%s fs=%s ro=%d", j.evdev, j.evmp, j.evfs, j.evro);
+			if (!j.probe)
+				event("mount dev=%s mountpoint=%s fs=%s ro=%d", j.evdev, j.evmp, j.evfs, j.evro);
+			if (!upgrade_check(&j) && j.probe)
+				unmount_probe(j.evdev);
 		}
 		announce_now(j.dev);
 	} else if (j.ok && j.kind == JOB_MOUNT) {
@@ -733,7 +802,46 @@ static void gone(const struct known *k)
 		event("remove dev=%s", k->name);
 }
 
-/* "event add" for a known device; with automount, first the read-only mount is tried (job_done sends the line) */
+/* automount=0, nothing to upgrade on it: the probe mount goes (the worker is free: job_done runs between jobs) */
+static void unmount_probe(const char *dev)
+{
+	struct job u;
+
+	memset(&u, 0, sizeof u);
+	u.kind = JOB_UNMOUNT;
+	copy_str(u.dev, sizeof u.dev, dev);
+	if (job_submit(&u))
+		say("diskd: cannot unmount the probe mount of %s", dev);
+}
+
+/* after an automount: UPGRADE_FILE in its root starts the upgrade job; 1 started, 0 not */
+static int upgrade_check(const struct job *m)
+{
+	struct job u;
+	struct stat s;
+	char p[PATH_MAX_D + sizeof(UPGRADE_FILE) + 1];
+
+	if (!autoupgrade)
+		return 0;
+	fmt(p, sizeof p, "%s/%s", m->evmp, UPGRADE_FILE);
+	if (stat(p, &s) || !S_ISREG(s.st_mode))
+		return 0;
+	memset(&u, 0, sizeof u);
+	u.kind = JOB_UPGRADE;
+	u.ro = m->evro;
+	u.probe = m->probe;
+	copy_str(u.dev, sizeof u.dev, m->evdev);
+	copy_str(u.mp, sizeof u.mp, m->evmp);
+	if (job_submit(&u)) {
+		say("diskd: autoupgrade: worker busy, %s not written", p);
+		return 0;
+	}
+	say("diskd: autoupgrade: %s found", p);
+	event("upgrade dev=%s mountpoint=%s file=%s", m->evdev, m->evmp, UPGRADE_FILE);
+	return 1;
+}
+
+/* "event add" for a known device; with automount (or autoupgrade), first the mount is tried (job_done sends the line) */
 static void announce(struct known *k)
 {
 	struct devinfo d;
@@ -741,8 +849,8 @@ static void announce(struct known *k)
 
 	if (fill_info(k->name, &d))
 		return;				/* gone again: the next rescan drops it */
-	if (automount && d.fs != FS_UNKNOWN && !d.mounted) {
-		k->auto_todo = 1;		/* read-only, dirty or not */
+	if ((automount || autoupgrade) && d.fs != FS_UNKNOWN && !d.mounted) {
+		k->auto_todo = 1;		/* dirty or not */
 		return;
 	}
 	k->announced = 1;
@@ -777,11 +885,46 @@ static void try_automount(struct known *k)
 	memset(&j, 0, sizeof j);
 	j.kind = JOB_MOUNT;
 	j.serial = 0;
-	j.ro = 1;
+	j.ro = automount != 2;
+	j.probe = !automount;		/* only to look for UPGRADE_FILE */
 	copy_str(j.dev, sizeof j.dev, k->name);
 	if (job_submit(&j) == 0) {
 		k->auto_todo = 0;
 		k->mounting = 1;
+	}
+}
+
+/* a short text into an existing sysfs / procfs file; 0 or the errno */
+static int put_value(const char *path, unsigned long long v)
+{
+	char b[24];
+	int fd, n, e = 0;
+
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return errno;
+	n = fmt(b, sizeof b, "%llu\n", v);
+	if (write(fd, b, n) != n)
+		e = errno ? errno : EIO;
+	close(fd);
+	return e;
+}
+
+/* timeout / eh_timeout from diskd.conf on a new device's disk (SCSI disks only: others have no device/timeout) */
+static void tune_disk(const char *disk)
+{
+	static const char *const file[2] = { "timeout", "eh_timeout" };
+	unsigned long long v[2] = { scsi_timeout, scsi_eh_timeout };
+	char p[256];
+	int i, e;
+
+	for (i = 0; i < 2; i++) {
+		if (!v[i])
+			continue;
+		fmt(p, sizeof p, "%s/sys/block/%s/device/%s", root, disk, file[i]);
+		e = put_value(p, v[i]);
+		if (e && e != ENOENT)
+			say("diskd: %s: %s", p, errstr(e));
 	}
 }
 
@@ -814,6 +957,7 @@ static void rescan(void)
 		kn[nkn].size = bl[j].size;
 		kn[nkn].seen = now;
 		nkn++;
+		tune_disk(bl[j].disk);
 	}
 	for (i = 0; i < nkn; i++) {
 		struct known *k = &kn[i];
@@ -901,11 +1045,13 @@ static int nl_open(void)
 
 /* ---- configuration and the socket ------------------------------------------------------------------------- */
 
-/* one line of ROOT/etc/diskd.conf: "key=value", '#' comments.  Keys: automount (0 or 1) */
+/* one line of ROOT/etc/diskd.conf: "key=value", '#' comments.  Keys: automount (0, 1, 2), autoupgrade (0, 1),
+ * timeout and eh_timeout (1..3600 seconds) */
 static int conf_line(char *l, void *arg)
 {
 	char *eq, *v;
 	size_t n = strlen(l);
+	unsigned long long x;
 
 	(void)arg;
 	while (n && (l[n - 1] == ' ' || l[n - 1] == '\r'))
@@ -919,19 +1065,72 @@ static int conf_line(char *l, void *arg)
 	}
 	*eq = 0;
 	v = eq + 1;
-	if (!strcmp(l, "automount") && (!strcmp(v, "0") || !strcmp(v, "1")))
-		automount = !strcmp(v, "1");
+	if (!strcmp(l, "automount") && v[0] >= '0' && v[0] <= '2' && !v[1])
+		automount = v[0] - '0';
+	else if (!strcmp(l, "autoupgrade") && (v[0] == '0' || v[0] == '1') && !v[1])
+		autoupgrade = v[0] - '0';
+	else if (!strcmp(l, "timeout") && dec_u64(v, &x) && x >= 1 && x <= 3600)
+		scsi_timeout = x;
+	else if (!strcmp(l, "eh_timeout") && dec_u64(v, &x) && x >= 1 && x <= 3600)
+		scsi_eh_timeout = x;
 	else
 		say("diskd: diskd.conf: bad line: %s=%s", l, v);
 	return 0;
 }
 
+/* ROOT/etc/diskd.conf as written when there is none (the schema is in the file) */
+static const char conf_default[] =
+	"# diskd (userspace/diskd): the disk daemon.  One \"key=value\" per line; '#' starts a comment line.\n"
+	"# Read at start only (restart diskd or reboot after a change).  A missing file is written again with these defaults.\n"
+	"#\n"
+	"# automount: what happens to each new device that has a known file system (ext2/3/4, FAT, exFAT, NTFS) as soon\n"
+	"#             as it appears (it is announced, \"event add\", after the mount; a dirty file system is mounted too):\n"
+	"#   0 = nothing: devices are only announced, mount them on request\n"
+	"#   1 = mounted READ-ONLY at /mnt/LABEL (or /mnt/NAME)\n"
+	"#   2 = mounted READ-WRITE there\n"
+	"automount=1\n"
+	"#\n"
+	"# autoupgrade: 1 = a new device with the file " UPGRADE_FILE " in its root updates the flash: aliupdate writes it\n"
+	"#   (it checks the whole file first; the settings stay), deletes the file (remount rw, rm, remount ro) and\n"
+	"#   restarts the box.  A failed write: the file stays, no restart.  With automount=0 the\n"
+	"#   device is mounted read-only just to look for the file.  Keep it on: it is the way back when the network is gone.\n"
+	"#   With the file " FORCE_FILE " (may be empty) next to it the settings are ERASED; it is deleted first, and if that\n"
+	"#   fails nothing is written.  " FORCE_FILE " alone does nothing.\n"
+	"#   0 = off\n"
+	"autoupgrade=1\n"
+	"#\n"
+	"# The rest is off (commented out): the kernel's values stay.\n"
+	"#\n"
+	"# timeout: seconds the kernel waits for each read/write command of a USB disk before it starts the error\n"
+	"#   handling (abort, device reset, USB port reset; repeated timeouts take the disk offline).  Kernel: 30.\n"
+	"#   Set on each new disk (/sys/block/DISK/device/timeout).  1..3600.\n"
+	"#timeout=10\n"
+	"#\n"
+	"# eh_timeout: seconds for each command of that error handling (TEST UNIT READY etc.).  Kernel: 10.  1..3600.\n"
+	"#eh_timeout=5\n"
+	"#\n"
+	"# The write-back limits (vm.dirty_bytes, vm.dirty_background_bytes) are set in /etc/sysctl.conf.\n";
+
 static void conf_read(void)
 {
 	char p[256];
+	struct stat s;
 
 	fmt(p, sizeof p, "%s/etc/diskd.conf", root);
+	if (stat(p, &s) && errno == ENOENT) {		/* none: the defaults, written down for the next start */
+		int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+
+		if (fd >= 0) {
+			if (write(fd, conf_default, sizeof conf_default - 1) != (ssize_t)sizeof conf_default - 1)
+				say("diskd: %s: %s", p, errstr(errno));
+			fsync(fd);
+			close(fd);
+			say("diskd: %s: none, the defaults written", p);
+		}
+	}
 	each_line(p, conf_line, NULL);
+	say("diskd: automount=%d autoupgrade=%d timeout=%llu eh_timeout=%llu", automount, autoupgrade, scsi_timeout,
+	    scsi_eh_timeout);
 }
 
 static int sock_open(const char *path)
@@ -1032,6 +1231,8 @@ int main(int argc, char **argv)
 		cl[i].fd = -1;
 	options(argc, argv);
 	testmode = root[0] != 0;
+	for (i = 0; i < CL_MAX; i++)		/* free slots (a static array starts as fd 0: stdin) */
+		cl[i].fd = -1;
 	signal(SIGPIPE, SIG_IGN);
 	{
 		struct sigaction sa = { .sa_handler = on_quit };	/* no SA_RESTART: poll() returns at once */
@@ -1114,5 +1315,9 @@ int main(int argc, char **argv)
 		}
 		if (!ms_until(next_scan))
 			rescan();
+		if (!testmode && !ms_until(next_trim)) {
+			trim_buffers();
+			next_trim = now_ms() + TRIM_MS;
+		}
 	}
 }

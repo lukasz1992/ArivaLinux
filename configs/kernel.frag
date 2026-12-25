@@ -1,9 +1,10 @@
 # Overlay on ali_c3503d_defconfig (scripts/30-kernel.sh, merge_config.sh).
 # Firmware: not built into the kernel.  scripts/pack-modules.py copies the files a shipped module names in its modinfo
-# (rt2870.bin, mt7601u.bin) into the initramfs /lib/firmware, where the kernel's own file loader finds them.
+# (rt2870.bin, mt7601u.bin, rtlwifi/) into the rootfs /lib/firmware, where the kernel's own file loader finds them.
 # CONFIG_EXTRA_FIRMWARE is empty.
-# WiFi: RT5370 (rt2800usb) and MT7601U, modules (see "Driver modules").  No rtl8xxxu (2026-11-28): in 4.4 it knows
-# only RTL8723AU and RTL8188CU/8192CU, not the RTL8192EU dongles it was meant for
+# WiFi: RT5370 (rt2800usb) and MT7601U, modules (see "Driver modules").  The in-tree rtl8xxxu of 4.4 stays off (it knows
+# only RTL8723AU and RTL8188CU/8192CU): Realtek dongles (8188E/F, 8192E/F, 8710B, 8723A/B) use the backport in
+# extras/rtl8xxxu (EXTRAS in sdk.conf, built by scripts/30-kernel.sh).
 CONFIG_RT2800USB_RT53XX=y
 # no mesh; no built-in regulatory database (world domain + beacon hints)
 # (optional patch: patches/optional/mac80211-station-only-no-legacy-ciphers.patch)
@@ -65,7 +66,7 @@ CONFIG_MODULE_UNLOAD=y
 # CONFIG_DEBUG_FS is not set
 
 # Driver modules (2026-11-22): only the WiFi dongle drivers are modular.  The modules live in the initramfs and are
-# loaded from /etc/modules by /etc/init.d/S05modules or by their alias when the dongle shows up; the .ko files of loaded
+# loaded by their alias when the dongle shows up; the .ko files of loaded
 # modules can be deleted afterwards to give the RAM back (boards/<board>/modules.list decides what is shipped and what
 # is loaded).  Everything else stays built in: USB mass storage and its file system (FAT/VFAT, NLS), the ALi drivers
 # (flash, GMA, IR, front panel), and (2026-11-28) the WiFi core cfg80211/mac80211, which every dongle driver needs:
@@ -74,6 +75,7 @@ CONFIG_CFG80211=y
 CONFIG_MAC80211=y
 CONFIG_RT2X00=m
 CONFIG_RT2800USB=m
+CONFIG_RT2800USB_ONE_MODULE=y
 # CONFIG_RTL8XXXU is not set
 CONFIG_WL_MEDIATEK=y
 CONFIG_MT7601U=m
@@ -99,13 +101,6 @@ CONFIG_MT7601U=m
 # CONFIG_MEDIA_TUNER_MC44S803 is not set
 CONFIG_LOG_BUF_SHIFT=16
 
-# the final maincode.abs is LZMA-compressed; keep initramfs uncompressed
-# CONFIG_RD_GZIP is not set
-# CONFIG_RD_BZIP2 is not set
-# CONFIG_RD_LZMA is not set
-# CONFIG_RD_XZ is not set
-# CONFIG_RD_LZO is not set
-# CONFIG_RD_LZ4 is not set
 # CONFIG_MEDIA_TUNER_TEA5761 is not set
 # CONFIG_MEDIA_TUNER_TEA5767 is not set
 # CONFIG_MEDIA_TUNER_MT2060 is not set
@@ -157,10 +152,16 @@ CONFIG_MAC80211_TDLS=y
 CONFIG_MAC80211_RC_MINSTREL=y
 CONFIG_MAC80211_RC_MINSTREL_HT=y
 CONFIG_MAC80211_RC_DEFAULT_MINSTREL=y
-# CONFIG_RD_XZ is not set
-# no slab debugging, no tracing in release
-# CONFIG_SLUB_DEBUG is not set
-# CONFIG_SLABINFO is not set
+# Page blocks of 512 KiB instead of 4 MiB (kernel/patches/0010, 2026-12-21): the 24 MiB zone was 6 blocks and a few unmovable
+# allocations (kernel stacks, slab) cut up every one of them, so no 512 KiB block was left for a busybox mapping although
+# 7-9 MB were free.  AliSimulator, tools/diag/sim/sim_linux_memtrim.py, 40 busybox processes at once (3 perturbations):
+# order 10: 11-15, order 8: 20-23, order 7: 22-24, order 6: 21-24.  Costs ~16 kB of RAM (bitmap).
+CONFIG_PAGEBLOCK_ORDER=7
+# /proc/slabinfo and /sys/kernel/slab (2026-12-21, decision: look at fragmentation on the real box).  Only the support is
+# built in: no slub_debug= on the command line, so no red zones, poisoning or tracking and no extra RAM per object.
+CONFIG_SLUB_DEBUG=y
+CONFIG_SLABINFO=y
+# no tracing in release
 # CONFIG_FTRACE is not set
 # CONFIG_TRACING_EVENTS_GPIO is not set
 # CONFIG_DVB_STB0899 is not set
@@ -257,15 +258,39 @@ CONFIG_MAC80211_RC_DEFAULT_MINSTREL=y
 # CONFIG_DVB_HORUS3A is not set
 # CONFIG_DVB_ASCOT2E is not set
 
-# High-block zone for large no-MMU userspace mappings (MAPA_PAMIECI.txt v2, 4.2; v6): kernelcore=20M puts 20-27.7 MiB
-# (7.7 MB) in the Movable zone, where process mappings of 128 KiB and more go (kernel/patches/0001).  20M is the
-# first value with a whole aligned 4 MiB block (20-24 MiB) in it; 24M left 3.7 MB and at most 2 MiB contiguous.
-# loglevel=5: the console (UART) gets warnings and errors only; info messages stay in dmesg and the syslog.
-# nowait: the idle loop spins instead of using the 4Kc WAIT instruction, which does not always wake on the timer
-# interrupt (the box then stalls until another interrupt comes).
-CONFIG_CMDLINE="console=ttyS0,115200e8 loglevel=5 nowait kernelcore=20M oops=panic panic=3 rdinit=/sbin/initd"
-# !!! TEST ONLY - NOT FOR PRODUCTION (2026-12-16, fragmentation experiment): remove before a release image !!!
-# no-MMU mappings keep their whole power-of-two block (vm.nr_trim_pages=0): trimming handed the tail of every block
-# (busybox: 412 of 1024 KiB) to small allocations, so the block never merged back after the process exited and
-# each command split one more large block for good.  Costs the rounding (~1-1.5 MB in use), keeps blocks whole.
-CONFIG_NOMMU_INITIAL_TRIM_EXCESS=0
+# High-block zone for large no-MMU userspace mappings (MEMORY_MAP.txt v2, 4.2)
+# root: the squashfs "rootfs" = mtd8, the first partition ali-sflash adds after the 8 of the board table
+# (docs/rootfs-layout.md); no initramfs.  A missing/bad squashfs = "VFS: Unable to mount root fs" panic -> reboot
+# loop (panic=3): recovery over the UART (loader).
+CONFIG_CMDLINE="console=ttyS0,115200e8 loglevel=5 nowait kernelcore=24M oops=panic panic=3 root=/dev/mtdblock8 rootfstype=squashfs ro init=/sbin/initd"
+# CONFIG_BLK_DEV_INITRD is not set
+
+# Root file systems (docs/rootfs-layout.md, 2026-12-20): squashfs (zlib) after the maincode chunk, read through the
+# read-only mtdblock (no 64 KiB write cache); jffs2 "rootfs_data" (mounted as mtd:rootfs_data) as the overlay upper.
+# zlib only: xz is not used anywhere (the kernel image is unpacked by the loader, the initramfs is uncompressed).
+CONFIG_MISC_FILESYSTEMS=y
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_FILE_DIRECT=y
+CONFIG_SQUASHFS_DECOMP_SINGLE=y
+CONFIG_SQUASHFS_ZLIB=y
+# CONFIG_SQUASHFS_XZ is not set
+# CONFIG_SQUASHFS_LZO is not set
+# CONFIG_SQUASHFS_LZ4 is not set
+# CONFIG_SQUASHFS_XATTR is not set
+# CONFIG_MTD_BLOCK is not set
+CONFIG_MTD_BLOCK_RO=y
+CONFIG_JFFS2_FS=y
+CONFIG_JFFS2_FS_DEBUG=0
+# CONFIG_JFFS2_FS_WRITEBUFFER is not set
+# CONFIG_JFFS2_SUMMARY is not set
+CONFIG_JFFS2_FS_XATTR=y
+# CONFIG_JFFS2_FS_POSIX_ACL is not set
+# CONFIG_JFFS2_FS_SECURITY is not set
+CONFIG_JFFS2_COMPRESSION_OPTIONS=y
+CONFIG_JFFS2_ZLIB=y
+# CONFIG_JFFS2_LZO is not set
+CONFIG_JFFS2_RTIME=y
+# CONFIG_JFFS2_RUBIN is not set
+CONFIG_JFFS2_CMODE_PRIORITY=y
+CONFIG_OVERLAY_FS=y
+# CONFIG_XZ_DEC is not set

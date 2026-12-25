@@ -8,4 +8,7 @@ install: aliupdate
 	cp aliupdate $(OUT)/aliupdate
 clean:
 	rm -f aliupdate
-.PHONY: install clean
+# host test of the rootfs handling (real aliupdate.c, synthetic images; touches no device)
+test:
+	sh test/run_host_test.sh
+.PHONY: install clean test

@@ -17,6 +17,8 @@ extern unsigned int disp_held;	/* slot mask on screen / queued */
 int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsigned int dar_num, unsigned int dar_den);
 /* hand back the slots the VPO released; wait up to ms for one when ms > 0 */
 void disp_reap(int ms);
+/* take the layer off the screen: every slot comes back; the next disp_open() starts it again */
+void disp_blank(void);
 /* wait until a slot outside `busy` and disp_held exists among n slots; returns it */
 int disp_wait_free(unsigned int n, unsigned int busy);
 /* queue a picture; has_pts 0: its pts follows the previous one by disp_frame_ticks */

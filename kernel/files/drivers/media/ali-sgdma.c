@@ -167,10 +167,7 @@ void ali_sgdma_close(struct ali_sgdma_chan *ch)
 	struct ali_sgdma *sg = ch->sg;
 	unsigned int c = ch->idx;
 
-	if (ali_sgdma_wait(ch, 100))
-		/* disabling the channel below stops the copy; the destination holds a partial copy */
-		dev_warn(sg->dev, "channel %u: copies still running at close (RD %u WR %u)\n", c,
-			 readb(sg->regs + R_RD(c)), ch->wr);
+	ali_sgdma_drain(ch);
 	mutex_lock(&sg->lock);
 	set_bit8(sg, R_EN, c, false);
 	set_bit8(sg, R_IE, c, false);
@@ -246,6 +243,19 @@ int ali_sgdma_wait(struct ali_sgdma_chan *ch, unsigned int timeout_ms)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ali_sgdma_wait);
+
+/* Wait for the last copy however long it takes: on return the channel writes no memory.  For a destination that is given
+ * back afterwards; giving it back under a running copy would corrupt its next user. */
+void ali_sgdma_drain(struct ali_sgdma_chan *ch)
+{
+	unsigned int secs = 0;
+
+	while (ali_sgdma_wait(ch, 1000))
+		if (!(secs++ % 10))
+			dev_err(ch->sg->dev, "channel %u: waiting for the copies to end (RD %u WR %u)\n", ch->idx,
+				readb(ch->sg->regs + R_RD(ch->idx)), ch->wr);
+}
+EXPORT_SYMBOL_GPL(ali_sgdma_drain);
 
 int ali_sgdma_get_sc(struct ali_sgdma_chan *ch, phys_addr_t *prefix, u8 *code)
 {

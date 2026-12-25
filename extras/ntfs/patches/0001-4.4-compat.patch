@@ -1,0 +1,2412 @@
+ntfs (Linux 7.3.10 fs/ntfs, ntfsplus) on Linux 4.4 without MMU: compat/ (folios on pages, buffer_head I/O instead of iomap, fs_context on mount_bdev), stream.h stub, reduced Makefile (no compression, xattr, ACL, named streams, sysctl, fiemap, fallocate, ioctls), NTFS_SDK #ifs
+
+diff -ruN a/aops.c b/aops.c
+--- a/aops.c
++++ b/aops.c
+@@ -16,6 +16,7 @@
+ #include "debug.h"
+ #include "iomap.h"
+ 
++#ifndef NTFS_SDK
+ static void ntfs_iomap_read_end_io(struct bio *bio)
+ {
+ 	int error = blk_status_to_errno(bio->bi_status);
+@@ -107,6 +108,7 @@
+ 	iomap_read_folio(&ntfs_read_iomap_ops, &ctx, NULL);
+ 	return 0;
+ }
++#endif /* !NTFS_SDK: ntfs_sdk_read_folio() in compat/bh-io.c */
+ 
+ /*
+  * ntfs_bmap - map logical file block to physical device block
+@@ -230,6 +232,7 @@
+ 	return block;
+ }
+ 
++#ifndef NTFS_SDK
+ static void ntfs_readahead(struct readahead_control *rac)
+ {
+ 	struct address_space *mapping = rac->mapping;
+@@ -304,6 +307,7 @@
+ 	return iomap_swapfile_activate(sis, swap_file, span,
+ 			&ntfs_read_iomap_ops);
+ }
++#endif /* !NTFS_SDK */
+ 
+ /**
+  * ntfs_read_metadata_folio - read a metadata folio, ignoring fatal signals
+@@ -338,7 +342,11 @@
+ 		goto unlock;
+ 
+ 	/* ->read_folio() unlocks the folio when the read completes. */
++#ifndef NTFS_SDK
+ 	err = mapping->a_ops->read_folio(NULL, folio);
++#else
++	err = mapping->a_ops->readpage(NULL, folio);
++#endif
+ 	if (err) {
+ 		folio_put(folio);
+ 		if (err == AOP_TRUNCATED_PAGE)
+@@ -364,6 +372,7 @@
+ 	return folio;
+ }
+ 
++#ifndef NTFS_SDK
+ const struct address_space_operations ntfs_aops = {
+ 	.read_folio		= ntfs_read_folio,
+ 	.readahead		= ntfs_readahead,
+@@ -390,3 +399,31 @@
+ 	.release_folio		= iomap_release_folio,
+ 	.invalidate_folio	= iomap_invalidate_folio,
+ };
++#else
++/* ALiLinux SDK: buffer_head I/O (compat/bh-io.c) */
++const struct address_space_operations ntfs_aops = {
++	.readpage		= ntfs_sdk_read_folio,
++	.readpages		= ntfs_sdk_readpages,
++	.writepage		= ntfs_sdk_writepage,
++	.writepages		= ntfs_sdk_writepages,
++	.write_begin		= ntfs_sdk_write_begin,
++	.write_end		= ntfs_sdk_write_end,
++	.direct_IO		= ntfs_sdk_direct_IO,
++	.bmap			= ntfs_bmap,
++	.is_partially_uptodate	= block_is_partially_uptodate,
++	.error_remove_page	= generic_error_remove_page,
++};
++
++/*
++ * $MFT pages are written by ntfs_write_mft_block() with bios, not with their buffers: dirty only the page, so
++ * clean buffers can be freed again.
++ */
++const struct address_space_operations ntfs_mft_aops = {
++	.readpage		= ntfs_sdk_read_folio,
++	.readpages		= ntfs_sdk_readpages,
++	.writepages		= ntfs_mft_writepages,
++	.set_page_dirty		= __set_page_dirty_nobuffers,
++	.bmap			= ntfs_bmap,
++	.error_remove_page	= generic_error_remove_page,
++};
++#endif
+diff -ruN a/bdev-io.c b/bdev-io.c
+--- a/bdev-io.c
++++ b/bdev-io.c
+@@ -28,6 +28,7 @@
+  *
+  * Return: 0 on success, negative error code on failure.
+  */
++#ifndef NTFS_SDK
+ int ntfs_bdev_read(struct block_device *bdev, char *data, loff_t start, size_t size)
+ {
+ 	unsigned int done = 0, added;
+@@ -70,6 +71,46 @@
+ 		invalidate_kernel_vmap_range(data, size);
+ 	return error;
+ }
++#else
++/*
++ * ALiLinux SDK (no MMU): every buffer, vmalloc()ed ones too, is directly mapped, so it is added to the bios a page
++ * at a time with virt_to_page().
++ */
++int ntfs_bdev_read(struct block_device *bdev, char *data, loff_t start, size_t size)
++{
++	sector_t sector = ntfs_bytes_to_bio_sector(start);
++	size_t done = 0;
++	int error = 0;
++
++	if (start & (SECTOR_SIZE - 1))
++		return -EINVAL;
++
++	while (done < size && !error) {
++		unsigned int nr = DIV_ROUND_UP(offset_in_page(data + done) + size - done, PAGE_SIZE);
++		struct bio *bio = bio_alloc(bdev, bio_max_segs(nr), REQ_OP_READ | REQ_META | REQ_SYNC,
++					    GFP_KERNEL);
++
++		if (!bio)
++			return -ENOMEM;
++		bio->bi_iter.bi_sector = sector + (done >> SECTOR_SHIFT);
++		while (done < size) {
++			char *p = data + done;
++			unsigned int len = min_t(size_t, size - done, PAGE_SIZE - offset_in_page(p));
++
++			if (bio_add_page(bio, virt_to_page(p), len, offset_in_page(p)) != len)
++				break;
++			done += len;
++		}
++		if (!bio->bi_iter.bi_size) {
++			bio_put(bio);
++			return -EIO;
++		}
++		error = submit_bio_wait(bio);
++		bio_put(bio);
++	}
++	return error;
++}
++#endif
+ 
+ /*
+  * ntfs_bdev_write - Update block device contents via page cache
+diff -ruN a/compat/bh-io.c b/compat/bh-io.c
+--- a/compat/bh-io.c
++++ b/compat/bh-io.c
+@@ -0,0 +1,551 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * bh-io.c - file data I/O for the ALiLinux SDK kernel (4.4): what iomap.c and the iomap parts of aops.c and file.c
++ * do upstream, done with buffer_heads and mpage.
++ *
++ * Differences from upstream:
++ *  - No delayed allocation.  ntfs_file_write_iter() expands the attribute and its initialized size before the
++ *    write, as upstream; the clusters under the write are allocated in ->write_begin (ntfs_get_block_write(),
++ *    one allocation for the rest of the write in progress, ni->sdk_write_end).  Writeback only maps, it never
++ *    allocates.
++ *  - Newly allocated clusters are zeroed on disk where the write does not cover them and they lie below the
++ *    initialized size (upstream: ntfs_dio_zero_range() in the DIO path); the parts of the first block that the
++ *    write does not cover are zeroed in the page (buffer_new).
++ *  - Reads: blocks at or beyond the initialized size are holes.  The page holding a block that straddles the
++ *    initialized size (only when that is below the file size) is read synchronously and its tail zeroed.
++ *  - Resident attributes: read and written by copying between the page and the MFT record, as iomap does for
++ *    IOMAP_INLINE.  Their pages are never dirty.
++ *  - Direct I/O with blockdev_direct_IO() and the same get_block functions.  Resident attributes, and reads
++ *    reaching the block that straddles the initialized size (when that is below the file size), fall back to
++ *    buffered I/O.
++ *  - No SEEK_HOLE/SEEK_DATA, no fiemap, no swap files, no compressed or encrypted data.
++ */
++
++#include <linux/mpage.h>
++#include <linux/writeback.h>
++#include <linux/blkdev.h>
++#include <linux/backing-dev.h>
++
++#include "attrib.h"
++#include "mft.h"
++#include "ntfs.h"
++#include "debug.h"
++#include "iomap.h"
++
++static loff_t ntfs_init_size(struct ntfs_inode *ni)
++{
++	unsigned long flags;
++	loff_t init;
++
++	read_lock_irqsave(&ni->size_lock, flags);
++	init = ni->initialized_size;
++	read_unlock_irqrestore(&ni->size_lock, flags);
++	return init;
++}
++
++/*
++ * Map the byte @ofs of the non-resident attribute @ni.  Return 0 with *@phys set to the device byte and
++ * *@run to the bytes contiguous from there, or with *@phys = -1 for a hole (or beyond the runlist, or not yet
++ * allocated), or -errno.
++ */
++static int ntfs_map_ofs(struct ntfs_inode *ni, loff_t ofs, s64 *phys, s64 *run)
++{
++	struct ntfs_volume *vol = ni->vol;
++	struct runlist_element *rl;
++	s64 vcn = ntfs_bytes_to_cluster(vol, ofs);
++	s64 vcn_ofs = ntfs_bytes_to_cluster_off(vol, ofs);
++	s64 lcn;
++
++	*phys = -1;
++	*run = 0;
++	down_write(&ni->runlist.lock);
++	rl = ntfs_attr_vcn_to_rl(ni, vcn, &lcn);
++	if (IS_ERR(rl)) {
++		up_write(&ni->runlist.lock);
++		return PTR_ERR(rl) == -ENOENT ? 0 : PTR_ERR(rl);
++	}
++	if (lcn >= 0) {
++		*phys = ntfs_cluster_to_bytes(vol, lcn) + vcn_ofs;
++		*run = ntfs_cluster_to_bytes(vol, rl->length - (vcn - rl->vcn)) - vcn_ofs;
++	} else if (lcn < LCN_ENOENT) {
++		up_write(&ni->runlist.lock);
++		return lcn == LCN_ENOMEM ? -ENOMEM : -EIO;
++	}
++	up_write(&ni->runlist.lock);
++	return 0;
++}
++
++static void ntfs_bh_map(struct inode *vi, struct buffer_head *bh, s64 phys, s64 run)
++{
++	map_bh(bh, vi->i_sb, phys >> vi->i_blkbits);
++	if (run < bh->b_size)
++		bh->b_size = max_t(s64, run & ~((s64)i_blocksize(vi) - 1), i_blocksize(vi));
++}
++
++/* ->get_block for reads: nothing at or beyond the initialized size is mapped. */
++static int ntfs_get_block_read(struct inode *vi, sector_t iblock, struct buffer_head *bh, int create)
++{
++	struct ntfs_inode *ni = NTFS_I(vi);
++	loff_t ofs = (loff_t)iblock << vi->i_blkbits;
++	loff_t init = ntfs_init_size(ni);
++	s64 phys, run;
++	int err;
++
++	if (ofs >= init)
++		return 0;
++	err = ntfs_map_ofs(ni, ofs, &phys, &run);
++	if (err || phys < 0)
++		return err;
++	run = min_t(s64, run, round_up(init, i_blocksize(vi)) - ofs);
++	ntfs_bh_map(vi, bh, phys, run);
++	return 0;
++}
++
++/* ->get_block for writeback: map what is allocated, holes stay unmapped and are skipped. */
++static int ntfs_get_block_wb(struct inode *vi, sector_t iblock, struct buffer_head *bh, int create)
++{
++	loff_t ofs = (loff_t)iblock << vi->i_blkbits;
++	s64 phys, run;
++	int err;
++
++	err = ntfs_map_ofs(NTFS_I(vi), ofs, &phys, &run);
++	if (err || phys < 0)
++		return err;
++	ntfs_bh_map(vi, bh, phys, run);
++	return 0;
++}
++
++static int ntfs_zero_disk(struct inode *vi, loff_t start, loff_t end, s64 phys_of_start)
++{
++	if (end <= start)
++		return 0;
++	return ntfs_dio_zero_range(vi, phys_of_start, end - start);
++}
++
++/*
++ * ->get_block for ->write_begin: allocate the clusters under the rest of the write in progress if the block
++ * is in a hole.
++ */
++static int ntfs_get_block_write(struct inode *vi, sector_t iblock, struct buffer_head *bh, int create)
++{
++	struct ntfs_inode *ni = NTFS_I(vi);
++	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
++	struct ntfs_volume *vol = ni->vol;
++	unsigned int bs = i_blocksize(vi);
++	loff_t ofs = (loff_t)iblock << vi->i_blkbits;
++	loff_t wend, a_start, a_end, z_end, init;
++	s64 phys, run, vcn, lcn, cnt, max_clu;
++	bool balloc = false;
++	int err;
++
++	err = ntfs_map_ofs(ni, ofs, &phys, &run);
++	if (err)
++		return err;
++	if (phys >= 0) {
++		ntfs_bh_map(vi, bh, phys, run);
++		return 0;
++	}
++
++	wend = max_t(loff_t, ni->sdk_write_end, ofs + bs);
++	vcn = ntfs_bytes_to_cluster(vol, ofs);
++	max_clu = ntfs_bytes_to_cluster(vol, round_up(wend, vol->cluster_size)) - vcn;
++
++	mutex_lock(&mrec_ni->mrec_lock);
++	down_write(&ni->runlist.lock);
++	/* As upstream writeback: the mapping pairs of user files are written with the inode. */
++	err = ntfs_attr_map_cluster(ni, vcn, &lcn, &cnt, max_clu, &balloc,
++				    NInoAttr(ni) || ni->mft_no < FILE_first_user, false);
++	up_write(&ni->runlist.lock);
++	mutex_unlock(&mrec_ni->mrec_lock);
++	if (err)
++		return err;
++	if (lcn < 0)
++		return -EIO;
++
++	a_start = ntfs_cluster_to_bytes(vol, vcn);
++	a_end = a_start + ntfs_cluster_to_bytes(vol, cnt);
++	phys = ntfs_cluster_to_bytes(vol, lcn);
++	if (balloc) {
++		/* Zero what the write leaves of the new clusters below the initialized size. */
++		init = round_up(ntfs_init_size(ni), bs);
++		err = ntfs_zero_disk(vi, a_start, min(ofs, init), phys);
++		z_end = min(a_end, init);
++		if (!err && (wend & (bs - 1)))
++			err = ntfs_zero_disk(vi, round_down(wend, bs), z_end,
++					     phys + round_down(wend, bs) - a_start);
++		else if (!err)
++			err = ntfs_zero_disk(vi, wend, z_end, phys + wend - a_start);
++		if (err)
++			return err;
++		set_buffer_new(bh);
++	}
++	ntfs_bh_map(vi, bh, phys + (ofs - a_start), a_end - ofs);
++	return 0;
++}
++
++/* ------------------------------------------------------------------ resident attributes */
++
++/* Copy the value of the resident attribute @ni into @page (index 0), or from @page back if @to_mrec. */
++static int ntfs_resident_copy(struct ntfs_inode *ni, struct page *page, loff_t pos, unsigned int len,
++			      bool to_mrec)
++{
++	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
++	struct ntfs_attr_search_ctx *ctx;
++	u32 attr_len;
++	u8 *kattr;
++	int err;
++
++	mutex_lock(&base_ni->mrec_lock);
++	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
++	if (!ctx) {
++		err = -ENOMEM;
++		goto out;
++	}
++	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len, CASE_SENSITIVE, 0, NULL, 0, ctx);
++	if (err)
++		goto out;
++	attr_len = le32_to_cpu(ctx->attr->data.resident.value_length);
++	kattr = (u8 *)ctx->attr + le16_to_cpu(ctx->attr->data.resident.value_offset);
++	if (to_mrec) {
++		if (pos + len > attr_len || pos + len > PAGE_SIZE) {
++			err = -EIO;
++			goto out;
++		}
++		memcpy(kattr + pos, page_address(page) + pos, len);
++		mark_mft_record_dirty(ctx->ntfs_ino);
++	} else {
++		attr_len = min_t(loff_t, attr_len, min(ni->initialized_size, i_size_read(VFS_I(ni))));
++		attr_len = min_t(u32, attr_len, PAGE_SIZE);
++		memcpy(page_address(page), kattr, attr_len);
++		memset(page_address(page) + attr_len, 0, PAGE_SIZE - attr_len);
++		flush_dcache_page(page);
++	}
++out:
++	if (ctx)
++		ntfs_attr_put_search_ctx(ctx);
++	mutex_unlock(&base_ni->mrec_lock);
++	return err;
++}
++
++static int ntfs_resident_fill_page(struct ntfs_inode *ni, struct page *page)
++{
++	int err = 0;
++
++	if (page->index)
++		zero_user(page, 0, PAGE_SIZE);
++	else
++		err = ntfs_resident_copy(ni, page, 0, 0, false);
++	if (!err)
++		SetPageUptodate(page);
++	return err;
++}
++
++/* ------------------------------------------------------------------ reads */
++
++/*
++ * Read the page holding a block that straddles the initialized size: read its blocks synchronously, so the
++ * part beyond the initialized size can be zeroed before the page is unlocked.
++ */
++static int ntfs_read_init_page(struct inode *vi, struct page *page, loff_t init)
++{
++	unsigned int bs = i_blocksize(vi);
++	struct buffer_head *bh, *head, *arr[MAX_BUF_PER_PAGE];
++	loff_t pos = folio_pos(page);
++	sector_t iblock = pos >> vi->i_blkbits;
++	int nr = 0, i, err = 0;
++
++	if (!page_has_buffers(page))
++		create_empty_buffers(page, bs, 0);
++	bh = head = page_buffers(page);
++	do {
++		if (buffer_uptodate(bh))
++			continue;
++		if (!buffer_mapped(bh) && pos < init) {
++			bh->b_size = bs;
++			err = ntfs_get_block_read(vi, iblock, bh, 0);
++			if (err)
++				break;
++		}
++		if (!buffer_mapped(bh) || pos >= init) {
++			zero_user(page, bh_offset(bh), bs);
++			set_buffer_uptodate(bh);
++			continue;
++		}
++		arr[nr++] = bh;
++	} while (pos += bs, iblock++, (bh = bh->b_this_page) != head);
++
++	for (i = 0; i < nr; i++) {
++		lock_buffer(arr[i]);
++		if (buffer_uptodate(arr[i])) {
++			unlock_buffer(arr[i]);
++			arr[i] = NULL;
++			continue;
++		}
++		get_bh(arr[i]);
++		arr[i]->b_end_io = end_buffer_read_sync;
++		submit_bh(READ, arr[i]);
++	}
++	for (i = 0; i < nr; i++) {
++		if (!arr[i])
++			continue;
++		wait_on_buffer(arr[i]);
++		if (!buffer_uptodate(arr[i]))
++			err = -EIO;
++	}
++	if (!err) {
++		pos = folio_pos(page);
++		if (init > pos && init < pos + PAGE_SIZE)
++			zero_user_segment(page, init - pos, PAGE_SIZE);
++		SetPageUptodate(page);
++	} else {
++		SetPageError(page);
++	}
++	unlock_page(page);
++	return err;
++}
++
++int ntfs_sdk_read_folio(struct file *file, struct page *page)
++{
++	struct inode *vi = page->mapping->host;
++	struct ntfs_inode *ni = NTFS_I(vi);
++	loff_t pos = folio_pos(page);
++	loff_t init;
++	int err;
++
++	if (ni->type != AT_INDEX_ALLOCATION &&
++	    (NInoEncrypted(ni) || NInoWofCompressed(ni) || (NInoNonResident(ni) && NInoCompressed(ni)))) {
++		unlock_page(page);
++		return -EOPNOTSUPP;
++	}
++	if (!NInoNonResident(ni)) {
++		err = ntfs_resident_fill_page(ni, page);
++		unlock_page(page);
++		return err;
++	}
++	init = ntfs_init_size(ni);
++	if (init < i_size_read(vi) && pos < init && pos + PAGE_SIZE > init && (init & (i_blocksize(vi) - 1)))
++		return ntfs_read_init_page(vi, page, init);
++	return mpage_readpage(page, ntfs_get_block_read);
++}
++
++int ntfs_sdk_readpages(struct file *file, struct address_space *mapping, struct list_head *pages,
++		       unsigned int nr_pages)
++{
++	struct ntfs_inode *ni = NTFS_I(mapping->host);
++
++	/* Leave everything special to ->readpage. */
++	if (!NInoNonResident(ni) || NInoEncrypted(ni) || NInoCompressed(ni) || NInoWofCompressed(ni) ||
++	    ntfs_init_size(ni) < i_size_read(mapping->host))
++		return 0;
++	return mpage_readpages(mapping, pages, nr_pages, ntfs_get_block_read);
++}
++
++/* ------------------------------------------------------------------ writeback */
++
++int ntfs_sdk_writepage(struct page *page, struct writeback_control *wbc)
++{
++	struct ntfs_inode *ni = NTFS_I(page->mapping->host);
++
++	if (NVolShutdown(ni->vol)) {
++		unlock_page(page);
++		return -EIO;
++	}
++	if (!NInoNonResident(ni)) {
++		/* Resident data is written to the MFT record by ->write_end. */
++		unlock_page(page);
++		return 0;
++	}
++	if (NInoEncrypted(ni) || NInoCompressed(ni)) {
++		redirty_page_for_writepage(wbc, page);
++		unlock_page(page);
++		return -EOPNOTSUPP;
++	}
++	return block_write_full_page(page, ntfs_get_block_wb, wbc);
++}
++
++int ntfs_sdk_writepages(struct address_space *mapping, struct writeback_control *wbc)
++{
++	struct inode *inode = mapping->host;
++	struct ntfs_inode *ni = NTFS_I(inode);
++	bool need_iput = false;
++	int ret;
++
++	if (NVolShutdown(ni->vol))
++		return -EIO;
++	if (!NInoNonResident(ni))
++		return 0;
++	/* Prevent eviction in writeback to avoid deadlock in ntfs_drop_big_inode(). */
++	if ((ni->type == AT_DATA || ni->type == AT_INDEX_ALLOCATION) && igrab(inode))
++		need_iput = true;
++	ret = generic_writepages(mapping, wbc);
++	if (need_iput)
++		iput(inode);
++	return ret;
++}
++
++/* ------------------------------------------------------------------ buffered writes */
++
++int ntfs_sdk_write_begin(struct file *file, struct address_space *mapping, loff_t pos, unsigned int len,
++			 unsigned int flags, struct page **pagep, void **fsdata)
++{
++	struct ntfs_inode *ni = NTFS_I(mapping->host);
++	struct page *page;
++	int err;
++
++	if (NInoNonResident(ni))
++		return block_write_begin(mapping, pos, len, flags, pagep, ntfs_get_block_write);
++
++	page = grab_cache_page_write_begin(mapping, pos >> PAGE_SHIFT, flags);
++	if (!page)
++		return -ENOMEM;
++	if (!PageUptodate(page)) {
++		err = ntfs_resident_fill_page(ni, page);
++		if (err) {
++			unlock_page(page);
++			put_page(page);
++			return err;
++		}
++	}
++	*pagep = page;
++	return 0;
++}
++
++int ntfs_sdk_write_end(struct file *file, struct address_space *mapping, loff_t pos, unsigned int len,
++		       unsigned int copied, struct page *page, void *fsdata)
++{
++	struct inode *vi = mapping->host;
++	struct ntfs_inode *ni = NTFS_I(vi);
++	int err;
++
++	if (NInoNonResident(ni))
++		return generic_write_end(file, mapping, pos, len, copied, page, fsdata);
++
++	flush_dcache_page(page);
++	err = copied ? ntfs_resident_copy(ni, page, pos, copied, true) : 0;
++	if (!err && pos + copied > i_size_read(vi)) {
++		i_size_write(vi, pos + copied);
++		mark_inode_dirty(vi);
++	}
++	unlock_page(page);
++	put_page(page);
++	return err ? err : copied;
++}
++
++/* iomap_file_buffered_write() */
++ssize_t ntfs_sdk_buffered_write(struct kiocb *iocb, struct iov_iter *from)
++{
++	struct file *file = iocb->ki_filp;
++	struct inode *vi = file_inode(file);
++	ssize_t written;
++
++	NTFS_I(vi)->sdk_write_end = iocb->ki_pos + iov_iter_count(from);
++	current->backing_dev_info = inode_to_bdi(vi);
++	written = generic_perform_write(file, from, iocb->ki_pos);
++	current->backing_dev_info = NULL;
++	NTFS_I(vi)->sdk_write_end = 0;
++	if (written > 0)
++		iocb->ki_pos += written;
++	return written;
++}
++
++/* ------------------------------------------------------------------ direct I/O */
++
++ssize_t ntfs_sdk_direct_IO(struct kiocb *iocb, struct iov_iter *iter, loff_t offset)
++{
++	struct inode *vi = file_inode(iocb->ki_filp);
++	struct ntfs_inode *ni = NTFS_I(vi);
++	loff_t init;
++	ssize_t ret;
++
++	/* 0: the generic code goes on with buffered I/O */
++	if (!NInoNonResident(ni) || NInoEncrypted(ni) || NInoCompressed(ni) || NInoWofCompressed(ni))
++		return 0;
++
++	if (iov_iter_rw(iter) == WRITE) {
++		/* ntfs_file_write_iter() has set the sizes, as for buffered writes */
++		ni->sdk_write_end = offset + iov_iter_count(iter);
++		ret = blockdev_direct_IO(iocb, vi, iter, offset, ntfs_get_block_write);
++		ni->sdk_write_end = 0;
++		return ret;
++	}
++
++	init = ntfs_init_size(ni);
++	if (init < i_size_read(vi) && offset + iov_iter_count(iter) > round_down(init, i_blocksize(vi)))
++		return 0;
++	return blockdev_direct_IO(iocb, vi, iter, offset, ntfs_get_block_read);
++}
++
++/* iomap_dio_rw() as file.c uses it */
++ssize_t ntfs_sdk_dio_rw(struct kiocb *iocb, struct iov_iter *iter)
++{
++	if (iov_iter_rw(iter) == WRITE)
++		return generic_file_direct_write(iocb, iter, iocb->ki_pos);
++	return generic_file_read_iter(iocb, iter);
++}
++
++/* ------------------------------------------------------------------ zeroing */
++
++int ntfs_dio_zero_range(struct inode *inode, loff_t offset, loff_t length)
++{
++	if ((offset | length) & (SECTOR_SIZE - 1))
++		return -EINVAL;
++
++	return blkdev_issue_zeroout(inode->i_sb->s_bdev, offset >> SECTOR_SHIFT, length >> SECTOR_SHIFT,
++				    GFP_NOFS, BLKDEV_ZERO_NOUNMAP);
++}
++
++/*
++ * iomap_zero_range() as ntfs uses it: write zeroes to what is allocated in [@offset, @offset + @length),
++ * which lies at or beyond the initialized size (still the old one), so it reads as zeroes.
++ */
++int ntfs_zero_range(struct inode *vi, loff_t offset, loff_t length)
++{
++	struct address_space *mapping = vi->i_mapping;
++	unsigned int bs = i_blocksize(vi);
++	loff_t end = offset + length;
++	int err = 0;
++
++	if (!NInoNonResident(NTFS_I(vi)))
++		return -EINVAL;
++
++	while (offset < end && !err) {
++		struct buffer_head *bh, *head;
++		struct page *page;
++		loff_t pos;
++		sector_t iblock;
++
++		page = read_mapping_page(mapping, offset >> PAGE_SHIFT, NULL);
++		if (IS_ERR(page))
++			return PTR_ERR(page);
++		lock_page(page);
++		if (page->mapping != mapping) {
++			unlock_page(page);
++			put_page(page);
++			continue;
++		}
++		wait_on_page_writeback(page);
++		if (!page_has_buffers(page))
++			create_empty_buffers(page, bs, 0);
++		pos = folio_pos(page);
++		iblock = pos >> vi->i_blkbits;
++		bh = head = page_buffers(page);
++		do {
++			if (pos + bs <= offset || pos >= end)
++				continue;
++			if (!buffer_mapped(bh)) {
++				bh->b_size = bs;
++				err = ntfs_get_block_wb(vi, iblock, bh, 0);
++				if (err)
++					break;
++				if (!buffer_mapped(bh))
++					continue;
++			}
++			set_buffer_uptodate(bh);
++			mark_buffer_dirty(bh);
++		} while (pos += bs, iblock++, (bh = bh->b_this_page) != head);
++		unlock_page(page);
++		put_page(page);
++		offset = (offset | (PAGE_SIZE - 1)) + 1;
++	}
++	return err;
++}
+diff -ruN a/compat/compat.h b/compat/compat.h
+--- a/compat/compat.h
++++ b/compat/compat.h
+@@ -0,0 +1,399 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * compat.h - what upstream fs/ntfs (Linux master) uses that the ALiLinux SDK kernel (CIP 4.4, MIPS32, no MMU)
++ * does not have.  Included in front of every source file (Makefile: -include), so the upstream sources keep
++ * their code; changes of VFS callback signatures and the parts that are left out are made in the sources, marked
++ * with NTFS_SDK.
++ *
++ * Folios: 4.4 has none.  A folio here is always one page: "folio" is #defined to "page", so struct folio *
++ * becomes struct page *, and the folio_*() helpers below work on pages.
++ */
++#ifndef _NTFS_SDK_COMPAT_H
++#define _NTFS_SDK_COMPAT_H
++
++#define NTFS_SDK	1
++
++#include <linux/version.h>
++#include <linux/kernel.h>
++#include <linux/types.h>
++#include <linux/bug.h>
++#include <linux/err.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/mm.h>
++#include <linux/highmem.h>
++#include <linux/pagemap.h>
++#include <linux/fs.h>
++#include <linux/buffer_head.h>
++#include <linux/bio.h>
++#include <linux/blkdev.h>
++#include <linux/uio.h>
++#include <linux/sched.h>
++#include <linux/rwsem.h>
++#include <linux/time64.h>
++#include <linux/log2.h>
++#include <linux/writeback.h>
++
++/* ------------------------------------------------------------------ compiler, types */
++#ifndef fallthrough
++#define fallthrough	__attribute__((__fallthrough__))
++#endif
++#ifndef __counted_by
++#define __counted_by(m)
++#endif
++#ifndef __nonstring
++#define __nonstring
++#endif
++#define static_assert(expr, ...)	_Static_assert(expr, #expr)
++#define DECLARE_FLEX_ARRAY(T, name)	struct { struct { } __empty_##name; T name[]; }
++#define sizeof_field(t, f)	(sizeof(((t *)0)->f))
++#define ALIGN_DOWN(x, a)	__ALIGN_KERNEL((x) - ((a) - 1), (a))
++#define u64_to_user_ptr(x)	((void __user *)(uintptr_t)(x))
++#define str_plural(n)		((n) == 1 ? "" : "s")
++#define str_yes_no(v)		((v) ? "yes" : "no")
++#define str_enabled_disabled(v)	((v) ? "enabled" : "disabled")
++typedef unsigned int blk_opf_t;
++typedef int blk_status_t;
++typedef unsigned int vm_fault_t;
++struct mnt_idmap;				/* no idmapped mounts: always NULL */
++struct file_kattr;				/* only in prototypes of left out code */
++struct vm_area_desc;
++#define nop_mnt_idmap		(*(struct mnt_idmap *)NULL)
++#ifndef SECTOR_SHIFT
++#define SECTOR_SHIFT		9
++#endif
++#ifndef SECTOR_SIZE
++#define SECTOR_SIZE		(1 << SECTOR_SHIFT)
++#endif
++
++#include <linux/overflow.h>
++/* the 4.4 (CIP) helpers insist on one type; upstream ones take mixed types, as the builtins do */
++#undef check_add_overflow
++#undef check_sub_overflow
++#undef check_mul_overflow
++#define check_add_overflow(a, b, d)	__builtin_add_overflow(a, b, d)
++#define check_sub_overflow(a, b, d)	__builtin_sub_overflow(a, b, d)
++#define check_mul_overflow(a, b, d)	__builtin_mul_overflow(a, b, d)
++#ifndef struct_size
++#define struct_size(p, member, count)	(sizeof(*(p)) + sizeof((p)->member[0]) * (count))
++#endif
++#ifndef size_add
++#define size_add(a, b)		((a) + (b))
++#endif
++#ifndef array_size
++#define array_size(a, b)	((a) * (b))
++#endif
++
++/* ------------------------------------------------------------------ memory */
++/* no MMU: vmalloc() is a contiguous allocation anyway, so kvmalloc() is kmalloc() */
++#define kvmalloc(size, gfp)		kmalloc(size, gfp)
++#define kvzalloc(size, gfp)		kzalloc(size, gfp)
++#define kvcalloc(n, size, gfp)		kcalloc(n, size, gfp)
++#define kvmalloc_array(n, size, gfp)	kmalloc_array(n, size, gfp)
++#define kvfree(p)			kfree(p)
++static inline void *kvrealloc(const void *p, size_t size, gfp_t gfp)
++{
++	return krealloc(p, size, gfp);
++}
++static inline void *kmemdup_array(const void *src, size_t count, size_t size, gfp_t gfp)
++{
++	return kmemdup(src, count * size, gfp);
++}
++#define __compat_gfp(...)	((0 __VA_OPT__(| (__VA_ARGS__))) ?: GFP_KERNEL)
++#define kmalloc_obj(T, ...)	((typeof(T) *)kmalloc(sizeof(T), __compat_gfp(__VA_ARGS__)))
++#define kzalloc_obj(T, ...)	((typeof(T) *)kzalloc(sizeof(T), __compat_gfp(__VA_ARGS__)))
++#define kmalloc_objs(T, n, ...)	((typeof(T) *)kmalloc_array(n, sizeof(T), __compat_gfp(__VA_ARGS__)))
++#define kzalloc_objs(T, n, ...)	((typeof(T) *)kcalloc(n, sizeof(T), __compat_gfp(__VA_ARGS__)))
++#define kvmalloc_objs		kmalloc_objs
++#define kvzalloc_objs		kzalloc_objs
++#define memalloc_nofs_save()		0
++#define memalloc_nofs_restore(f)	do { (void)(f); } while (0)
++#define kmap_local_page(p)		page_address(p)
++#define kunmap_local(a)			do { (void)(a); } while (0)
++static inline void memcpy_from_page(char *to, struct page *page, size_t offset, size_t len)
++{
++	memcpy(to, page_address(page) + offset, len);
++}
++static inline void memcpy_to_page(struct page *page, size_t offset, const char *from, size_t len)
++{
++	memcpy(page_address(page) + offset, from, len);
++	flush_dcache_page(page);
++}
++static inline void memzero_page(struct page *page, size_t offset, size_t len)
++{
++	memset(page_address(page) + offset, 0, len);
++	flush_dcache_page(page);
++}
++
++/* ------------------------------------------------------------------ folios = pages */
++#define folio			page
++#define folio_page(f, n)	(f)
++#define page_folio(p)		(p)
++#define folio_lock(f)		lock_page(f)
++#define folio_trylock(f)	trylock_page(f)
++#define folio_unlock(f)		unlock_page(f)
++#define folio_get(f)		get_page(f)
++#define folio_put(f)		put_page(f)
++#define folio_size(f)		((size_t)PAGE_SIZE)
++#define folio_shift(f)		PAGE_SHIFT
++#define folio_nr_pages(f)	1
++#define folio_pos(f)		((loff_t)(f)->index << PAGE_SHIFT)
++#define folio_next_index(f)	((f)->index + 1)
++#define folio_address(f)	page_address(f)
++#define folio_test_uptodate(f)	PageUptodate(f)
++#define folio_mark_uptodate(f)	SetPageUptodate(f)
++#define folio_clear_uptodate(f)	ClearPageUptodate(f)
++#define folio_test_dirty(f)	PageDirty(f)
++#define folio_mark_dirty(f)	set_page_dirty(f)
++#define folio_test_locked(f)	PageLocked(f)
++#define folio_test_writeback(f)	PageWriteback(f)
++#define folio_wait_writeback(f)	wait_on_page_writeback(f)
++#define folio_start_writeback(f)	set_page_writeback(f)
++#define folio_end_writeback(f)	end_page_writeback(f)
++#define folio_clear_dirty_for_io(f)	clear_page_dirty_for_io(f)
++#define folio_mark_accessed(f)	mark_page_accessed(f)
++#define folio_buffers(f)	(page_has_buffers(f) ? page_buffers(f) : NULL)
++#define folio_mapping(f)	page_mapping(f)
++#define flush_dcache_folio(f)	flush_dcache_page(f)
++#define offset_in_folio(f, p)	((size_t)(p) & (PAGE_SIZE - 1))
++#define folio_zero_segment(f, s, e)	zero_user_segment(f, s, e)
++#define folio_zero_segments(f, s1, e1, s2, e2)	zero_user_segments(f, s1, e1, s2, e2)
++#define folio_zero_range(f, s, l)	zero_user(f, s, l)
++#define kmap_local_folio(f, off)	(page_address(f) + (off))
++#define folio_alloc(gfp, order)	alloc_pages(gfp, order)
++#define memcpy_to_folio(f, off, from, len)	memcpy_to_page(f, off, from, len)
++#define memcpy_from_folio(to, f, off, len)	memcpy_from_page(to, f, off, len)
++#define folio_fill_tail(f, off, from, len)	do {					\
++	memcpy_to_page(f, off, from, len);						\
++	memzero_page(f, (off) + (len), PAGE_SIZE - (off) - (len));			\
++} while (0)
++
++/* page cache lookups: the folio calls return ERR_PTR() where the page calls return NULL */
++#ifndef FGP_STABLE
++#define FGP_STABLE		0
++#endif
++#define FGP_WRITEBEGIN		(FGP_LOCK | FGP_WRITE | FGP_CREAT | FGP_STABLE)
++static inline struct page *__filemap_get_folio(struct address_space *mapping, pgoff_t index,
++					       int fgp, gfp_t gfp)
++{
++	struct page *page = pagecache_get_page(mapping, index, fgp, gfp);
++
++	return page ? page : ERR_PTR((fgp & FGP_CREAT) ? -ENOMEM : -ENOENT);
++}
++#define filemap_get_folio(m, i)		__filemap_get_folio(m, i, 0, 0)
++#define filemap_lock_folio(m, i)	__filemap_get_folio(m, i, FGP_LOCK, 0)
++#define read_mapping_folio(m, i, f)	read_mapping_page(m, i, f)
++#define filemap_grab_folio(m, i)	__filemap_get_folio(m, i, FGP_LOCK | FGP_ACCESSED | FGP_CREAT, \
++							    mapping_gfp_mask(m))
++
++/* invalidate_lock (5.15): no shared mmap writes and no page faults on a no-MMU box, i_rwsem covers the rest */
++#define filemap_invalidate_lock(m)		do { (void)(m); } while (0)
++#define filemap_invalidate_unlock(m)		do { (void)(m); } while (0)
++#define filemap_invalidate_lock_shared(m)	do { (void)(m); } while (0)
++#define filemap_invalidate_unlock_shared(m)	do { (void)(m); } while (0)
++#define lockdep_assert_held_write(l)		do { } while (0)
++#define lockdep_assert_held_read(l)		do { } while (0)
++#define lockdep_assert_not_held(l)		do { } while (0)
++
++/* ------------------------------------------------------------------ block I/O (4.4: bi_rw + submit_bio(rw, bio)) */
++#define REQ_OP_READ		0
++#define REQ_OP_WRITE		REQ_WRITE
++#define REQ_OP_MASK		REQ_WRITE
++#define REQ_PREFLUSH		REQ_FLUSH
++#define REQ_IDLE		0
++#define BLK_STS_OK		0
++#define BLK_STS_IOERR		(-EIO)
++#define bi_status		bi_error
++#define blk_status_to_errno(s)	(s)
++#define errno_to_blk_status(e)	(e)
++#define bio_max_segs(n)		((unsigned int)min_t(unsigned int, n, BIO_MAX_PAGES))
++
++static inline struct bio *__compat_bio_alloc(struct block_device *bdev, unsigned int nr,
++					     blk_opf_t opf, gfp_t gfp)
++{
++	struct bio *bio = (bio_alloc)(gfp, nr ? nr : 1);
++
++	if (bio) {
++		bio->bi_bdev = bdev;
++		bio->bi_rw = opf;
++	}
++	return bio;
++}
++#define bio_alloc(bdev, nr, opf, gfp)	__compat_bio_alloc(bdev, nr, opf, gfp)
++#define bio_add_folio(bio, f, len, off)	(bio_add_page(bio, f, len, off) == (len))
++#define bio_set_dev(bio, bdev)		((bio)->bi_bdev = (bdev))
++#define submit_bio(bio)			((submit_bio)((bio)->bi_rw, bio))
++#define submit_bio_wait(bio)		((submit_bio_wait)((bio)->bi_rw, bio))
++#define blkdev_issue_flush(bdev)	((blkdev_issue_flush)(bdev, GFP_NOFS, NULL))
++#define BLKDEV_ZERO_NOUNMAP		0
++#define blkdev_issue_zeroout(bdev, sector, nr, gfp, flags) \
++	((blkdev_issue_zeroout)(bdev, sector, nr, gfp, false))
++#define bdev_max_discard_sectors(bdev)	(bdev_get_queue(bdev)->limits.max_discard_sectors)
++#define bdev_discard_granularity(bdev)	(bdev_get_queue(bdev)->limits.discard_granularity)
++#define bd_mapping			bd_inode->i_mapping
++#define bdev_nr_bytes(bdev)		i_size_read((bdev)->bd_inode)
++
++/* ------------------------------------------------------------------ time (4.4 inodes keep struct timespec) */
++static inline struct timespec64 __compat_ts64(struct timespec ts)
++{
++	return timespec_to_timespec64(ts);
++}
++static inline struct timespec __compat_ts(struct timespec64 ts)
++{
++	return timespec64_to_timespec(ts);
++}
++#define inode_get_atime(i)		__compat_ts64((i)->i_atime)
++#define inode_get_mtime(i)		__compat_ts64((i)->i_mtime)
++#define inode_get_ctime(i)		__compat_ts64((i)->i_ctime)
++#define inode_set_atime_to_ts(i, ts)	({ struct timespec64 __t = (ts); (i)->i_atime = __compat_ts(__t); __t; })
++#define inode_set_mtime_to_ts(i, ts)	({ struct timespec64 __t = (ts); (i)->i_mtime = __compat_ts(__t); __t; })
++#define inode_set_ctime_to_ts(i, ts)	({ struct timespec64 __t = (ts); (i)->i_ctime = __compat_ts(__t); __t; })
++#define inode_get_atime_sec(i)		((i)->i_atime.tv_sec)
++#define inode_get_mtime_sec(i)		((i)->i_mtime.tv_sec)
++#define inode_get_ctime_sec(i)		((i)->i_ctime.tv_sec)
++static inline struct timespec64 current_time(struct inode *inode)
++{
++	return timespec_to_timespec64(current_fs_time(inode->i_sb));
++}
++#define inode_set_ctime_current(i)	inode_set_ctime_to_ts(i, current_time(i))
++#define simple_inode_init_ts(i)	({ struct timespec64 __t = current_time(i);		\
++	(i)->i_atime = (i)->i_mtime = (i)->i_ctime = __compat_ts(__t); __t; })
++
++/* ------------------------------------------------------------------ VFS */
++#define SB_RDONLY		MS_RDONLY
++#define SB_SILENT		MS_SILENT
++#define SB_POSIXACL		MS_POSIXACL
++#define SB_NOATIME		MS_NOATIME
++#define SB_ACTIVE		MS_ACTIVE
++#define SB_SYNCHRONOUS		MS_SYNCHRONOUS
++#define SB_FORCE		(1 << 27)	/* fs_context shim only (compat/fs_context.c) */
++#define sb_rdonly(sb)		((sb)->s_flags & MS_RDONLY)
++#define I_CREATING		0
++#define FMODE_NOWAIT		0
++#define FMODE_CAN_ODIRECT	0
++#define IOCB_NOWAIT		0
++#define FS_ALLOW_IDMAP		0
++#define i_blocksize(i)		(1U << (i)->i_blkbits)
++#define inode_set_iversion(i, v)	((i)->i_version = (v))
++#define d_backing_inode(d)	d_inode(d)
++#define file_modified(f)	(file_remove_privs(f) ?: file_update_time(f))
++#define kiocb_modified(iocb)	file_modified((iocb)->ki_filp)
++#define fs_umode_to_dtype(m)	(((m) & S_IFMT) >> 12)
++#define u64_to_fsid(v)		((__kernel_fsid_t){ .val = { (u32)(v), (u32)((v) >> 32) } })
++#define file_write_and_wait_range(file, start, end) \
++	filemap_write_and_wait_range((file)->f_mapping, start, end)
++#define inode_dio_wait(i)	do { (void)(i); } while (0)	/* no O_DIRECT */
++
++#define inode_init_owner(idmap, inode, dir, mode)	(inode_init_owner)(inode, dir, mode)
++#define setattr_prepare(idmap, dentry, attr)	inode_change_ok(d_inode(dentry), attr)
++#define setattr_copy(idmap, inode, attr)	(setattr_copy)(inode, attr)
++#define generic_fillattr(idmap, mask, inode, stat)	(generic_fillattr)(inode, stat)
++#define generic_permission(idmap, inode, mask)	(generic_permission)(inode, mask)
++#define inode_owner_or_capable(idmap, inode)	(inode_owner_or_capable)(inode)
++
++static inline int d_instantiate_new_compat(struct dentry *entry, struct inode *inode)
++{
++	d_instantiate(entry, inode);
++	unlock_new_inode(inode);
++	return 0;
++}
++#define d_instantiate_new(d, i)	d_instantiate_new_compat(d, i)
++#define discard_new_inode(i)	do { unlock_new_inode(i); iput(i); } while (0)
++
++/* ------------------------------------------------------------------ misc helpers newer than 4.4 */
++#define cmp_int(l, r)		(((l) > (r)) - ((l) < (r)))
++#define unsafe_memcpy(dst, src, bytes, justification)	memcpy(dst, src, bytes)
++#define check_shl_overflow(a, s, d) ({						\
++	typeof(a) __a = (a); typeof(s) __s = (s); typeof(d) __d = (d);		\
++	*__d = (typeof(*__d))((u64)__a << __s);					\
++	__s >= 8 * sizeof(*__d) || ((u64)*__d >> __s) != (u64)__a; })
++#define overflows_type(n, T)	((typeof(T))(n) != (n))
++#define ktime_get_coarse_real_ts64(ts)	(*(ts) = timespec_to_timespec64(current_kernel_time()))
++#define inode_state_read_once(i)	READ_ONCE((i)->i_state)
++#define alloc_inode_sb(sb, cache, gfp)	kmem_cache_alloc(cache, gfp)
++#define inode_generic_drop(i)		generic_drop_inode(i)
++#define blkdev_issue_discard(bdev, sector, nr, gfp) \
++	((blkdev_issue_discard)(bdev, sector, nr, gfp, 0))
++#define iterate_shared		iterate
++
++/* scope-based cleanup (6.5), only __free(kfree) is used */
++#define __free(f)	__attribute__((__cleanup__(__compat_free_##f)))
++static inline void __compat_free_kfree(void *p)
++{
++	kfree(*(void **)p);
++}
++
++/* on-stack bios (4.4 bio_init() takes only the bio) */
++static inline void __compat_bio_init(struct bio *bio, struct block_device *bdev, struct bio_vec *bv,
++				     unsigned short n, blk_opf_t opf)
++{
++	(bio_init)(bio);
++	bio->bi_io_vec = bv;
++	bio->bi_max_vecs = n;
++	bio->bi_bdev = bdev;
++	bio->bi_rw = opf;
++}
++#define bio_init(bio, bdev, bv, n, opf)	__compat_bio_init(bio, bdev, bv, n, opf)
++#define bio_uninit(bio)			do { } while (0)
++#define folio_redirty_for_writepage(wbc, f)	redirty_page_for_writepage(wbc, f)
++/* no iomap: pages carry buffer_heads (compat/bh-io.c), so dirtying a page dirties its buffers */
++#define iomap_dirty_folio(m, f)		set_page_dirty(f)
++
++/* is_subdir() is not exported in 4.4: the same walk up the parents.  Called from ->rename() of two different
++ * directories, where the VFS holds s_vfs_rename_mutex, so no directory moves meanwhile. */
++#include <linux/dcache.h>
++static inline bool ntfs_is_subdir(struct dentry *new_dentry, struct dentry *old_dentry)
++{
++	struct dentry *d;
++	bool ret = false;
++
++	rcu_read_lock();
++	for (d = new_dentry; ; d = d->d_parent) {
++		if (d == old_dentry) {
++			ret = true;
++			break;
++		}
++		if (IS_ROOT(d))
++			break;
++	}
++	rcu_read_unlock();
++	return ret;
++}
++#define is_subdir ntfs_is_subdir
++
++/* no POSIX ACLs (the "acl" mount option is refused in the SDK build) */
++#include <linux/posix_acl.h>
++#define posix_acl_chmod(idmap, dentry, mode)	0
++/* symlinks: 4.4 ->follow_link() returns the body to free as cookie (see file.c) */
++struct delayed_call {
++	void *arg;
++};
++#define set_delayed_call(call, fn, a)	((call)->arg = (a))
++#define EFSCORRUPTED		EUCLEAN
++static inline ssize_t __compat_write_sync(struct kiocb *iocb, ssize_t n)
++{
++	int err = (generic_write_sync)(iocb->ki_filp, iocb->ki_pos - n, n);
++
++	return err ? err : n;
++}
++#define generic_write_sync(iocb, n)	__compat_write_sync(iocb, n)
++#define inode_state_set(i, f)		((i)->i_state |= (f))
++static inline void simple_rename_timestamp(struct inode *old_dir, struct dentry *old_dentry,
++					   struct inode *new_dir, struct dentry *new_dentry)
++{
++	struct timespec now = current_fs_time(old_dir->i_sb);
++
++	old_dir->i_ctime = old_dir->i_mtime = now;
++	new_dir->i_ctime = new_dir->i_mtime = now;
++	d_inode(old_dentry)->i_ctime = now;
++	if (d_inode(new_dentry))
++		d_inode(new_dentry)->i_ctime = now;
++}
++#define WQ_PERCPU		0
++#define SLAB_ACCOUNT		0
++#define FSLABEL_MAX		256
++#define super_set_uuid(sb, uuid, len)	do { } while (0)
++#define inode_lock_shared(i)		inode_lock(i)
++#define inode_unlock_shared(i)		inode_unlock(i)
++
++#endif /* _NTFS_SDK_COMPAT_H */
+diff -ruN a/compat/fs_context.c b/compat/fs_context.c
+--- a/compat/fs_context.c
++++ b/compat/fs_context.c
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * fs_context.c - fs_context / fs_parser (5.1) on top of the 4.4 mount interface, for fs/ntfs only.
++ *
++ * mount:   file_system_type.mount -> compat_fc_mount(): ->init_fs_context(), the option string is split at ','
++ *          into key[=value] and given to ->parse_param(), then ->get_tree(), which calls get_tree_bdev() ->
++ *          mount_bdev().
++ * remount: super_operations.remount_fs -> compat_fc_remount(): ->init_fs_context() with
++ *          FS_CONTEXT_FOR_RECONFIGURE, ->parse_param(), ->reconfigure().  The VFS applies MS_RDONLY from *flags.
++ */
++
++#include <linux/fs.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/fs_context.h>
++#include <linux/fs_parser.h>
++
++int fs_parse(struct fs_context *fc, const struct fs_parameter_spec *desc, struct fs_parameter *param,
++	     struct fs_parse_result *result)
++{
++	const struct fs_parameter_spec *p;
++	const struct constant_table *c;
++	int err = 0;
++
++	for (p = desc; p->name; p++)
++		if (!strcmp(p->name, param->key))
++			break;
++	if (!p->name) {
++		pr_err("ntfs: Unknown parameter '%s'\n", param->key);
++		return -EINVAL;
++	}
++
++	memset(result, 0, sizeof(*result));
++	if (p->type == compat_fsp_flag) {
++		if (param->string) {
++			pr_err("ntfs: %s: takes no value\n", param->key);
++			return -EINVAL;
++		}
++		result->boolean = true;
++		return p->opt;
++	}
++	if (!param->string || !*param->string) {
++		pr_err("ntfs: %s: value required\n", param->key);
++		return -EINVAL;
++	}
++
++	switch (p->type) {
++	case compat_fsp_u32:
++		err = kstrtouint(param->string, 0, &result->uint_32);
++		break;
++	case compat_fsp_u32oct:
++		err = kstrtouint(param->string, 8, &result->uint_32);
++		break;
++	case compat_fsp_s32:
++		err = kstrtoint(param->string, 0, &result->int_32);
++		break;
++	case compat_fsp_u64:
++		err = kstrtoull(param->string, 0, &result->uint_64);
++		break;
++	case compat_fsp_enum:
++		err = -EINVAL;
++		for (c = p->data; c->name; c++) {
++			if (!strcmp(c->name, param->string)) {
++				result->uint_32 = c->value;
++				err = 0;
++				break;
++			}
++		}
++		break;
++	default:	/* string */
++		break;
++	}
++	if (err) {
++		pr_err("ntfs: %s: bad value '%s'\n", param->key, param->string);
++		return -EINVAL;
++	}
++	return p->opt;
++}
++
++static int compat_fill_super(struct super_block *sb, void *data, int silent)
++{
++	struct fs_context *fc = data;
++
++	/* as sget_fc(): the super block owns s_fs_info from now on */
++	sb->s_fs_info = fc->s_fs_info;
++	fc->s_fs_info = NULL;
++	if (silent)
++		fc->sb_flags |= SB_SILENT;
++	return fc->fill_super(sb, fc);
++}
++
++int get_tree_bdev(struct fs_context *fc, int (*fill_super)(struct super_block *sb, struct fs_context *fc))
++{
++	struct dentry *root;
++
++	fc->fill_super = fill_super;
++	root = mount_bdev(fc->fs_type, fc->sb_flags, fc->source, fc, compat_fill_super);
++	if (IS_ERR(root))
++		return PTR_ERR(root);
++	fc->root = root;
++	return 0;
++}
++
++static int compat_fc_parse(struct fs_context *fc, char *data)
++{
++	char *opt;
++	int err;
++
++	while (data && (opt = strsep(&data, ",")) != NULL) {
++		struct fs_parameter param = { .key = opt };
++		char *v;
++
++		if (!*opt)
++			continue;
++		v = strchr(opt, '=');
++		if (v) {
++			*v++ = '\0';
++			param.string = v;
++			param.size = strlen(v);
++		}
++		err = fc->ops->parse_param(fc, &param);
++		if (err)
++			return err;
++	}
++	return 0;
++}
++
++static struct fs_context *compat_fc_alloc(struct file_system_type *fs_type, unsigned int flags,
++					  enum fs_context_purpose purpose,
++					  int (*init_fs_context)(struct fs_context *fc))
++{
++	struct fs_context *fc = kzalloc(sizeof(*fc), GFP_KERNEL);
++	int err;
++
++	if (!fc)
++		return ERR_PTR(-ENOMEM);
++	fc->fs_type = fs_type;
++	fc->sb_flags = flags;
++	fc->purpose = purpose;
++	err = init_fs_context(fc);
++	if (err) {
++		kfree(fc);
++		return ERR_PTR(err);
++	}
++	return fc;
++}
++
++static void compat_fc_free(struct fs_context *fc)
++{
++	if (fc->ops && fc->ops->free)
++		fc->ops->free(fc);
++	kfree(fc);
++}
++
++struct dentry *compat_fc_mount(struct file_system_type *fs_type, int flags, const char *dev_name, void *data,
++			       int (*init_fs_context)(struct fs_context *fc))
++{
++	struct fs_context *fc = compat_fc_alloc(fs_type, flags, FS_CONTEXT_FOR_MOUNT, init_fs_context);
++	struct dentry *root;
++	int err;
++
++	if (IS_ERR(fc))
++		return ERR_CAST(fc);
++	fc->source = dev_name;
++	err = compat_fc_parse(fc, data);
++	if (!err)
++		err = fc->ops->get_tree(fc);
++	root = err ? ERR_PTR(err) : fc->root;
++	compat_fc_free(fc);
++	return root;
++}
++
++int compat_fc_remount(struct super_block *sb, int *flags, char *data,
++		      int (*init_fs_context)(struct fs_context *fc))
++{
++	struct fs_context *fc = compat_fc_alloc(sb->s_type, *flags, FS_CONTEXT_FOR_RECONFIGURE,
++						init_fs_context);
++	int err;
++
++	if (IS_ERR(fc))
++		return PTR_ERR(fc);
++	fc->root = sb->s_root;
++	err = compat_fc_parse(fc, data);
++	if (!err)
++		err = fc->ops->reconfigure(fc);
++	compat_fc_free(fc);
++	return err;
++}
+diff -ruN a/compat/include/linux/errseq.h b/compat/include/linux/errseq.h
+--- a/compat/include/linux/errseq.h
++++ b/compat/include/linux/errseq.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: errseq_t (4.13), reduced to what fs/ntfs needs: one error, sampled and checked */
++#ifndef _COMPAT_LINUX_ERRSEQ_H
++#define _COMPAT_LINUX_ERRSEQ_H
++typedef int errseq_t;
++#define errseq_set(eseq, err)		(*(eseq) = (err))
++#define errseq_sample(eseq)		(*(eseq))
++#define errseq_check(eseq, since)	(*(eseq) != (since) ? *(eseq) : 0)
++#define errseq_check_and_advance(eseq, since) ({ int __e = errseq_check(eseq, *(since)); *(since) = *(eseq); __e; })
++#endif
+diff -ruN a/compat/include/linux/fileattr.h b/compat/include/linux/fileattr.h
+--- a/compat/include/linux/fileattr.h
++++ b/compat/include/linux/fileattr.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/fileattr.h does not exist in 4.4; 5.13; no fileattr ioctls in the SDK build */
++
+diff -ruN a/compat/include/linux/filelock.h b/compat/include/linux/filelock.h
+--- a/compat/include/linux/filelock.h
++++ b/compat/include/linux/filelock.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/filelock.h does not exist in 4.4; split out of fs.h in 6.3 */
++#include <linux/fs.h>
+diff -ruN a/compat/include/linux/fs_context.h b/compat/include/linux/fs_context.h
+--- a/compat/include/linux/fs_context.h
++++ b/compat/include/linux/fs_context.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * ALiLinux SDK: the part of the fs_context API (5.1) that fs/ntfs uses, on top of the 4.4 ->mount / ->remount_fs
++ * interface (compat/fs_context.c).
++ */
++#ifndef _COMPAT_LINUX_FS_CONTEXT_H
++#define _COMPAT_LINUX_FS_CONTEXT_H
++
++#include <linux/fs.h>
++
++struct fs_context;
++struct fs_parameter;
++
++enum fs_context_purpose {
++	FS_CONTEXT_FOR_MOUNT,
++	FS_CONTEXT_FOR_SUBMOUNT,
++	FS_CONTEXT_FOR_RECONFIGURE,
++};
++
++struct fs_context_operations {
++	void (*free)(struct fs_context *fc);
++	int (*parse_param)(struct fs_context *fc, struct fs_parameter *param);
++	int (*get_tree)(struct fs_context *fc);
++	int (*reconfigure)(struct fs_context *fc);
++};
++
++struct fs_context {
++	const struct fs_context_operations *ops;
++	struct file_system_type	*fs_type;
++	void			*s_fs_info;	/* moved to the super block by get_tree_bdev() */
++	struct dentry		*root;		/* the mounted root, or the root being reconfigured */
++	const char		*source;
++	unsigned int		sb_flags;
++	enum fs_context_purpose	purpose;
++	int (*fill_super)(struct super_block *sb, struct fs_context *fc);
++};
++
++int get_tree_bdev(struct fs_context *fc, int (*fill_super)(struct super_block *sb, struct fs_context *fc));
++
++/* glue for file_system_type.mount and super_operations.remount_fs */
++struct dentry *compat_fc_mount(struct file_system_type *fs_type, int flags, const char *dev_name, void *data,
++			       int (*init_fs_context)(struct fs_context *fc));
++int compat_fc_remount(struct super_block *sb, int *flags, char *data,
++		      int (*init_fs_context)(struct fs_context *fc));
++
++#endif
+diff -ruN a/compat/include/linux/fs_parser.h b/compat/include/linux/fs_parser.h
+--- a/compat/include/linux/fs_parser.h
++++ b/compat/include/linux/fs_parser.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: the part of the mount parameter parser (5.1) that fs/ntfs uses (compat/fs_context.c) */
++#ifndef _COMPAT_LINUX_FS_PARSER_H
++#define _COMPAT_LINUX_FS_PARSER_H
++
++#include <linux/fs_context.h>
++
++enum compat_fs_param_type {
++	compat_fsp_flag,
++	compat_fsp_u32,
++	compat_fsp_u32oct,
++	compat_fsp_s32,
++	compat_fsp_u64,
++	compat_fsp_string,
++	compat_fsp_enum,
++};
++
++struct constant_table {
++	const char	*name;
++	int		value;
++};
++
++struct fs_parameter_spec {
++	const char		*name;
++	enum compat_fs_param_type type;
++	u8			opt;
++	const void		*data;
++};
++
++struct fs_parameter {
++	const char	*key;
++	char		*string;	/* NULL for a flag */
++	size_t		size;
++};
++
++struct fs_parse_result {
++	bool		negated;
++	union {
++		bool		boolean;
++		int		int_32;
++		unsigned int	uint_32;
++		u64		uint_64;
++	};
++};
++
++#define __fsparam(t, n, o, d)	{ .name = n, .type = compat_fsp_##t, .opt = o, .data = d }
++#define fsparam_flag(n, o)	__fsparam(flag, n, o, NULL)
++#define fsparam_u32(n, o)	__fsparam(u32, n, o, NULL)
++#define fsparam_u32oct(n, o)	__fsparam(u32oct, n, o, NULL)
++#define fsparam_s32(n, o)	__fsparam(s32, n, o, NULL)
++#define fsparam_u64(n, o)	__fsparam(u64, n, o, NULL)
++#define fsparam_string(n, o)	__fsparam(string, n, o, NULL)
++#define fsparam_enum(n, o, t)	__fsparam(enum, n, o, t)
++
++int fs_parse(struct fs_context *fc, const struct fs_parameter_spec *desc, struct fs_parameter *param,
++	     struct fs_parse_result *result);
++
++#endif
+diff -ruN a/compat/include/linux/hex.h b/compat/include/linux/hex.h
+--- a/compat/include/linux/hex.h
++++ b/compat/include/linux/hex.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/hex.h does not exist in 4.4; split out of kernel.h */
++#include <linux/kernel.h>
+diff -ruN a/compat/include/linux/iomap.h b/compat/include/linux/iomap.h
+--- a/compat/include/linux/iomap.h
++++ b/compat/include/linux/iomap.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/iomap.h does not exist in 4.4; no iomap in 4.4: compat/bh-io.c does buffer_head I/O */
++
+diff -ruN a/compat/include/linux/iversion.h b/compat/include/linux/iversion.h
+--- a/compat/include/linux/iversion.h
++++ b/compat/include/linux/iversion.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/iversion.h does not exist in 4.4; 4.16; inode_set_iversion() is in compat/compat.h */
++#include <linux/fs.h>
+diff -ruN a/compat/include/linux/sched/mm.h b/compat/include/linux/sched/mm.h
+--- a/compat/include/linux/sched/mm.h
++++ b/compat/include/linux/sched/mm.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/sched/mm.h does not exist in 4.4; split out of sched.h in 4.11 */
++#include <linux/sched.h>
+diff -ruN a/compat/include/linux/string_choices.h b/compat/include/linux/string_choices.h
+--- a/compat/include/linux/string_choices.h
++++ b/compat/include/linux/string_choices.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/string_choices.h does not exist in 4.4; 6.7; the helpers used are in compat/compat.h */
++
+diff -ruN a/compat/include/linux/unaligned.h b/compat/include/linux/unaligned.h
+--- a/compat/include/linux/unaligned.h
++++ b/compat/include/linux/unaligned.h
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* ALiLinux SDK: linux/unaligned.h does not exist in 4.4; moved from asm/unaligned.h in 6.12 */
++#include <asm/unaligned.h>
+diff -ruN a/compat/include/uapi/linux/ntfs.h b/compat/include/uapi/linux/ntfs.h
+--- a/compat/include/uapi/linux/ntfs.h
++++ b/compat/include/uapi/linux/ntfs.h
+@@ -0,0 +1,130 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (c) 2026 LG Electronics Co., Ltd.
++ */
++
++#ifndef _UAPI_LINUX_NTFS_H
++#define _UAPI_LINUX_NTFS_H
++#include <linux/types.h>
++#include <linux/ioctl.h>
++
++#define NTFS_IOC_MAGIC	0xEF
++
++/*
++ * Flags for ntfs_stream.flags and ntfs_list_streams.flags.
++ *
++ * NTFS_STREAM_FL_UTF16 makes stream names raw UTF-16LE, exactly as stored on
++ * disk, instead of encoding them with the mounted filesystem NLS. This
++ * allows lossless round-tripping of stream names whose characters are not
++ * representable by the mount NLS (e.g. for Wine, which works in UTF-16
++ * natively). When set, the name length fields count bytes of UTF-16LE and
++ * must therefore be even.
++ */
++#define NTFS_STREAM_FL_UTF16		0x1
++
++/*
++ * ntfs named stream read, write, and remove ioctl structure.
++ *
++ * @stream_offset:	Offset within the named stream for read/write.
++ * @io_len:		Number of bytes to read/write. Must be zero for remove.
++ * @bytes_returned:	Actual bytes transferred on success (out).
++ * @name_len:		Stream name length in bytes, not including any
++ *			terminating NUL. When NTFS_STREAM_FL_UTF16 is set,
++ *			this counts UTF-16LE bytes and must be even.
++ * @flags:		Bit mask of NTFS_STREAM_FL_* flags. Other bits must
++ *			be zero.
++ * @reserved:		Must be zero.
++ * @buffer:		Bare stream name followed by stream data for read/write.
++ *
++ * The stream name is encoded with the mounted filesystem NLS, or as raw
++ * UTF-16LE when NTFS_STREAM_FL_UTF16 is set. A write creates the stream if
++ * it does not already exist. A write failure after creation may leave the
++ * new stream behind; it can be removed separately.
++ *
++ * For NTFS_IOC_STREAM_READ, a successful short read indicates EOF. If a read
++ * fails, the ioctl returns an error and copies no stream data to userspace.
++ *
++ * NTFS_IOC_STREAM_WRITE is not atomic. Write errors may leave partial data
++ * changes and an extended stream size. On error, bytes_returned is not valid.
++ * The ioctl does not report the completed byte count.
++ */
++struct ntfs_stream {
++	__aligned_u64 stream_offset;
++	__aligned_u64 io_len;
++	__aligned_u64 bytes_returned;
++	__u32 name_len;
++	__u32 flags;
++	__aligned_u64 reserved;
++	__u8 buffer[];
++};
++
++/*
++ * Single stream entry returned by NTFS_IOC_LIST_STREAMS.
++ *
++ * @next_entry_off:	Byte offset from the start of this entry to the next
++ *			entry, or zero for the last entry. Always a multiple
++ *			of 8. Consumers must use this to advance instead of
++ *			computing the stride themselves.
++ * @size:		Stream data size in bytes.
++ * @alloc_size:		Bytes allocated for the stream (cluster aligned for
++ *			non-resident streams).
++ * @name_len:		Stream name length in bytes, not including a NUL
++ *			terminator (none is stored). Counts UTF-16LE bytes
++ *			when NTFS_STREAM_FL_UTF16 was requested.
++ * @name_offset:	Byte offset from the start of this entry to @name.
++ * @reserved:		Must be zero.
++ * @name:		Bare stream name; NLS encoded, or raw UTF-16LE when
++ *			NTFS_STREAM_FL_UTF16 was requested.
++ *
++ * New fixed fields may be added after @reserved and before @name. Consumers
++ * must use @name_offset to locate the name and @next_entry_off to advance to
++ * the next entry.
++ */
++struct ntfs_stream_entry {
++	__aligned_u64 next_entry_off;
++	__aligned_u64 size;
++	__aligned_u64 alloc_size;
++	__u32 name_len;
++	__u32 name_offset;
++	__aligned_u64 reserved;
++	__u8 name[];
++};
++
++/*
++ * ntfs list streams ioctl structure.
++ *
++ * @buffer_size:	user buffer size(in).
++ * @bytes_returned:	actual bytes written or required(out).
++ * @stream_count:	number of streams(out).
++ * @flags:		Bit mask of NTFS_STREAM_FL_* flags controlling the
++ *			encoding of the returned names; other bits must be zero.
++ * @reserved:		Must be zero.
++ * @buffer:		ntfs_stream_entry array.
++ *
++ * The variable-length entries follow the header in @buffer, each aligned on
++ * an 8-byte boundary and chained via ntfs_stream_entry.next_entry_off. If
++ * @buffer_size is too small, no data is copied, @stream_count and
++ * @bytes_returned report the required values and the ioctl fails with
++ * -ENOSPC. In NLS mode, names that cannot be represented by the mounted
++ * character set are omitted; use NTFS_STREAM_FL_UTF16 to list all
++ * names without conversion loss.
++ */
++struct ntfs_list_streams {
++	__aligned_u64 buffer_size;
++	__aligned_u64 bytes_returned;
++	__aligned_u64 stream_count;
++	__u32 flags;
++	__u32 reserved;
++	__u8 buffer[];
++};
++
++#define NTFS_IOC_STREAM_READ \
++	_IOWR(NTFS_IOC_MAGIC, 1, struct ntfs_stream)
++#define NTFS_IOC_STREAM_WRITE \
++	_IOWR(NTFS_IOC_MAGIC, 2, struct ntfs_stream)
++#define NTFS_IOC_STREAM_REMOVE \
++	_IOWR(NTFS_IOC_MAGIC, 3, struct ntfs_stream)
++#define NTFS_IOC_LIST_STREAMS \
++	_IOWR(NTFS_IOC_MAGIC, 4, struct ntfs_list_streams)
++
++#endif /* _UAPI_LINUX_NTFS_H */
+diff -ruN a/debug.c b/debug.c
+--- a/debug.c
++++ b/debug.c
+@@ -4,6 +4,7 @@
+  *
+  * Copyright (c) 2001-2004 Anton Altaparmakov
+  */
++#undef pr_fmt	/* NTFS_SDK: compat.h comes first */
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ #include "debug.h"
+ 
+diff -ruN a/dir.c b/dir.c
+--- a/dir.c
++++ b/dir.c
+@@ -1222,9 +1222,11 @@
+ 	.fsync		= ntfs_dir_fsync,	/* Sync a directory to disk. */
+ 	.open		= ntfs_dir_open,	/* Open directory. */
+ 	.release	= ntfs_dir_release,
++#ifndef NTFS_SDK	/* no ioctls */
+ 	.unlocked_ioctl	= ntfs_ioctl,
+ #ifdef CONFIG_COMPAT
+ 	.compat_ioctl	= ntfs_compat_ioctl,
+ #endif
++#endif
+ 	.setlease	= generic_setlease,
+ };
+diff -ruN a/ea.h b/ea.h
+--- a/ea.h
++++ b/ea.h
+@@ -7,6 +7,7 @@
+ #define NTFS_EA_GID	BIT(2)
+ #define NTFS_EA_MODE	BIT(3)
+ 
++#ifndef NTFS_SDK
+ extern const struct xattr_handler *const ntfs_xattr_handlers[];
+ 
+ int ntfs_ea_set_wsl_not_symlink(struct ntfs_inode *ni, mode_t mode, dev_t dev);
+@@ -16,6 +17,22 @@
+ 		unsigned int flags);
+ ssize_t ntfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
+ 
++#else
++/*
++ * ALiLinux SDK: no extended attributes (ea.c is not built): no xattrs, no WSL uid/gid/mode/device, no Linux
++ * inode flags.  Owner and permissions come from the mount options.
++ */
++#define ntfs_xattr_handlers	NULL
++#define ntfs_listxattr		NULL
++static inline int ntfs_ea_set_wsl_not_symlink(struct ntfs_inode *ni, mode_t mode, dev_t dev)
++{ return -EOPNOTSUPP; }
++static inline int ntfs_ea_get_wsl_inode(struct inode *inode, dev_t *rdevp, unsigned int flags,
++		bool *has_lxmod) { return -ENODATA; }
++static inline int ntfs_ea_set_wsl_inode(struct inode *inode, dev_t rdev, __le16 *ea_size,
++		unsigned int flags) { return 0; }
++static inline int ntfs_ea_get_linuxflags(struct inode *inode) { return 0; }
++static inline int ntfs_ea_set_linuxflags(struct inode *inode, u32 linuxflags) { return -EOPNOTSUPP; }
++#endif
+ #ifdef CONFIG_NTFS_FS_POSIX_ACL
+ struct posix_acl *ntfs_get_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+ 			       int type);
+diff -ruN a/file.c b/file.c
+--- a/file.c
++++ b/file.c
+@@ -387,6 +387,7 @@
+ 	return err;
+ }
+ 
++#ifndef NTFS_SDK
+ int ntfs_getattr(struct mnt_idmap *idmap, const struct path *path,
+ 		struct kstat *stat, unsigned int request_mask,
+ 		unsigned int query_flags)
+@@ -436,6 +437,18 @@
+ 
+ 	return 0;
+ }
++#else
++/* 4.4 ->getattr: no statx */
++int ntfs_getattr_sdk(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
++{
++	struct inode *inode = d_inode(dentry);
++
++	generic_fillattr(NULL, 0, inode, stat);
++	stat->blksize = NTFS_SB(inode->i_sb)->cluster_size;
++	return 0;
++}
++#define ntfs_getattr	ntfs_getattr_sdk
++#endif
+ 
+ static loff_t ntfs_file_llseek(struct file *file, loff_t offset, int whence)
+ {
+@@ -446,6 +459,7 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	switch (whence) {
++#ifndef NTFS_SDK	/* no iomap: SEEK_HOLE/SEEK_DATA use the generic "all data" behaviour */
+ 	case SEEK_HOLE:
+ 		inode_lock_shared(inode);
+ 		offset = iomap_seek_hole(inode, offset, &ntfs_seek_iomap_ops);
+@@ -456,6 +470,7 @@
+ 		offset = iomap_seek_data(inode, offset, &ntfs_seek_iomap_ops);
+ 		inode_unlock_shared(inode);
+ 		break;
++#endif
+ 	default:
+ 		return generic_file_llseek_size(file, offset, whence,
+ 						inode->i_sb->s_maxbytes,
+@@ -502,6 +517,7 @@
+ 	return ret;
+ }
+ 
++#ifndef NTFS_SDK
+ static int ntfs_file_write_dio_end_io(struct kiocb *iocb, ssize_t size,
+ 		int error, unsigned int flags)
+ {
+@@ -524,6 +540,7 @@
+ 	.end_io			= ntfs_file_write_dio_end_io,
+ };
+ 
++#endif
+ static ssize_t ntfs_dio_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ {
+ 	ssize_t ret;
+@@ -708,6 +725,7 @@
+ 	return ret;
+ }
+ 
++#ifndef NTFS_SDK
+ static vm_fault_t ntfs_filemap_page_mkwrite(struct vm_fault *vmf)
+ {
+ 	struct inode *inode = file_inode(vmf->vma->vm_file);
+@@ -780,6 +798,8 @@
+ 	return iomap_fiemap(inode, fieinfo, start, len, &ntfs_read_iomap_ops);
+ }
+ 
++#endif /* !NTFS_SDK: no MMU, no iomap */
++
+ static const char *ntfs_get_link(struct dentry *dentry, struct inode *inode,
+ 		struct delayed_call *done)
+ {
+@@ -814,9 +834,14 @@
+ 	if (NVolShutdown(NTFS_SB(in->f_mapping->host->i_sb)))
+ 		return -EIO;
+ 
++#ifndef NTFS_SDK
+ 	return filemap_splice_read(in, ppos, pipe, len, flags);
++#else
++	return generic_file_splice_read(in, ppos, pipe, len, flags);
++#endif
+ }
+ 
++#ifndef NTFS_SDK
+ static int ntfs_ioctl_shutdown(struct super_block *sb, unsigned long arg)
+ {
+ 	u32 flags;
+@@ -1242,6 +1267,9 @@
+ 	return err;
+ }
+ 
++#endif /* !NTFS_SDK: no ioctls, no fallocate */
++
++#ifndef NTFS_SDK
+ const struct file_operations ntfs_file_ops = {
+ 	.llseek		= ntfs_file_llseek,
+ 	.read_iter	= ntfs_file_read_iter,
+@@ -1283,6 +1311,54 @@
+ 	.set_acl	= ntfs_set_acl,
+ };
+ 
++#else
++/* ALiLinux SDK: 4.4 signatures; no MMU: private (copied) mappings only, generic_file_readonly_mmap() */
++int ntfs_setattr_sdk(struct dentry *dentry, struct iattr *attr)
++{
++	return ntfs_setattr(NULL, dentry, attr);
++}
++
++static const char *ntfs_follow_link_sdk(struct dentry *dentry, void **cookie)
++{
++	struct delayed_call done = { };
++	const char *link = ntfs_get_link(dentry, d_inode(dentry), &done);
++
++	*cookie = done.arg;
++	return link;
++}
++
++const struct file_operations ntfs_file_ops = {
++	.llseek		= ntfs_file_llseek,
++	.read_iter	= ntfs_file_read_iter,
++	.write_iter	= ntfs_file_write_iter,
++	.fsync		= ntfs_file_fsync,
++	.mmap		= generic_file_readonly_mmap,
++	.open		= ntfs_file_open,
++	.release	= ntfs_file_release,
++	.splice_read	= ntfs_file_splice_read,
++	.splice_write	= iter_file_splice_write,
++	.setlease	= generic_setlease,
++};
++
++const struct inode_operations ntfs_file_inode_ops = {
++	.setattr	= ntfs_setattr_sdk,
++	.getattr	= ntfs_getattr,
++};
++
++const struct inode_operations ntfs_symlink_inode_operations = {
++	.readlink	= generic_readlink,
++	.follow_link	= ntfs_follow_link_sdk,
++	.put_link	= kfree_put_link,
++	.setattr	= ntfs_setattr_sdk,
++	.getattr	= ntfs_getattr,
++};
++
++const struct inode_operations ntfs_special_inode_operations = {
++	.setattr	= ntfs_setattr_sdk,
++	.getattr	= ntfs_getattr,
++};
++#endif
++
+ const struct file_operations ntfs_empty_file_ops = {};
+ 
+ const struct inode_operations ntfs_empty_inode_ops = {};
+diff -ruN a/inode.h b/inode.h
+--- a/inode.h
++++ b/inode.h
+@@ -142,6 +142,9 @@
+ 		struct ntfs_inode *base_ntfs_ino;
+ 	} ext;
+ 	unsigned int i_dealloc_clusters;
++#ifdef NTFS_SDK
++	loff_t sdk_write_end;	/* end of the buffered write in progress (compat/bh-io.c) */
++#endif
+ 	__le32 reparse_tag;
+ 	__le32 reparse_flags;
+ 	char *target;
+@@ -350,6 +353,19 @@
+ 		bool sync);
+ int ntfs_inode_close(struct ntfs_inode *ni);
+ 
++#ifdef NTFS_SDK
++/* 4.4 ->setattr / ->getattr (file.c) */
++int ntfs_setattr_sdk(struct dentry *dentry, struct iattr *attr);
++int ntfs_getattr_sdk(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat);
++/* the base inode of an extent / attribute inode (upstream open-codes this since the 4.4-era sources) */
++static inline struct ntfs_inode *ntfs_base_inode(struct ntfs_inode *ni)
++{
++	if (NInoAttr(ni) && ni->nr_extents == -1 && ni->ext.base_ntfs_ino)
++		return ni->ext.base_ntfs_ino;
++	return ni;
++}
++#endif
++
+ static inline void ntfs_commit_inode(struct inode *vi)
+ {
+ 	__ntfs_write_inode(vi, 1);
+diff -ruN a/iomap.h b/iomap.h
+--- a/iomap.h
++++ b/iomap.h
+@@ -7,11 +7,14 @@
+ #define _LINUX_NTFS_IOMAP_H
+ 
+ #include <linux/pagemap.h>
++#ifndef NTFS_SDK
+ #include <linux/iomap.h>
++#endif
+ 
+ #include "volume.h"
+ #include "inode.h"
+ 
++#ifndef NTFS_SDK
+ extern const struct iomap_ops ntfs_write_iomap_ops;
+ extern const struct iomap_ops ntfs_read_iomap_ops;
+ extern const struct iomap_ops ntfs_seek_iomap_ops;
+@@ -19,5 +22,27 @@
+ extern const struct iomap_ops ntfs_dio_iomap_ops;
+ extern const struct iomap_writeback_ops ntfs_writeback_ops;
+ extern const struct iomap_write_ops ntfs_iomap_folio_ops;
++#else
++/* ALiLinux SDK: no iomap in 4.4, buffer_head I/O in compat/bh-io.c */
++int ntfs_zero_range(struct inode *inode, loff_t offset, loff_t length);
++#define iomap_zero_range(inode, pos, len, did_zero, next, folio_ops, priv) \
++	ntfs_zero_range(inode, pos, len)
++int ntfs_sdk_read_folio(struct file *file, struct page *page);
++int ntfs_sdk_readpages(struct file *file, struct address_space *mapping,
++		       struct list_head *pages, unsigned int nr_pages);
++int ntfs_sdk_writepage(struct page *page, struct writeback_control *wbc);
++int ntfs_sdk_writepages(struct address_space *mapping, struct writeback_control *wbc);
++int ntfs_sdk_write_begin(struct file *file, struct address_space *mapping, loff_t pos,
++			 unsigned int len, unsigned int flags, struct page **pagep, void **fsdata);
++int ntfs_sdk_write_end(struct file *file, struct address_space *mapping, loff_t pos,
++		       unsigned int len, unsigned int copied, struct page *page, void *fsdata);
++ssize_t ntfs_sdk_buffered_write(struct kiocb *iocb, struct iov_iter *from);
++#define iomap_file_buffered_write(iocb, from, next, folio_ops, priv) \
++	ntfs_sdk_buffered_write(iocb, from)
++ssize_t ntfs_sdk_direct_IO(struct kiocb *iocb, struct iov_iter *iter, loff_t offset);
++ssize_t ntfs_sdk_dio_rw(struct kiocb *iocb, struct iov_iter *iter);
++#define iomap_dio_rw(iocb, iter, next, dio_ops, dio_flags, priv, done_before) \
++	ntfs_sdk_dio_rw(iocb, iter)
++#endif
+ extern int ntfs_dio_zero_range(struct inode *inode, loff_t offset, loff_t length);
+ #endif /* _LINUX_NTFS_IOMAP_H */
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -1,13 +1,24 @@
+ # SPDX-License-Identifier: GPL-2.0
++#
++# ALiLinux SDK (CIP 4.4, MIPS no-MMU, built out of tree: extras/build.sh ntfs).
++#
++# Upstream fs/ntfs (ntfsplus) reduced to the basic read-write file system: no compression (LZNT1, WOF), no
++# extended attributes / xattr / POSIX ACLs / WSL metadata (and so no mknod), no named streams, no sysctl, no swap
++# files, no fiemap, no fallocate, no ioctls, no NFS export, no writable shared mmap.  Symlinks (reparse points)
++# and O_DIRECT are kept.
++# compat/ holds what 4.4 lacks (folios on pages, buffer_head I/O instead of iomap, fs_context on mount_bdev);
++# ea.h and stream.h stub out what the files that are left out provided.
++CONFIG_NTFS_FS ?= m
+ 
+ obj-$(CONFIG_NTFS_FS) += ntfs.o
+ 
+ ntfs-y := aops.o attrib.o collate.o dir.o file.o index.o inode.o \
+-	  mft.o mst.o namei.o runlist.o super.o unistr.o attrlist.o ea.o \
+-	  upcase.o bitmap.o lcnalloc.o logfile.o reparse.o compress.o \
+-	  iomap.o debug.o sysctl.o object_id.o bdev-io.o
++	  mft.o mst.o namei.o runlist.o super.o unistr.o attrlist.o \
++	  upcase.o bitmap.o lcnalloc.o logfile.o \
++	  debug.o object_id.o reparse.o bdev-io.o
+ 
+-ntfs-$(CONFIG_NTFS_FS_WOF_COMPRESSION) += wof.o \
+-	lib/decompress_common.o lib/lzx_decompress.o lib/xpress_decompress.o
++# left out (see above): ea.o compress.o iomap.o sysctl.o named_stream.o wof.o lib/
++ntfs-y += compat/bh-io.o compat/fs_context.o
+ 
++ccflags-y += -std=gnu11 -include $(src)/compat/compat.h -I$(src) -I$(src)/compat/include
+ ccflags-$(CONFIG_NTFS_DEBUG) += -DDEBUG
+diff -ruN a/mft.c b/mft.c
+--- a/mft.c
++++ b/mft.c
+@@ -448,6 +448,7 @@
+ 	struct bio bio;
+ };
+ 
++#ifndef NTFS_SDK
+ static struct bio_set ntfs_mft_bioset;
+ 
+ int ntfs_mft_bioset_init(void)
+@@ -461,6 +462,22 @@
+ {
+ 	bioset_exit(&ntfs_mft_bioset);
+ }
++#else
++/* 4.4: bioset_create() returns the set */
++static struct bio_set *ntfs_mft_bioset;
++
++int ntfs_mft_bioset_init(void)
++{
++	ntfs_mft_bioset = bioset_create(BIO_POOL_SIZE,
++					offsetof(struct ntfs_mft_write_ctx, bio));
++	return ntfs_mft_bioset ? 0 : -ENOMEM;
++}
++
++void ntfs_mft_bioset_exit(void)
++{
++	bioset_free(ntfs_mft_bioset);
++}
++#endif
+ 
+ static void ntfs_mft_end_io(struct bio *bio)
+ {
+@@ -507,10 +524,18 @@
+ 	struct ntfs_mft_write_ctx *ctx;
+ 	struct bio *parent;
+ 
++#ifndef NTFS_SDK
+ 	parent = bio_alloc_bioset(vol->sb->s_bdev, 1, REQ_OP_WRITE, GFP_NOIO,
+ 				  &ntfs_mft_bioset);
+ 	if (!parent)
+ 		return NULL;
++#else
++	parent = bio_alloc_bioset(GFP_NOIO, 1, ntfs_mft_bioset);
++	if (!parent)
++		return NULL;
++	parent->bi_bdev = vol->sb->s_bdev;
++	parent->bi_rw = REQ_OP_WRITE;
++#endif
+ 
+ 	ctx = container_of(parent, struct ntfs_mft_write_ctx, bio);
+ 	ctx->folio = folio;
+@@ -813,7 +838,11 @@
+ 	return err;
+ }
+ 
++#ifndef NTFS_SDK
+ static int ntfs_test_inode_wb(struct inode *vi, u64 ino, void *data)
++#else
++static int ntfs_test_inode_wb(struct inode *vi, unsigned long ino, void *data)
++#endif
+ {
+ 	struct ntfs_attr *na = data;
+ 
+@@ -3417,9 +3446,18 @@
+  *
+  * Returns 0 on success, or the first error encountered.
+  */
++#ifdef NTFS_SDK
++static int ntfs_write_mft_page(struct page *page, struct writeback_control *wbc,
++			       void *data)
++{
++	return ntfs_write_mft_block(page, wbc);
++}
++#endif
++
+ int ntfs_mft_writepages(struct address_space *mapping,
+ 		struct writeback_control *wbc)
+ {
++#ifndef NTFS_SDK
+ 	struct folio *folio = NULL;
+ 	int error;
+ 
+@@ -3429,6 +3467,12 @@
+ 	while ((folio = writeback_iter(mapping, wbc, folio, &error)))
+ 		error = ntfs_write_mft_block(folio, wbc);
+ 	return error;
++#else
++	if (NVolShutdown(NTFS_I(mapping->host)->vol))
++		return -EIO;
++
++	return write_cache_pages(mapping, wbc, ntfs_write_mft_page, NULL);
++#endif
+ }
+ 
+ void ntfs_mft_mark_dirty(struct folio *folio)
+diff -ruN a/namei.c b/namei.c
+--- a/namei.c
++++ b/namei.c
+@@ -307,7 +307,11 @@
+ 			err = (int)nls_name.len;
+ 			goto err_out;
+ 		}
++#ifndef NTFS_SDK
+ 		nls_name.hash = full_name_hash(dent, nls_name.name, nls_name.len);
++#else
++		nls_name.hash = full_name_hash(nls_name.name, nls_name.len);
++#endif
+ 
+ 		dent = d_add_ci(dent, dent_inode, &nls_name);
+ 		kfree(nls_name.name);
+@@ -1549,6 +1553,7 @@
+ /*
+  * Inode operations for directories.
+  */
++#ifndef NTFS_SDK
+ const struct inode_operations ntfs_dir_inode_ops = {
+ 	.lookup		= ntfs_lookup,	/* VFS: Lookup directory. */
+ 	.create		= ntfs_create,
+@@ -1565,6 +1570,54 @@
+ 	.mknod		= ntfs_mknod,
+ 	.link		= ntfs_link,
+ };
++#else
++/* ALiLinux SDK: 4.4 signatures, no idmapped mounts */
++static int ntfs_create_sdk(struct inode *dir, struct dentry *dentry, umode_t mode, bool excl)
++{
++	return ntfs_create(NULL, dir, dentry, mode);
++}
++
++static int ntfs_mkdir_sdk(struct inode *dir, struct dentry *dentry, umode_t mode)
++{
++	/* 4.4's vfs_mkdir() passes the permission bits only; since 6.3 the VFS adds S_IFDIR (vfs_prepare_mode) */
++	struct dentry *d = ntfs_mkdir(NULL, dir, dentry, S_IFDIR | (mode & ~S_IFMT));
++
++	if (IS_ERR(d))
++		return PTR_ERR(d);
++	WARN_ON(d);
++	return 0;
++}
++
++static int ntfs_rename_sdk(struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir,
++			   struct dentry *new_dentry, unsigned int flags)
++{
++	return ntfs_rename(NULL, old_dir, old_dentry, new_dir, new_dentry, flags);
++}
++
++static int ntfs_symlink_sdk(struct inode *dir, struct dentry *dentry, const char *symname)
++{
++	return ntfs_symlink(NULL, dir, dentry, symname);
++}
++
++static int ntfs_mknod_sdk(struct inode *dir, struct dentry *dentry, umode_t mode, dev_t rdev)
++{
++	return ntfs_mknod(NULL, dir, dentry, mode, rdev);
++}
++
++const struct inode_operations ntfs_dir_inode_ops = {
++	.lookup		= ntfs_lookup,
++	.create		= ntfs_create_sdk,
++	.unlink		= ntfs_unlink,
++	.mkdir		= ntfs_mkdir_sdk,
++	.rmdir		= ntfs_rmdir,
++	.rename2	= ntfs_rename_sdk,
++	.setattr	= ntfs_setattr_sdk,
++	.getattr	= ntfs_getattr_sdk,
++	.symlink	= ntfs_symlink_sdk,
++	.mknod		= ntfs_mknod_sdk,
++	.link		= ntfs_link,
++};
++#endif
+ 
+ /*
+  * ntfs_get_parent - find the dentry of the parent of a given directory dentry
+@@ -1580,6 +1633,7 @@
+  * Return the dentry of the parent directory on success or the error code on
+  * error (IS_ERR() is true).
+  */
++#ifndef NTFS_SDK	/* no NFS export */
+ static struct dentry *ntfs_get_parent(struct dentry *child_dent)
+ {
+ 	struct inode *vi = d_inode(child_dent);
+@@ -1670,3 +1724,4 @@
+ 	.fh_to_dentry	= ntfs_fh_to_dentry,
+ 	.fh_to_parent	= ntfs_fh_to_parent,
+ };
++#endif
+diff -ruN a/ntfs.h b/ntfs.h
+--- a/ntfs.h
++++ b/ntfs.h
+@@ -201,6 +201,11 @@
+ /* Declarations of functions and global variables. */
+ 
+ /* From fs/ntfs/compress.c */
++#ifdef NTFS_SDK	/* no compression: compress.c is not built, compressed files cannot be read or written */
++static inline void free_compression_buffers(void) { }
++static inline int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
++		struct iov_iter *from) { return -EOPNOTSUPP; }
++#else
+ int ntfs_read_compressed_block(struct folio *folio);
+ #ifdef CONFIG_NTFS_FS_WOF_COMPRESSION
+ int ntfs_read_wof_compressed_block(struct folio *folio);
+@@ -210,6 +215,7 @@
+ void free_compression_buffers(void);
+ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
+ 		struct iov_iter *from);
++#endif
+ 
+ /* From fs/ntfs/super.c */
+ #define default_upcase_len 0x10000
+diff -ruN a/stream.h b/stream.h
+--- a/stream.h
++++ b/stream.h
+@@ -0,0 +1,120 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef _NTFS_STREAM_H
++#define _NTFS_STREAM_H
++
++#include <linux/fs.h>
++
++struct ntfs_inode;
++struct ntfs_volume;
++
++struct ntfs_stream_path {
++	const char *base_name;
++	unsigned int base_len;
++	const char *stream_name;
++	unsigned int stream_len;
++};
++
++int ntfs_check_bad_windows_name(struct ntfs_volume *vol,
++		const __le16 *name, unsigned int name_len);
++#ifndef NTFS_SDK
++int ntfs_check_stream_name(const __le16 *name, unsigned int name_len);
++
++int ntfs_stream_path_parse(struct ntfs_volume *vol,
++		const struct qstr *qname, struct ntfs_stream_path *path);
++bool ntfs_stream_path_has_colon(struct ntfs_volume *vol,
++		const struct qstr *qname);
++int ntfs_stream_path_check(struct ntfs_volume *vol,
++		const struct qstr *qname);
++int ntfs_stream_path_names(struct ntfs_volume *vol,
++		const struct qstr *qname, __le16 **base_name, int *base_len,
++		__le16 **stream_name, int *stream_len);
++
++struct inode *ntfs_stream_lookup_inode_by_name(struct inode *dir,
++		__le16 *name, int name_len);
++struct dentry *ntfs_lookup_stream(struct inode *dir, struct dentry *dentry,
++		const struct ntfs_stream_path *path);
++struct inode *ntfs_create_named_stream(const struct mnt_idmap *idmap,
++		struct inode *dir, __le16 *base_name, int base_len,
++		__le16 *stream_name, int stream_len);
++int ntfs_unlink_named_stream(struct inode *dir, struct dentry *dentry);
++
++void ntfs_set_default_dentry_ops(struct super_block *sb);
++
++void ntfs_stream_inode_refresh(struct inode *inode);
++int ntfs_stream_inode_validate(struct inode *inode);
++void ntfs_stream_update_base_time(struct ntfs_inode *base_ni);
++bool ntfs_stream_unlinked(struct ntfs_inode *base_ni,
++		const __le16 *name, u32 name_len);
++int ntfs_stream_put(struct inode *inode);
++int ntfs_remove_named_stream(struct ntfs_inode *ni, __le16 *name,
++		u32 name_len, struct inode *expected_inode);
++
++int ntfs_stream_validate_for_mutation(struct inode *inode, bool nowait);
++long ntfs_ioctl_stream_read(struct file *file, unsigned long arg);
++long ntfs_ioctl_stream_write(struct file *file, unsigned long arg);
++long ntfs_ioctl_stream_remove(struct file *file, unsigned long arg);
++int ntfs_ioctl_list_streams(struct file *file, unsigned long arg);
++
++extern const struct file_operations ntfs_stream_file_ops;
++extern const struct inode_operations ntfs_stream_inode_ops;
++
++/*
++ * Common file operations used by both ordinary files and named streams.
++ * Their implementations remain in file.c.
++ */
++#else
++/* ALiLinux SDK: no named streams (named_stream.c is not built) */
++#include <linux/err.h>
++static inline int ntfs_check_stream_name(const __le16 *name, unsigned int name_len) { return 0; }
++static inline int ntfs_stream_path_parse(struct ntfs_volume *vol, const struct qstr *qname,
++		struct ntfs_stream_path *path) { return 0; }
++static inline bool ntfs_stream_path_has_colon(struct ntfs_volume *vol, const struct qstr *qname)
++{ return false; }
++static inline int ntfs_stream_path_check(struct ntfs_volume *vol, const struct qstr *qname) { return 0; }
++static inline int ntfs_stream_path_names(struct ntfs_volume *vol, const struct qstr *qname,
++		__le16 **base_name, int *base_len, __le16 **stream_name, int *stream_len)
++{ return 0; }	/* 0: an ordinary name, no stream (not -EOPNOTSUPP: ntfs_create took that as "a stream" and failed every create) */
++static inline struct inode *ntfs_stream_lookup_inode_by_name(struct inode *dir, __le16 *name,
++		int name_len) { return ERR_PTR(-ENOENT); }
++static inline struct dentry *ntfs_lookup_stream(struct inode *dir, struct dentry *dentry,
++		const struct ntfs_stream_path *path) { return ERR_PTR(-ENOENT); }
++static inline struct inode *ntfs_create_named_stream(const struct mnt_idmap *idmap,
++		struct inode *dir, __le16 *base_name, int base_len, __le16 *stream_name, int stream_len)
++{ return ERR_PTR(-EOPNOTSUPP); }
++static inline int ntfs_unlink_named_stream(struct inode *dir, struct dentry *dentry)
++{ return -EOPNOTSUPP; }
++static inline void ntfs_set_default_dentry_ops(struct super_block *sb) { }
++static inline void ntfs_stream_inode_refresh(struct inode *inode) { }
++static inline int ntfs_stream_inode_validate(struct inode *inode) { return 0; }
++static inline void ntfs_stream_update_base_time(struct ntfs_inode *base_ni) { }
++static inline bool ntfs_stream_unlinked(struct ntfs_inode *base_ni, const __le16 *name, u32 name_len)
++{ return false; }
++static inline int ntfs_stream_put(struct inode *inode) { return 0; }
++static inline int ntfs_remove_named_stream(struct ntfs_inode *ni, __le16 *name, u32 name_len,
++		struct inode *expected_inode) { return -EOPNOTSUPP; }
++static inline int ntfs_stream_validate_for_mutation(struct inode *inode, bool nowait) { return 0; }
++static inline long ntfs_ioctl_stream_read(struct file *file, unsigned long arg) { return -ENOTTY; }
++static inline long ntfs_ioctl_stream_write(struct file *file, unsigned long arg) { return -ENOTTY; }
++static inline long ntfs_ioctl_stream_remove(struct file *file, unsigned long arg) { return -ENOTTY; }
++static inline int ntfs_ioctl_list_streams(struct file *file, unsigned long arg) { return -ENOTTY; }
++#define ntfs_stream_file_ops	ntfs_empty_file_ops
++#define ntfs_stream_inode_ops	ntfs_empty_inode_ops
++#endif
++int ntfs_file_open(struct inode *inode, struct file *file);
++int ntfs_file_release(struct inode *inode, struct file *file);
++int ntfs_file_fsync(struct file *file, loff_t start, loff_t end,
++		int datasync);
++int ntfs_setattr_size(struct inode *inode, struct iattr *attr);
++loff_t ntfs_file_llseek(struct file *file, loff_t offset, int whence);
++ssize_t ntfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to);
++ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from);
++int ntfs_file_mmap_prepare(struct vm_area_desc *desc);
++ssize_t ntfs_file_splice_read(struct file *in, loff_t *ppos,
++		struct pipe_inode_info *pipe, size_t len, unsigned int flags);
++int ntfs_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
++		u64 start, u64 len);
++long ntfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len);
++
++int ntfs_test_inode_rcu(struct inode *inode, void *data);
++
++#endif /* _NTFS_STREAM_H */
+diff -ruN a/super.c b/super.c
+--- a/super.c
++++ b/super.c
+@@ -409,11 +409,13 @@
+ 	} else if (vol->on_errors == ON_ERRORS_PANIC) {
+ 		panic("ntfs: (device %s): panic from previous error\n",
+ 		      sb->s_id);
++#ifndef NTFS_SDK	/* 4.4: no s_wb_err, a removed device is not detected here */
+ 	} else if (vol->on_errors == ON_ERRORS_CONTINUE) {
+ 		if (errseq_check(&sb->s_wb_err, vol->wb_err) == -ENODEV) {
+ 			NVolSetShutdown(vol);
+ 			vol->wb_err = sb->s_wb_err;
+ 		}
++#endif
+ 	}
+ }
+ 
+@@ -2207,6 +2209,7 @@
+ 	ntfs_volume_free(vol);
+ }
+ 
++#ifndef NTFS_SDK	/* no FS_IOC_SHUTDOWN, no ->shutdown */
+ int ntfs_force_shutdown(struct super_block *sb, u32 flags)
+ {
+ 	struct ntfs_volume *vol = NTFS_SB(sb);
+@@ -2240,6 +2243,8 @@
+ 
+ }
+ 
++#endif
++
+ static int ntfs_sync_fs(struct super_block *sb, int wait)
+ {
+ 	struct ntfs_volume *vol = NTFS_SB(sb);
+@@ -2569,13 +2574,40 @@
+ /*
+  * The complete super operations.
+  */
++#ifdef NTFS_SDK
++/* 4.4: no ->free_inode, ->destroy_inode frees after an RCU grace period itself */
++static void ntfs_free_big_inode_rcu(struct rcu_head *head)
++{
++	ntfs_free_big_inode(container_of(head, struct inode, i_rcu));
++}
++
++static void ntfs_destroy_big_inode(struct inode *inode)
++{
++	call_rcu(&inode->i_rcu, ntfs_free_big_inode_rcu);
++}
++
++static int ntfs_init_fs_context(struct fs_context *fc);
++
++static int ntfs_remount_sdk(struct super_block *sb, int *flags, char *data)
++{
++	return compat_fc_remount(sb, flags, data, ntfs_init_fs_context);
++}
++#endif
++
+ static const struct super_operations ntfs_sops = {
+ 	.alloc_inode	= ntfs_alloc_big_inode,	  /* VFS: Allocate new inode. */
++#ifndef NTFS_SDK
+ 	.free_inode	= ntfs_free_big_inode, /* VFS: Deallocate inode. */
++#else
++	.destroy_inode	= ntfs_destroy_big_inode,
++	.remount_fs	= ntfs_remount_sdk,
++#endif
+ 	.drop_inode	= ntfs_drop_big_inode,
+ 	.write_inode	= ntfs_write_inode,	/* VFS: Write dirty inode to disk. */
+ 	.put_super	= ntfs_put_super,	/* Syscall: umount. */
++#ifndef NTFS_SDK
+ 	.shutdown	= ntfs_shutdown,
++#endif
+ 	.sync_fs	= ntfs_sync_fs,		/* Syscall: sync. */
+ 	.statfs		= ntfs_statfs,		/* Syscall: statfs */
+ 	.evict_inode	= ntfs_evict_big_inode,
+@@ -2808,7 +2840,9 @@
+ 			default_upcase = NULL;
+ 		}
+ 		mutex_unlock(&ntfs_lock);
++#ifndef NTFS_SDK
+ 		sb->s_export_op = &ntfs_export_ops;
++#endif
+ 		lockdep_on();
+ 
+ 		nr_records = __get_nr_free_mft_records(vol,
+@@ -2973,6 +3007,17 @@
+ 		.preallocated_size = NTFS_DEF_PREALLOC_SIZE,
+ 	};
+ 
++#ifdef NTFS_SDK
++	/* the SDK kernel's default NLS is iso8859-1: default to UTF-8 names */
++	if (vol->nls_map) {
++		struct nls_table *utf8 = load_nls("utf8");
++
++		if (utf8) {
++			unload_nls(vol->nls_map);
++			vol->nls_map = utf8;
++		}
++	}
++#endif
+ 	NVolSetShowHiddenFiles(vol);
+ 	NVolSetCaseSensitive(vol);
+ 	init_rwsem(&vol->mftbmp_lock);
+@@ -2984,6 +3029,7 @@
+ 	return 0;
+ }
+ 
++#ifndef NTFS_SDK
+ static struct file_system_type ntfs_fs_type = {
+ 	.owner                  = THIS_MODULE,
+ 	.name                   = "ntfs",
+@@ -2992,6 +3038,21 @@
+ 	.kill_sb                = kill_block_super,
+ 	.fs_flags               = FS_REQUIRES_DEV | FS_ALLOW_IDMAP,
+ };
++#else
++static struct dentry *ntfs_mount_sdk(struct file_system_type *fs_type, int flags, const char *dev_name,
++				     void *data)
++{
++	return compat_fc_mount(fs_type, flags, dev_name, data, ntfs_init_fs_context);
++}
++
++static struct file_system_type ntfs_fs_type = {
++	.owner                  = THIS_MODULE,
++	.name                   = "ntfs",
++	.mount                  = ntfs_mount_sdk,
++	.kill_sb                = kill_block_super,
++	.fs_flags               = FS_REQUIRES_DEV,
++};
++#endif
+ MODULE_ALIAS_FS("ntfs");
+ 
+ static int ntfs_workqueue_init(void)

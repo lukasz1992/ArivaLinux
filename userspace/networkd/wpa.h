@@ -6,9 +6,7 @@
 
 #define WPA_AKM_PSK		2	/* 00-0F-AC:2, key descriptor version 2 (HMAC-SHA1 MIC) */
 #define WPA_AKM_PSK_SHA256	6	/* 00-0F-AC:6, version 3 (AES-CMAC MIC, KDF-SHA256) */
-#if defined(NETWORKD_WPA3) || defined(NETWORKD_OWE)
 #define WPA_EXT_AKM		/* AKM 8 (SAE) and/or 18 (OWE) compiled in */
-#endif
 #ifdef WPA_EXT_AKM
 #define WPA_AKM_SAE		8	/* 00-0F-AC:8, version 0 = AKM-defined (AES-CMAC MIC, KDF-SHA256), PMK from SAE */
 #define WPA_AKM_OWE		18	/* 00-0F-AC:18, version 0 (HMAC-SHA256-128 MIC, KDF-SHA256), PMK from OWE */

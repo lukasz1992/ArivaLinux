@@ -339,7 +339,6 @@ CONFIG_MODPROBE=y
 # CONFIG_SORT is not set
 # CONFIG_UNIQ is not set
 # CONFIG_TEE is not set
-# CONFIG_LESS is not set
 # CONFIG_TIME is not set
 # CONFIG_TIMEOUT is not set
 # CONFIG_WATCHDOG is not set
@@ -361,7 +360,7 @@ CONFIG_MODPROBE=y
 # CONFIG_DELUSER is not set
 # CONFIG_DELGROUP is not set
 CONFIG_BASENAME=y
-# CONFIG_DIRNAME is not set
+CONFIG_DIRNAME=y
 # CONFIG_DU is not set
 # CONFIG_FREE is not set
 # CONFIG_NICE is not set
@@ -425,7 +424,6 @@ CONFIG_TOUCH=y
 CONFIG_WC=y
 # CONFIG_FLASH_LOCK is not set
 # CONFIG_FLASH_UNLOCK is not set
-# CONFIG_PASSWD is not set
 # CONFIG_HALT is not set
 # CONFIG_POWEROFF is not set
 # CONFIG_PWD is not set
@@ -495,3 +493,124 @@ CONFIG_HWCLOCK=y
 # 2026-12-07: no deflate compressor (gunzip/zcat stay); passwords: SHA-512 crypt only (no yescrypt)
 # CONFIG_GZIP is not set
 # CONFIG_USE_BB_CRYPT_YES is not set
+# 2026-12-20: no CIFS and no loop devices (the kernel has neither CONFIG_CIFS nor BLK_DEV_LOOP)
+# CONFIG_FEATURE_MOUNT_CIFS is not set
+# CONFIG_FEATURE_MOUNT_LOOP is not set
+# CONFIG_FEATURE_MOUNT_LOOP_CREATE is not set
+# 2026-12-21: NO -mips16.  On this box (ALi C3503D, MIPS 4Kc) any MIPS16 code dies at its first instruction with SIGBUS
+# although /proc/cpuinfo lists the mips16 ASE; busybox built with it crashed on every run.
+# 2026-12-20: ONE busybox below 512 KiB (measured: 490 KB stripped; a single no-MMU exec block is 512 KiB for <= ~516 KB; 616 KB before)
+# applets left out (one binary must stay below 512 KiB mapped, no-MMU exec needs one contiguous block): ntpd (86 KB, DNS+float)
+# 2026-12-21: back in (517228 B; ~150 B of code to spare before the page boundary that would push the mapping over 512 KiB): passwd, dirname, less (no options), nslookup, dd SIGUSR1, set -x, TAB completion, aliases, fancy prompt,
+# job control (HUSH_JOB).  Cut to make room: SHA-256/512 crypt (password hashes are MD5-crypt, $1$), stat -f and -c, the shadow file (the hash, when
+# there is one, is in /etc/passwd), the history file (history is in memory only).  NOTE: the end of the mapping moves in 4 KiB steps (the
+# data segment starts on the page after the code), so check every change with readelf -lW (max vaddr+memsz <= 524288).
+# CONFIG_USE_BB_CRYPT_SHA is not set
+# CONFIG_FEATURE_STAT_FILESYSTEM is not set
+# CONFIG_FEATURE_SHADOWPASSWDS is not set
+# CONFIG_FEATURE_STAT_FORMAT is not set
+CONFIG_PASSWD=y
+# CONFIG_NTPD is not set
+# less (if ever enabled) and nslookup without their options (REGEXP +1.9 KB, FLAGS +1.1 KB, WINCH +1.0 KB, BRACKETS +0.6 KB, ...; NSLOOKUP_BIG +8.2 KB)
+# CONFIG_FEATURE_LESS_ASK_TERMINAL is not set
+# CONFIG_FEATURE_LESS_BRACKETS is not set
+# CONFIG_FEATURE_LESS_DASHCMD is not set
+# CONFIG_FEATURE_LESS_ENV is not set
+# CONFIG_FEATURE_LESS_FLAGS is not set
+# CONFIG_FEATURE_LESS_LINENUMS is not set
+# CONFIG_FEATURE_LESS_MARKS is not set
+# CONFIG_FEATURE_LESS_RAW is not set
+# CONFIG_FEATURE_LESS_REGEXP is not set
+# CONFIG_FEATURE_LESS_TRUNCATE is not set
+# CONFIG_FEATURE_LESS_WINCH is not set
+# CONFIG_FEATURE_NSLOOKUP_BIG is not set
+# CONFIG_HUSH_SAVEHISTORY is not set
+# CONFIG_FEATURE_EDITING_SAVEHISTORY is not set
+# CONFIG_FEATURE_SH_HISTFILESIZE is not set
+# CONFIG_FEATURE_NSLOOKUP_LONG_OPTIONS is not set
+# CONFIG_FEATURE_NTPD_CONF is not set
+# applet options not needed here (touch -d/-t/-r, mount label/fake/verbose/mtab, tar GNU options, login securetty/scripts, date compat/-I)
+# CONFIG_FEATURE_TOUCH_SUSV3 is not set
+# CONFIG_FEATURE_MOUNT_LABEL is not set
+# CONFIG_FEATURE_MOUNT_FAKE is not set
+# CONFIG_FEATURE_MOUNT_VERBOSE is not set
+# CONFIG_FEATURE_MOUNT_OTHERTAB is not set
+# CONFIG_FEATURE_TAR_LONG_OPTIONS is not set
+# CONFIG_FEATURE_TAR_FROM is not set
+# CONFIG_FEATURE_TAR_OLDGNU_COMPATIBILITY is not set
+# CONFIG_FEATURE_TAR_OLDSUN_COMPATIBILITY is not set
+# CONFIG_FEATURE_TAR_GNU_EXTENSIONS is not set
+# CONFIG_FEATURE_TAR_TO_COMMAND is not set
+# CONFIG_FEATURE_TAR_UNAME_GNAME is not set
+# CONFIG_FEATURE_TAR_NOPRESERVE_TIME is not set
+# CONFIG_FEATURE_SECURETTY is not set
+# CONFIG_FEATURE_DATE_COMPAT is not set
+# CONFIG_FEATURE_DATE_ISOFMT is not set
+# CONFIG_FEATURE_UMOUNT_ALL is not set
+# CONFIG_LOGIN_SCRIPTS is not set
+# hush: no job control, history file, aliases, brace expansion, getopts, ulimit, bash-compat, ... (scripts of the SDK use none of them)
+# CONFIG_HUSH_BASH_COMPAT is not set
+# CONFIG_HUSH_BRACE_EXPANSION is not set
+# CONFIG_HUSH_FUNCTION_KEYWORD is not set
+# CONFIG_HUSH_RANDOM_SUPPORT is not set
+# CONFIG_HUSH_GETOPTS is not set
+# CONFIG_HUSH_ULIMIT is not set
+# CONFIG_HUSH_TIMES is not set
+# CONFIG_HUSH_HELP is not set
+# CONFIG_HUSH_TYPE is not set
+# CONFIG_HUSH_COMMAND is not set
+# CONFIG_FEATURE_SH_MATH_BASE is not set
+# CONFIG_FEATURE_SH_READ_FRAC is not set
+# CONFIG_HUSH_LINENO_VAR is not set
+# CONFIG_FEATURE_SH_EMBEDDED_SCRIPTS is not set
+# CONFIG_HUSH_EXPORT_N is not set
+# CONFIG_HUSH_NEED_FOR_SPEED is not set
+# find/xargs/dd/sort/cp/gunzip options, nc extras, ifconfig/top/ps extras, fancy ping (nc -l and --long options stay)
+# CONFIG_FEATURE_FIND_MTIME is not set
+# CONFIG_FEATURE_FIND_ATIME is not set
+# CONFIG_FEATURE_FIND_CTIME is not set
+# CONFIG_FEATURE_FIND_MMIN is not set
+# CONFIG_FEATURE_FIND_AMIN is not set
+# CONFIG_FEATURE_FIND_CMIN is not set
+# CONFIG_FEATURE_FIND_PERM is not set
+# CONFIG_FEATURE_FIND_EXECUTABLE is not set
+# CONFIG_FEATURE_FIND_XDEV is not set
+# CONFIG_FEATURE_FIND_NEWER is not set
+# CONFIG_FEATURE_FIND_INUM is not set
+# CONFIG_FEATURE_FIND_SAMEFILE is not set
+# CONFIG_FEATURE_FIND_EXEC_PLUS is not set
+# CONFIG_FEATURE_FIND_EXEC_OK is not set
+# CONFIG_FEATURE_FIND_USER is not set
+# CONFIG_FEATURE_FIND_GROUP is not set
+# CONFIG_FEATURE_FIND_PAREN is not set
+# CONFIG_FEATURE_FIND_PRUNE is not set
+# CONFIG_FEATURE_FIND_QUIT is not set
+# CONFIG_FEATURE_FIND_EMPTY is not set
+# CONFIG_FEATURE_FIND_PATH is not set
+# CONFIG_FEATURE_FIND_REGEX is not set
+# CONFIG_FEATURE_FIND_LINKS is not set
+# CONFIG_FEATURE_XARGS_SUPPORT_CONFIRMATION is not set
+# CONFIG_FEATURE_XARGS_SUPPORT_PARALLEL is not set
+# CONFIG_FEATURE_XARGS_SUPPORT_ARGS_FILE is not set
+# CONFIG_FEATURE_XARGS_SUPPORT_REPL_STR is not set
+# CONFIG_FEATURE_DD_THIRD_STATUS_LINE is not set
+# CONFIG_FEATURE_DD_IBS_OBS is not set
+# CONFIG_FEATURE_SORT_BIG is not set
+# CONFIG_FEATURE_CP_REFLINK is not set
+# CONFIG_FEATURE_CP_LONG_OPTIONS is not set
+# CONFIG_FEATURE_GUNZIP_LONG_OPTIONS is not set
+# CONFIG_FEATURE_PRESERVE_HARDLINKS is not set
+# CONFIG_NC_EXTRA is not set
+# CONFIG_NC_110_COMPAT is not set
+# CONFIG_FEATURE_IFCONFIG_SLIP is not set
+# CONFIG_FEATURE_IFCONFIG_MEMSTART_IOADDR_IRQ is not set
+# CONFIG_FEATURE_IFCONFIG_HW is not set
+# CONFIG_FEATURE_IFCONFIG_BROADCAST_PLUS is not set
+# CONFIG_FEATURE_TOP_INTERACTIVE is not set
+# CONFIG_FEATURE_TOP_SMP_CPU is not set
+# CONFIG_FEATURE_TOP_SMP_PROCESS is not set
+# CONFIG_FEATURE_TOPMEM is not set
+# CONFIG_FEATURE_TOP_DECIMALS is not set
+# CONFIG_FEATURE_PS_TIME is not set
+# CONFIG_FEATURE_PS_ADDITIONAL_COLUMNS is not set
+# CONFIG_FEATURE_FANCY_PING is not set

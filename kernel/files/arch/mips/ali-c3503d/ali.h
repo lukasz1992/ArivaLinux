@@ -15,6 +15,7 @@
 
 struct mtd_partition;
 struct ali_hdmi_platform_data;
+struct ali_dvb_platform_data;
 
 /*
  * What differs between boards built around the C3503D: how much RAM the
@@ -29,6 +30,7 @@ struct ali_board {
 	unsigned int nr_flash_parts;
 	const char *ir_map;			/* rc keymap (RC_MAP_*) of the board's remote */
 	const struct ali_hdmi_platform_data *hdmi;	/* HDMI port wiring, NULL: none (dev-display.c) */
+	const struct ali_dvb_platform_data *dvb;	/* demodulator, tuner, TS input, NULL: no front end (dev-dvb.c) */
 	void (*init)(void);			/* register board-specific devices */
 };
 

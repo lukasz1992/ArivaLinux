@@ -1,6 +1,6 @@
 # diskd - the disk daemon, and `disk`, its test client
 
-`/sbin/diskd` (started by initd, or by hand) manages the block devices of the box: lists them, reports the file
+`/sbin/diskd` (started by initd, or by hand) manages the SCSI disks of the box (`sd*`: USB sticks and disks; not the flash `mtdblock*`, not `ram`/`loop`): lists them, reports the file
 system of each partition, mounts and unmounts, benchmarks a mounted file system, spins rotating disks down and up,
 and announces devices as they appear and vanish. `/bin/disk` is a thin client of its control socket, like
 `network` for networkd and `aliplay` for aliplayerd. The client knows no command: every check and every limit is in
@@ -38,23 +38,28 @@ Commands (`DEV` is `sda1` or `/dev/sda1`; `MP` is an absolute path):
 | `info [DEV]` | `+ dev=...`, `ok info N` | one device; a disk with partitions gives its partitions; no argument: all |
 | `mount DEV [MP\|-] [OPT...]` | `ok mount dev=... mountpoint=... fs=... ro=0\|1` | read-only unless `rw`; see "Mounting" |
 | `unmount DEV\|MP [force]` | `ok unmount dev=... mountpoint=...` | sync, umount2; `force` first stops the processes that use the mountpoint |
-| `readwrite DEV\|MP` | `ok readwrite dev=... mountpoint=... ro=0` | remount read-write in place (noatime, nodiratime, sync kept); allowed on a dirty file system |
+| `readwrite DEV\|MP [force]` | `ok readwrite dev=... mountpoint=... ro=0` | remount read-write in place (noatime, nodiratime, sync kept); allowed on a dirty file system; NTFS with an unfinished journal only with `force` |
 | `readonly DEV\|MP` | `ok readonly dev=... mountpoint=... ro=1` | sync, then remount read-only; files open for writing: `err busy: ...`, nothing changes (no force) |
-| `benchmark DEV\|MP` | `ok write_mbps=N read_mbps=N dev=...` | 16 MiB, O_DIRECT, 64 KiB blocks, fsync; the page cache is dropped (if the kernel allows) and the file is read back; MB/s as whole numbers, rounded down; needs a read-write mount |
+| `benchmark DEV\|MP` | `ok write_mibs=N read_mibs=N dev=...` | syncfs first; 16 MiB in 64 KiB writes through the page cache, fsync included in the time; the page cache is dropped (drop_caches) and the 16 MiB read back in 256 KiB reads; MiB/s (2^20 bytes per second, not megabits) as whole numbers, rounded down; needs a read-write mount |
 | `sleep DEV` | `ok sleep dev=... disk=...` | SCSI START STOP UNIT, start=0, through SG_IO on the disk; rotating disks only |
 | `wake DEV` | `ok wake dev=... disk=...` | START STOP UNIT, start=1 |
 | `events` | `ok stream events` | event stream |
 
-Options of `mount`: `ro` (the default), `rw`, `noatime`, `nodiratime`, `sync`. They are separate words or comma separated.
-`-` in place of the mountpoint means the default one. Any other word is an error (`err mount: unknown option X`),
-including `force`, which no longer exists: a dirty file system needs no force.
+Options of `mount`: `ro` (the default), `rw`, `force` (with `rw`), `noatime`, `nodiratime`, `sync`. They are separate words
+or comma separated.
+`-` in place of the mountpoint means the default one. Any other word is an error (`err mount: unknown option X`).
+
+`force` is only for NTFS whose journal (`$LogFile`) is unfinished, e.g. a disk pulled out of Windows.  A read-write mount
+empties the journal and the driver does not replay it, so without `force` such a volume is not mounted or remounted
+read-write (`err ntfs journal not clean: ...`; automount=2 mounts it read-only).  With `force` the changes in the journal
+are lost.  An automatic upgrade from such a volume does not delete the image.  A dirty file system needs no `force`.
 
 ### Device lines
 
 `list`, `info` and `event add` use one line per device, all keys on it:
 
 ```
-+ dev=sda1 disk=sda size_bytes=51200000 fs=ext2 label=home uuid=00010203-0405-0607-0809-0a0b0c0d0e0f type=rotating state=clean mounted=yes mountpoint=/mnt/home ro=0 vendor=SanDisk model=Ultra_Flair removable=1
++ dev=sda1 disk=sda size_bytes=51200000 fs=ext2 label=home uuid=00010203-0405-0607-0809-0a0b0c0d0e0f type=rotating state=clean mounted=yes mountpoint=/mnt/home ro=0 vendor=SanDisk model=Ultra_Flair
 ```
 
 - `fs`: `ext2`, `ext3`, `ext4`, `vfat` (FAT12/16/32), `exfat`, `ntfs`, `unknown`.
@@ -62,7 +67,7 @@ including `force`, which no longer exists: a dirty file system needs no force.
 - `state`: `clean`, `dirty` or `unknown` (see "Dirty file systems").
 - `label`, `uuid`: from the superblock; blanks become `_`; empty when absent. The uuid is `8-4-4-4-12` hex for ext,
   `XXXX-XXXX` for FAT and exFAT, 16 hex digits for NTFS.
-- `vendor`, `model`, `removable`: from `/sys/block/<disk>/device/` and `/sys/block/<disk>/removable`.
+- `vendor`, `model`: from `/sys/block/<disk>/device/`. No `removable`: every disk diskd sees is external (USB).
 
 ### Events
 
@@ -93,7 +98,7 @@ ok mount dev=sda1 mountpoint=/mnt/data fs=ext2 ro=0
 $ disk unmount sda1 force
 ok unmount dev=sda1 mountpoint=/mnt/data
 $ disk benchmark sda1
-ok write_mbps=23 read_mbps=31 dev=sda1
+ok write_mibs=23 read_mibs=31 dev=sda1
 $ disk sleep sda1
 ok sleep dev=sda1 disk=sda
 $ disk sleep sdc
@@ -146,19 +151,39 @@ file system that needs recovery may be refused by the kernel (`err mount: ...`).
 - A new device is announced after it has been seen for 1 s and its node `/dev/NAME` exists (wait at most 10 s).
   A device that vanishes or changes size gets `event remove`; a mount made by diskd is detached first (lazily,
   `MNT_DETACH`) and its directory removed, with `event unmount`.
-- A new device with a known file system is mounted read-only first (automount, default on) and then announced:
-  `event mount` (if it worked), then `event add`. At start, the present devices are handled the same way (nobody hears it).
+- A new device with a known file system is mounted first (automount: read-only by default, `automount=2`
+  read-write) and then announced: `event mount` (if it worked), then `event add`. At start, the present devices are
+  handled the same way (nobody hears it).
+- Autoupgrade (default on): a newly mounted device with `ALiLinux.abs` in its root gets `event upgrade ... file=`,
+  then `/bin/aliupdate -p -d` writes it, keeping the settings (it checks the whole file before writing), deletes the file
+  (a read-only mount is remounted read-write for that and back) and restarts the box (`event upgrade ... ok=1 reboot=1`).
+  The flash held all of it already: the file is deleted, no restart (`ok=1 reboot=0`). Failed: `event upgrade ... ok=0`,
+  the file stays, no restart. With `automount=0` the device is mounted read-only only to
+  look for the file and unmounted again (no `event mount` for it).
+  With `FORCE.000` (any content, may be empty) next to `ALiLinux.abs` the upgrade erases the settings (`aliupdate -d`,
+  no `-p`), the Wi-Fi ones too. The image is checked first, then `FORCE.000` is deleted, then the flash is written; if
+  `FORCE.000` cannot be deleted (write-protected stick), nothing is written. `FORCE.000` without `ALiLinux.abs` does nothing.
 - `/dev` is managed by devtmpfs (`CONFIG_DEVTMPFS=y`), so the nodes are there when sysfs shows the device; diskd
   does not `mknod` them. It waits for them as described above.
 
 ## Configuration: /etc/diskd.conf
 
 ```
-automount=1        # 1: mount each new device with a known file system read-only at /mnt/LABEL (or /mnt/NAME), then announce it
+automount=1        # 0: none (only announced), 1: read-only at /mnt/LABEL (or /mnt/NAME), 2: read-write
+autoupgrade=1      # 1: ALiLinux.abs in the root of a new device -> aliupdate -p -d (restarts); 0: off
+#timeout=10        # s, /sys/block/DISK/device/timeout of each new disk (kernel: 30)
+#eh_timeout=5      # s, .../device/eh_timeout: each command of the error handling (kernel: 10)
 ```
 
-Read at start. Anything else in the file is reported on stderr (`/var/log/messages` under initd). `automount=0`
-turns the automount off: the devices are then only announced.
+The last two are commented out by default: the kernel's values stay. `timeout` is how long one read/write command
+of a USB disk may take before the SCSI error handling starts (abort, device reset, USB port reset); `eh_timeout` is
+the limit for each command of that error handling. With the kernel's values a stick that hangs blocks its I/O for
+about a minute or more before it is reset or taken offline; with 10/5 roughly half of that. A disk without
+`device/timeout` (not SCSI) is skipped silently. The write-back limits (`vm.dirty_bytes`,
+`vm.dirty_background_bytes`) are in `/etc/sysctl.conf`, applied by initd at boot.
+
+Read at start. A missing file is written with these defaults and the schema as comments (`conf_default` in
+diskd.c). Anything else in the file is reported on stderr (`/var/log/messages` under initd).
 
 ## Options of the daemon
 
@@ -173,10 +198,10 @@ that mode.
 a fake tree (superblocks of ext2 clean, ext3 dirty, FAT32, FAT16 dirty, exFAT, NTFS, unknown; a superfloppy;
 an empty slot), and runs the checks: every command and its refusals, the events (a device appears and disappears in
 the fake sysfs), busy, the protocol edge cases (empty, long, NUL, split, pipelined, CRLF, 5 clients, a client that
-never reads), automount decisions, and a check that the sanitizers stayed silent.
+never reads), automount decisions, the optional settings (timeout, eh_timeout), and a check that the sanitizers stayed silent.
 
 Not tested here: mount, unmount, readwrite and readonly on a real device (the remount itself, the event remount, the
-busy refusal of readonly); O_DIRECT on a real disk; SG_IO and the spin-down of a disk;
+busy refusal of readonly); the benchmark on a real disk; SG_IO and the spin-down of a disk;
 netlink with real uevents (only the socket opening, as a normal user, was run on the host); the flash/rotating
 classification of a USB disk; the MIPS build was not run (no emulator on the host; it was only built).
 
@@ -188,8 +213,8 @@ classification of a USB disk; the MIPS build was not run (no emulator on the hos
   (SIGTERM, then SIGKILL after 1 s). It does not ask.
 - One job at a time; a benchmark of 16 MiB on a slow stick takes several seconds.
 - Replies and events are limited to 639 bytes per line; the mountpoint is at most 127 bytes.
-- A benchmark is 64 KiB blocks, 256 of them: each block is one O_DIRECT syscall, so it is slow on a slow device, but the
-  buffer is only 64 KiB.
+- A benchmark: syncfs, 256 writes of 64 KiB through the page cache, fsync (in the time); drop_caches, 64 reads of 256 KiB.
+  Buffers: 64 KiB (write) and 256 KiB (read, mmap), one at a time.
 - The `ext2`/`ext3`/`ext4` drivers are not in the board's kernel defconfig (`ali_c3503d_defconfig` has no
   `CONFIG_EXT*`): on this board `mount` of ext gives `err fs not supported: ext4` until the kernel has them.
   `info` still reports the file system. vfat (`CONFIG_VFAT_FS`) and SCSI (`CONFIG_BLK_DEV_SD`, SG_IO) are built in.

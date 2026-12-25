@@ -1,0 +1,139 @@
+diff b/exfat_fs.h c/exfat_fs.h
+--- b/exfat_fs.h
++++ c/exfat_fs.h
+@@ -246,7 +246,11 @@
+ 	unsigned int map_sectors; /* num of allocation bitmap sectors */
+ 	struct buffer_head **vol_amap; /* allocation bitmap */
+ 
++#ifndef EXFAT_SDK
+ 	unsigned short *vol_utbl; /* upcase table */
++#else
++	unsigned short **vol_utbl; /* upcase table, 256 parts of 256 characters; NULL: all map to themselves */
++#endif
+ 
+ 	unsigned int clu_srch_ptr; /* cluster search pointer */
+ 	unsigned int used_clusters; /* number of used clusters */
+diff b/nls.c c/nls.c
+--- b/nls.c
++++ c/nls.c
+@@ -453,7 +453,13 @@
+ {
+ 	struct exfat_sb_info *sbi = EXFAT_SB(sb);
+ 
++#ifdef EXFAT_SDK
++	unsigned short *part = sbi->vol_utbl[a >> 8];
++
++	return part && part[a & 0xff] ? part[a & 0xff] : a;
++#else
+ 	return sbi->vol_utbl[a] ? sbi->vol_utbl[a] : a;
++#endif
+ }
+ 
+ static unsigned short *exfat_wstrchr(unsigned short *str, unsigned short wchar)
+@@ -644,6 +650,28 @@
+ 	return exfat_nls_to_ucs2(sb, p_cstring, len, uniname, p_lossy);
+ }
+ 
++#ifdef EXFAT_SDK
++/*
++ * The whole table is 128 KiB in one piece, for every mounted volume: too much for a box with 64 MB and no MMU, where
++ * a large kmalloc() fails once the memory is fragmented.  Most of its 256 parts of 256 characters are empty (these
++ * characters have no upper case), only the others are allocated.
++ */
++#define UTBL_PARTS	256
++
++static int exfat_utbl_set(unsigned short **utbl, unsigned int index, unsigned short uni)
++{
++	unsigned short **part = &utbl[index >> 8];
++
++	if (!*part) {
++		*part = kcalloc(UTBL_COUNT / UTBL_PARTS, sizeof(unsigned short), GFP_KERNEL);
++		if (!*part)
++			return -ENOMEM;
++	}
++	(*part)[index & 0xff] = uni;
++	return 0;
++}
++#endif
++
+ static int exfat_load_upcase_table(struct super_block *sb,
+ 		sector_t sector, unsigned long long num_sectors,
+ 		unsigned int utbl_checksum)
+@@ -653,9 +681,17 @@
+ 	unsigned int i, index = 0;
+ 	u32 chksum = 0;
+ 	unsigned char skip = false;
++#ifndef EXFAT_SDK
+ 	unsigned short *upcase_table;
++#else
++	unsigned short **upcase_table;
++#endif
+ 
++#ifndef EXFAT_SDK
+ 	upcase_table = kvcalloc(UTBL_COUNT, sizeof(unsigned short), GFP_KERNEL);
++#else
++	upcase_table = kcalloc(UTBL_PARTS, sizeof(*upcase_table), GFP_KERNEL);
++#endif
+ 	if (!upcase_table)
+ 		return -ENOMEM;
+ 
+@@ -683,7 +719,14 @@
+ 			} else if (uni == 0xFFFF) {
+ 				skip = true;
+ 			} else { /* uni != index , uni != 0xFFFF */
++#ifndef EXFAT_SDK
+ 				upcase_table[index] = uni;
++#else
++				if (exfat_utbl_set(upcase_table, index, uni)) {
++					brelse(bh);
++					return -ENOMEM;
++				}
++#endif
+ 				index++;
+ 			}
+ 		}
+@@ -704,10 +747,18 @@
+ 	int i;
+ 	struct exfat_sb_info *sbi = EXFAT_SB(sb);
+ 	unsigned char skip = false;
++#ifndef EXFAT_SDK
+ 	unsigned short uni = 0, *upcase_table;
++#else
++	unsigned short uni = 0, **upcase_table;
++#endif
+ 	unsigned int index = 0;
+ 
++#ifndef EXFAT_SDK
+ 	upcase_table = kvcalloc(UTBL_COUNT, sizeof(unsigned short), GFP_KERNEL);
++#else
++	upcase_table = kcalloc(UTBL_PARTS, sizeof(*upcase_table), GFP_KERNEL);
++#endif
+ 	if (!upcase_table)
+ 		return -ENOMEM;
+ 
+@@ -723,7 +774,12 @@
+ 		} else if (uni == 0xFFFF) {
+ 			skip = true;
+ 		} else {
++#ifndef EXFAT_SDK
+ 			upcase_table[index] = uni;
++#else
++			if (exfat_utbl_set(upcase_table, index, uni))
++				return -ENOMEM;
++#endif
+ 			index++;
+ 		}
+ 	}
+@@ -804,6 +860,12 @@
+ 
+ void exfat_free_upcase_table(struct exfat_sb_info *sbi)
+ {
++#ifdef EXFAT_SDK
++	int i;
++
++	for (i = 0; sbi->vol_utbl && i < UTBL_PARTS; i++)
++		kfree(sbi->vol_utbl[i]);
++#endif
+ 	kvfree(sbi->vol_utbl);
+ 	sbi->vol_utbl = NULL;
+ }

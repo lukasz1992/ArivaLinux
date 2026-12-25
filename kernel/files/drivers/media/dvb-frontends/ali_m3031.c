@@ -412,9 +412,9 @@ static const struct dvb_tuner_ops m3031_ops = {
 };
 
 struct dvb_frontend *ali_m3031_attach(struct dvb_frontend *fe,
-				      struct i2c_adapter *adapter)
+				      struct i2c_adapter *adapter, u8 addr)
 {
-	static const struct i2c_board_info info = { I2C_BOARD_INFO("ali-m3031", 0x20) };
+	const struct i2c_board_info info = { I2C_BOARD_INFO("ali-m3031", addr) };
 	struct m3031_state *m;
 	struct i2c_client *client;
 

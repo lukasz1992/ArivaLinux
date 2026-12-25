@@ -27,9 +27,10 @@
  *                              dirty file system.  EBUSY is not expected here.   ok readwrite dev=... mountpoint=... ro=0
  *   readonly DEV|MP            sync, then remount read-only.  Files open for writing: "err busy: ..." and nothing
  *                              changes (no force).                          ok readonly dev=... mountpoint=... ro=1
- *   benchmark DEV|MP           16 MiB O_DIRECT write and read in 64 KiB blocks on a read-write mounted file system.
+ *   benchmark DEV|MP           syncfs, then 16 MiB written in 64 KiB blocks (page cache, fsync timed) and read back
+ *                              in 256 KiB reads after drop_caches, on a read-write mounted file system.
  *                              "err mounted read-only" on a read-only mount (use readwrite).
- *                              ok write_mbps=N read_mbps=N dev=...      (MB/s, whole numbers, rounded down)
+ *                              ok write_mibs=N read_mibs=N dev=...      (MiB/s: 2^20 bytes per second, whole, rounded down)
  *   sleep DEV                  spin the disk down: SCSI START STOP UNIT (start=0) through SG_IO.  Rotating only:
  *                              "err not rotational" for flash.                          ok sleep dev=... disk=...
  *   wake DEV                   START STOP UNIT (start=1).                               ok wake dev=... disk=...
@@ -38,15 +39,19 @@
  * Device lines (list, info, event add), one token per key, all on one line:
  *   dev=sda1 disk=sda size_bytes=N fs=ext2|ext3|ext4|vfat|exfat|ntfs|unknown label=... uuid=...
  *   type=rotating|flash|unknown state=clean|dirty|unknown mounted=yes|no mountpoint=...|- ro=0|1
- *   vendor=... model=... removable=0|1
+ *   vendor=... model=...
  * Events:
  *   event add dev=...                 (the device line above) a device is ready for use (its node exists)
  *   event remove dev=...              the device is gone
  *   event mount dev=... mountpoint=... fs=... ro=0|1       a mount made by diskd finished (also automount)
  *   event remount dev=... mountpoint=... ro=0|1            a readwrite or readonly made by diskd finished
  *   event unmount dev=... mountpoint=...                   an unmount made by diskd (or by a removal) finished
- * Automount (ROOT/etc/diskd.conf, default 1): a new device is mounted read-only first, and its "event add" follows
- * the mount (the mount event comes before it).
+ *   event upgrade dev=... mountpoint=... file=ALiLinux.abs  autoupgrade: the file was found, aliupdate runs
+ *   event upgrade dev=... mountpoint=... ok=1 reboot=1     written, the file deleted: the box restarts now
+ *   event upgrade dev=... mountpoint=... ok=1 reboot=0     the flash held it already: the file is deleted, no restart
+ *   event upgrade dev=... mountpoint=... ok=0              failed (see the log): the file stays, no reboot
+ * Automount (ROOT/etc/diskd.conf: automount=0|1|2, default 1 = read-only, 2 = read-write): a new device is mounted
+ * first, and its "event add" follows the mount (the mount event comes before it).  Only sd* devices.
  */
 #ifndef DISKD_PROTO_H
 #define DISKD_PROTO_H
@@ -55,6 +60,7 @@
 #define DISKD_SOCK	"/run/diskd.sock"	/* override with -D on the build line (host tests) */
 #endif
 #define DISKD_LINE_MAX	256			/* longest request line, with the newline */
+#define DISKD_VERSION	"1"			/* protocol version ("version" reply) */
 #define DISKD_LINE_OUT	640			/* longest reply or event line, with the newline */
 
 #endif

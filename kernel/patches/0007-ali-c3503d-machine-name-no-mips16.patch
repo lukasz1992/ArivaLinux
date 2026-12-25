@@ -1,0 +1,32 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ali-c3503d: machine name, no MIPS16 ASE
+
+The board name was never handed to the MIPS core (/proc/cpuinfo: "machine : Unknown").  The core reports
+Config1.CA (MIPS16) but MIPS16 code faults with SIGBUS on this chip: the ASE is cleared.
+---
+--- a/arch/mips/ali-c3503d/setup.c	2026-12-21 11:16:47.143262624 +0100
++++ b/arch/mips/ali-c3503d/setup.c	2026-12-21 11:16:47.144956318 +0100
+@@ -25,6 +25,8 @@
+ #include <asm/bootinfo.h>
+ #include <asm/irq.h>
+ #include <asm/irq_cpu.h>
++#include <asm/cpu-info.h>
++#include <asm/prom.h>
+ #include <asm/time.h>
+ 
+ #include "ali.h"
+@@ -88,6 +90,14 @@
+ 
+ void __init plat_mem_setup(void)
+ {
++	/* /proc/cpuinfo "machine" (it said "Unknown") and the boot log */
++	mips_set_machine_name(ali_board.name);
++	/*
++	 * Config1.CA says MIPS16 is there (Config1 = 0x00d96c9e), but on this chip a jump to a MIPS16 address ends in a
++	 * bus error (SIGBUS at the first MIPS16 instruction): do not advertise it in cpuinfo or
++	 * through cpu_has_mips16.
++	 */
++	boot_cpu_data.ases &= ~MIPS_ASE_MIPS16;
+ 	add_memory_region(0, ali_board.ram_size, BOOT_MEM_RAM);
+ 	/* reserve the video pool before bootmem is built from memblock */
+ 	ali_reserve_video_pool();

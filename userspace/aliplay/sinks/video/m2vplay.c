@@ -20,6 +20,7 @@
 #include "ali-vpo.h"
 #include "disp.h"
 #include "ring.h"
+#include "vmem.h"
 #include "info.h"
 #include "bitread.h"
 #include "state.h"
@@ -237,7 +238,8 @@ static size_t next_code(size_t from)
 
 
 static unsigned int g_vbv;		/* VBV bytes in use, 0 = the first picture is still to come */
-static unsigned int g_nframes = 8;	/* frame slots: the caller allocated 8 */
+static unsigned int g_nframes;		/* frame slots given (vmem_frames) */
+static unsigned int g_fw, g_fh;		/* the picture size they are for */
 
 /* Table 6-3: the display aspect ratio of the sequence (1 = square samples: the picture's own); MPEG-1's pel aspect */
 static unsigned int seq_dar_num(void)
@@ -258,22 +260,6 @@ static unsigned int seq_dar_den(void)
 	return seq.aspect == 1 ? seq.h : seq.aspect == 3 || seq.aspect == 6 ? 9 : seq.aspect == 8 || seq.aspect == 12 ? 3 : 0;
 }
 
-/* the first picture: the caller allocated the whole VBV region and 8 slots before attaching the ring */
-static int m2v_alloc(void)
-{
-	static const uint16_t ticks[16] = { 0, 3754, 3750, 3600, 3003, 3000, 1800, 1502, 1500 };
-
-	if (seq.rate < 16 && ticks[seq.rate])
-		disp_frame_ticks = ticks[seq.rate];
-	g_vbv = ring_size();
-	g_nframes = 8;
-	printf("m2vplay: %ux%u, vbv_buffer_size %u x 16 kbit, VBV 0x%x, %u frame slots\n", seq.w, seq.h, seq.vbv, g_vbv,
-	       g_nframes);
-	if (disp_on)
-		disp_open(seq.w, seq.h, ALI_VPO_CODEC_MPEG2, seq_dar_num(), seq_dar_den());
-	return 0;
-}
-
 /* the picture being parsed: its pts (from the AU holding its picture start code) */
 static int pic_has_pts;
 static uint64_t pic_pts;
@@ -291,7 +277,7 @@ static unsigned int pend_temporal;	/* its temporal_reference */
    bigger one fails, so its pictures are not decoded at all */
 static int m2v_size_ok(void)
 {
-	unsigned int mbw = (seq.w + 15) >> 4, mbh = (seq.h + 15) >> 4;
+	unsigned int mbw = (seq.w + 31) >> 5 << 1, mbh = (seq.h + 15) >> 4;	/* (tiles 32 px wide: an even mbw) */
 
 	return mbw && mbh && mbw <= 128 && mbh <= 72 &&
 	       mbw * (((mbh + 1) / 2) + (((mbh + 1) / 2 + 1) / 2)) * 512 <= 0x300000;
@@ -301,6 +287,34 @@ static void show(const struct shown *f)
 {
 	if (f->slot >= 0)
 		disp_show((unsigned int)f->slot, f->flags, f->fields, f->has_pts, f->pts);
+}
+
+/* the first picture and every other size after it: the frame slots.  The old ones' pictures are shown first, none of them
+   is a reference any more (a new size starts with a sequence header and an I picture). */
+static int m2v_alloc(int fd)
+{
+	static const uint16_t ticks[16] = { 0, 3754, 3750, 3600, 3003, 3000, 1800, 1502, 1500 };
+	struct ali_ve_frames f;
+
+	if (seq.rate < 16 && ticks[seq.rate])
+		disp_frame_ticks = ticks[seq.rate];
+	g_vbv = ring_size();
+	if (disp_on && g_fw) {
+		show(&held_anchor);
+		disp_drain();
+	}
+	held_anchor.slot = cur_frame.slot = prev = cur = pend_slot = -1;
+	g_fw = g_fh = 0;
+	/* two anchors, the picture being decoded, up to three at the display (on screen, the deinterlacer's previous one,
+	   queued) and two to decode ahead */
+	if (vmem_frames(fd, ALI_VE_CODEC_MPEG2, seq.w, seq.h, 8, &f))
+		return -1;
+	g_fw = seq.w;
+	g_fh = seq.h;
+	g_nframes = f.frames;
+	printf("m2vplay: %ux%u, vbv_buffer_size %u x 16 kbit, VBV 0x%x, %u frame slots\n", seq.w, seq.h, seq.vbv, g_vbv,
+	       g_nframes);
+	return 0;
 }
 
 /* the picture is decoded where it lies in the VBV ring; one at a time, so read() returns this one */
@@ -349,8 +363,10 @@ static void decode_picture(int fd, struct ali_ve_picture *p, size_t slices, size
 	unsigned long t0;
 	int r;
 
-	if (!g_vbv && m2v_alloc())
-		exit(1);
+	if ((seq.w != g_fw || seq.h != g_fh) && m2v_alloc(fd)) {
+		p->len = 0;
+		return;				/* (reported; tried again with the next picture) */
+	}
 	if (disp_on)
 		disp_open(seq.w, seq.h, ALI_VPO_CODEC_MPEG2, seq_dar_num(), seq_dar_den());	/* (a new size in the stream: the layer follows) */
 	p->len = (unsigned int)(endpos - slices);
@@ -569,8 +585,7 @@ int m2v_play(int fd)
 
 	memset(&p, 0, sizeof(p));
 	m2v_reset();
-	g_vbv = 0;
-	g_nframes = 8;
+	g_vbv = g_nframes = g_fw = g_fh = 0;
 	prev = cur = pend_slot = -1;
 	pend_struct = 0;
 	held_anchor.slot = cur_frame.slot = -1;

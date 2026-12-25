@@ -1,12 +1,14 @@
 /*
  * ALi C3503D SoC: DVB blocks (S3505 demodulator, DMX0 + TSI + TSG + DSC, SGDMA1) and the video pool.
- * Addresses and IRQs are fixed by the SoC, not by the board.
+ * Addresses and IRQs are fixed by the SoC; the tuner and the TS input are the board's (ali_board.dvb).
  */
 #include <linux/init.h>
 #include <linux/ioport.h>
 #include <linux/kernel.h>
 #include <linux/memblock.h>
+#include <linux/platform_data/ali-dvb.h>
 #include <linux/platform_data/ali-video-pool.h>
+#include <linux/platform_device.h>
 
 #include "ali.h"
 
@@ -63,9 +65,18 @@ void __init ali_reserve_video_pool(void)
 		ALI_VIDEO_POOL_PHYS, ALI_VIDEO_POOL_SIZE >> 10);
 }
 
+static void __init ali_dvb_add(const char *name, const struct resource *res, unsigned int nres)
+{
+	WARN_ON(IS_ERR(platform_device_register_resndata(NULL, name, -1, res, nres,
+			ali_board.dvb, sizeof(*ali_board.dvb))));
+}
+
 void __init ali_dvb_devices_init(void)
 {
-	ali_add("ali-s3505", -1, ali_nim_resources, ARRAY_SIZE(ali_nim_resources));
-	ali_add("ali-dmx0", -1, ali_dmx_resources, ARRAY_SIZE(ali_dmx_resources));
+	/* the DMX hangs on the demodulator's DVB adapter: without a demodulator neither is registered */
+	if (ali_board.dvb && ali_board.dvb->demod == ALI_DEMOD_S3505) {
+		ali_dvb_add("ali-s3505", ali_nim_resources, ARRAY_SIZE(ali_nim_resources));
+		ali_dvb_add("ali-dmx0", ali_dmx_resources, ARRAY_SIZE(ali_dmx_resources));
+	}
 	ali_add("ali-sgdma", -1, ali_sgdma_resources, ARRAY_SIZE(ali_sgdma_resources));
 }

@@ -50,6 +50,9 @@ struct ali_ve_ring_space {
 };
 
 #if IS_ENABLED(CONFIG_ALI_VE)
+/* around the copies into the VBV ring: see ali-ve.c */
+bool ali_ve_ring_dma_begin(unsigned int dmx, u32 *gen);
+void ali_ve_ring_dma_end(unsigned int dmx);
 /* 0 and the current space when a consumer is attached to demux dmx (ALI_VE_IOCRING), else -ENODEV */
 int ali_ve_ring_begin(unsigned int dmx, struct ali_ve_ring_space *s);
 /*
@@ -62,6 +65,8 @@ int ali_ve_ring_commit(unsigned int dmx, const struct ali_ve_au *au, const struc
 /* data was dropped (ring full / CC error): counters in the control page, POLLERR once */
 void ali_ve_ring_drop(unsigned int dmx, u32 dropped_pes, u32 cc_errors, bool overflow);
 #else
+static inline bool ali_ve_ring_dma_begin(unsigned int dmx, u32 *gen) { return false; }
+static inline void ali_ve_ring_dma_end(unsigned int dmx) { }
 static inline int ali_ve_ring_begin(unsigned int dmx, struct ali_ve_ring_space *s) { return -ENODEV; }
 static inline int ali_ve_ring_commit(unsigned int dmx, const struct ali_ve_au *au, const struct ali_ve_sc *sc,
 				     unsigned int nsc, u32 new_wr) { return -ENODEV; }

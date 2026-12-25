@@ -11,8 +11,11 @@
 #include <unistd.h>
 #include "tsrc.h"
 #include "tsutil.h"
+#include "pages.h"
 
 #define RB_SIZE		(48u * 1024)	/* read buffer: whole records */
+#define PROBE_SZ	4096u
+#define SCAN_SZ		32768u		/* head / PCR scans */
 #define PCR_SCAN	(256u * 1024)	/* looked at from an offset for a PCR */
 #define HEAD_SCAN	(4u << 20)	/* first PCR / PTS: within this many bytes of the start */
 #define TAIL_SCAN	(1u << 20)	/* last PCR: within this many bytes of the end */
@@ -80,13 +83,13 @@ static const struct tsrc_ops ts_ops;
 struct tsrc *tsrc_ts_open(int fd)
 {
 	static const unsigned int strides[3] = { 188, 192, 204 }, skips[3] = { 0, 4, 0 };
-	uint8_t *b = malloc(4096);
+	uint8_t *b = pages_alloc(PROBE_SZ);
 	struct ts *t = NULL;
 	struct stat sb;
 	ssize_t n;
 
 	if (!b || fstat(fd, &sb) < 0 || !S_ISREG(sb.st_mode)) {
-		free(b);
+		pages_free(b, PROBE_SZ);
 		return NULL;
 	}
 	n = pread(fd, b, 4096, 0);
@@ -104,10 +107,10 @@ struct tsrc *tsrc_ts_open(int fd)
 			break;
 		}
 	}
-	free(b);
+	pages_free(b, PROBE_SZ);
 	if (!t)
 		return NULL;
-	t->rb = malloc(RB_SIZE);
+	t->rb = pages_alloc(RB_SIZE);
 	if (!t->rb) {
 		free(t);
 		return NULL;
@@ -186,7 +189,7 @@ static ssize_t ts_read(struct tsrc *s, uint8_t *buf, size_t max)
 /* the first PCR on the PID in [off, off + len), 1 and *pcr and the offset of its record in *at; reads in pieces */
 static int find_pcr(struct ts *t, off_t off, size_t len, uint64_t *pcr, off_t *at)
 {
-	uint8_t *b = malloc(32768 + 204);
+	uint8_t *b = pages_alloc(SCAN_SZ);
 	int found = 0;
 
 	if (!b)
@@ -196,7 +199,7 @@ static int find_pcr(struct ts *t, off_t off, size_t len, uint64_t *pcr, off_t *a
 		off = t->first;
 	off = t->first + (off - t->first) / t->stride * t->stride;
 	while (len && !found) {
-		size_t want = len < 32768 ? len : 32768;
+		size_t want = len < SCAN_SZ - 204 ? len : SCAN_SZ - 204;	/* + one record of any stride */
 		ssize_t r = pread(t->src.fd, b, want + t->stride, off);
 		size_t n;
 
@@ -217,7 +220,7 @@ static int find_pcr(struct ts *t, off_t off, size_t len, uint64_t *pcr, off_t *a
 		if (!want)
 			break;
 	}
-	free(b);
+	pages_free(b, SCAN_SZ);
 	return found;
 }
 
@@ -258,7 +261,7 @@ static void measure(struct ts *t)
 static void ts_programme(struct tsrc *s, uint16_t pcr_pid, uint16_t vpid, uint16_t apid)
 {
 	struct ts *t = (struct ts *)s;
-	uint8_t *b = malloc(32768 + 204);
+	uint8_t *b = pages_alloc(SCAN_SZ);
 	off_t off = t->first;
 	uint64_t pts = 0;
 	int have_pts = 0;
@@ -290,7 +293,7 @@ static void ts_programme(struct tsrc *s, uint16_t pcr_pid, uint16_t vpid, uint16
 			}
 			off += (off_t)(n * t->stride);
 		}
-		free(b);
+		pages_free(b, SCAN_SZ);
 	}
 	s->origin = have_pts ? pts : t->have_pcr ? t->pcr0 : 0;
 	measure(t);
@@ -384,7 +387,7 @@ static void ts_close(struct tsrc *s)
 	struct ts *t = (struct ts *)s;
 
 	close(s->fd);
-	free(t->rb);
+	pages_free(t->rb, RB_SIZE);
 	free(t);
 }
 

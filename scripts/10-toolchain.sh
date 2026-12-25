@@ -33,4 +33,4 @@ if [ "${KEEP_TC_BUILD:-0}" != 1 ]; then
     log "removing the toolchain build tree $src"
     rm -rf "$src"
 fi
-log "toolchain $TC: installed"
+log "toolchain $MUSL_TC: installed"

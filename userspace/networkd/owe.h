@@ -1,5 +1,5 @@
 /* owe.h - OWE (Opportunistic Wireless Encryption, AKM 00-0F-AC:18, group 19 / P-256, RFC 8110).
- * Built with OWE=1.  The DH element rides in (Re)Association Request/Response; no I/O here. */
+ * The DH element rides in (Re)Association Request/Response; no I/O here. */
 #ifndef OWE_H
 #define OWE_H
 #include <stddef.h>

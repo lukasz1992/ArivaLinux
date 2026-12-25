@@ -62,10 +62,13 @@ extern void paging_init(void);
 #define __swp_entry_to_pte(x)	((pte_t) { (x).val })
 
 /*
- * No zero page on nommu: mm/nommu.c never maps it.  Make accidental
- * uses fail loudly instead of silently handing out kernel pages.
+ * The zero page.  mm/nommu.c never maps it, but the block layer (blkdev_issue_zeroout: NTFS and ext4 zero ranges
+ * with it), direct I/O (dio_zero_block) and others use it as a source of zeroes for bios.  arch/mips/mm/init.c's
+ * setup_zero_pages() runs on nommu too (mem_init), so empty_zero_page is a real, reserved, zeroed page.
+ * (It was ({ BUG(); NULL; }): the first NTFS write that zeroes a block range panicked the box.)
  */
-#define ZERO_PAGE(vaddr)	({ BUG(); NULL; })
+extern unsigned long empty_zero_page;
+#define ZERO_PAGE(vaddr)	(virt_to_page((void *)empty_zero_page))
 
 #define update_mmu_cache(vma, address, ptep)	do { } while (0)
 

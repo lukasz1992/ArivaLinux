@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include "tsrc.h"
 #include "tsmux.h"
+#include "pages.h"
 #include "tsutil.h"
 
 #define PS_WIN		(32u * 1024)	/* the read window (also the probe block) */
@@ -78,7 +79,7 @@ struct ps {
 	uint64_t skip;		/* bytes of the next video PES to drop: a seek starts at a key picture inside a PES */
 	int aud_wait;		/* after a seek: the audio starts at its first frame (sync word) */
 
-	uint8_t win[PS_WIN];
+	uint8_t *win;		/* PS_WIN bytes of its own pages: inside the struct it would cross 32 KiB */
 };
 
 /* the output time (90 kHz, >= 0) of an unwrapped time u */
@@ -686,6 +687,7 @@ static void ps_close(struct tsrc *base)
 	struct ps *s = (struct ps *)base;
 
 	close(s->base.fd);
+	pages_free(s->win, PS_WIN);
 	free(s);
 }
 
@@ -731,6 +733,10 @@ struct tsrc *tsrc_ps_open(int fd)
 	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode))
 		return NULL;
 	s = calloc(1, sizeof *s);
+	if (s && !(s->win = pages_alloc(PS_WIN))) {
+		free(s);
+		s = NULL;
+	}
 	if (!s) {
 		tsrc_err = "out of memory";
 		return NULL;
@@ -744,6 +750,7 @@ struct tsrc *tsrc_ps_open(int fd)
 	for (p = 0; p < n && s->win[p] == 0; p++)
 		;
 	if (p < 2 || p + 1 >= n || s->win[p] != 1 || s->win[p + 1] != 0xBA) {
+		pages_free(s->win, PS_WIN);
 		free(s);
 		return NULL;
 	}
@@ -789,6 +796,7 @@ struct tsrc *tsrc_ps_open(int fd)
 	}
 	if (!have_first || (!s->vid_id && !s->aud_kind)) {
 		tsrc_err = "no MPEG video or audio in the stream";
+		pages_free(s->win, PS_WIN);
 		free(s);
 		return NULL;
 	}

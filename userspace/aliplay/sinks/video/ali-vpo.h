@@ -76,7 +76,7 @@ struct ali_vpo_config {
 
 struct ali_vpo_frame {
 	__u32 slot;			/* frame slot 0..ALI_NFRAMES-1 */
-	__u32 c_off;			/* chroma offset in the slot, 0 = luma right after the luma (ali-ve layout) */
+	__u32 c_off;			/* chroma offset in the slot, 0 = where the decoder puts it (ALI_VE_IOCFRAMES) */
 	__u32 flags;			/* ALI_VPO_* */
 	__u32 fields;			/* display time in output fields (interlaced) or frames (progressive), 0 = 1 */
 	__u64 pts;			/* opaque, for the application */

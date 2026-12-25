@@ -2,7 +2,8 @@
  * test_policy.c - host tests of networkd's WPA3 / OWE policy and event glue, with networkd.c included as is
  * (its main renamed): the AKM choice per BSS, the ranking, when SAE / OWE fall back to WPA2-PSK / open, the
  * roaming rule, the scan labels, and the OWE DH element of a long CONNECT event read by nl_event() from a
- * socket pair.  Build: make test-ext HOSTBEARSSL=<bearssl with inc/ and src/>
+ * socket pair; also the settings readers: load() (newest record of the flash sector), conf_load() (the wifiN
+ * order, MAX_AP, duplicates) and same_file().  Build: make test-ext HOSTBEARSSL=<bearssl with inc/ and src/>
  */
 #define main networkd_main
 #include "networkd.c"
@@ -154,7 +155,7 @@ static void test_connect_event(void)
 	nl.ev = sv[0];
 	send(sv[1], msg, (size_t)len, 0);
 	check("CONNECT event: response IEs longer than 300 bytes", n > 300);
-	check("CONNECT event: parsed", nl_event(&nl, &status) == NL_EV_CONNECT && status == 0);
+	check("CONNECT event: parsed", nl_event(&nl, 0, &status) == NL_EV_CONNECT && status == 0);
 	check("CONNECT event: only the OWE DH element kept", nl.owe_dh_len == OWE_IE_LEN && nl.owe_dh[2] == 32);
 	check("CONNECT event: owe_find on it gives the AP's key",
 	      !owe_find(nl.owe_dh, nl.owe_dh_len, peer) && !memcmp(peer + 1, pub + 1, 32));
@@ -162,9 +163,97 @@ static void test_connect_event(void)
 	close(sv[1]);
 }
 
+static void put_file(const char *path, const void *b, size_t n)
+{
+	FILE *f = fopen(path, "w");
+
+	if (f) {
+		fwrite(b, 1, n, f);
+		fclose(f);
+	}
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+/* a record of `size` bytes at o in the sector: markers, IP_CFG with the given address, the name */
+static void put_rec(uint8_t *sec, unsigned o, unsigned size, int complete, uint32_t ip, const char *name)
+{
+	uint8_t *d = sec + o + 4;
+
+	memset(d, 0, size);
+	put32(sec + o, REC_START);
+	d[0xFE0] = 1;
+	memcpy(d + 0xFE8, &ip, 4);
+	strcpy((char *)d + 0x10A2, name);
+	put32(d + size, complete ? REC_END : 0);
+}
+
+static void test_settings(void)
+{
+	static uint8_t sec[2 * SECTOR];
+	const char *fl = "/tmp/test_policy.flash", *cf = "/tmp/test_policy.conf";
+	struct cfg c;
+	uint32_t ip1 = 0x0100000a, ip2 = 0x0200000a, ip3 = 0x0300000a;
+	char txt[4096];
+	int i, n;
+
+	memset(sec, 0xFF, sizeof(sec));
+	put_rec(sec, SECTOR + 0, 5372, 1, ip1, "first");
+	put_rec(sec, SECTOR + 5380, 5380, 1, ip2, "second");
+	put_rec(sec, SECTOR + 5380 + 5388, 5372, 0, ip3, "torn");
+	put_file(fl, sec, sizeof(sec));
+	check("load: newest complete record, a torn one after it ignored",
+	      !load(fl, SECTOR, &c) && c.ip == ip2 && c.n == 5380 && !strcmp(c.name, "second") && c.dhcp == 0);
+	check("load: a sector without records: DHCP", !load(fl, 0, &c) && c.dhcp == 1 && !c.n_ap);
+	check("load: no such file", load("/tmp/test_policy.nofile", 0, &c) == -1);
+	memset(sec, 0xFF, sizeof(sec));
+	put_rec(sec, 0, 5356, 1, ip1, "old");
+	put_rec(sec, 5364, 5372, 1, ip3, "last");
+	put_file(fl, sec, SECTOR);
+	check("load: two records, sizes 5356 and 5372", !load(fl, 0, &c) && c.ip == ip3 && c.n == 5372 && !strcmp(c.name, "last"));
+	put_file(fl, sec, SECTOR - 1);
+	check("load: a short sector is an error", load(fl, 0, &c) == -1 || c.n == 5372);
+
+	conf_path = cf;
+	strcpy(txt, "wifi3=C \"pass word3\"\nwifi1=A\nwifi2=B passwordB\nwifi1=A2\n");
+	put_file(cf, txt, strlen(txt));
+	check("conf_load: wifiN sorted by N, a duplicate replaced",
+	      !conf_load(&c) && c.n_ap == 3 && !strcmp(c.ap[0].ssid, "A2") && !strcmp(c.ap[1].ssid, "B") &&
+	      !strcmp(c.ap[2].ssid, "C") && !strcmp(c.ap[2].key, "pass word3") && c.ap[0].enc == ENC_NONE);
+	n = 0;
+	for (i = 15; i >= 2; i--)
+		n += snprintf(txt + n, sizeof(txt) - (size_t)n, "wifi%d=N%d\n", i, i);
+	put_file(cf, txt, (size_t)n);
+	check("conf_load: more than MAX_AP: the lowest numbers kept, in order",
+	      !conf_load(&c) && c.n_ap == MAX_AP && !strcmp(c.ap[0].ssid, "N2") && !strcmp(c.ap[MAX_AP - 1].ssid, "N9"));
+	n = 0;
+	for (i = 2; i <= 15; i++)
+		n += snprintf(txt + n, sizeof(txt) - (size_t)n, "wifi%d=N%d\n", i, i);
+	put_file(cf, txt, (size_t)n);
+	check("conf_load: the same, numbers ascending", !conf_load(&c) && c.n_ap == MAX_AP && !strcmp(c.ap[0].ssid, "N2") &&
+	      !strcmp(c.ap[MAX_AP - 1].ssid, "N9"));
+	put_file(cf, "wifi99=Z\nwifi1=Y\n", 17);
+	check("conf_load: wifi99 and wifi1", !conf_load(&c) && c.n_ap == 2 && !strcmp(c.ap[0].ssid, "Y") && !strcmp(c.ap[1].ssid, "Z"));
+
+	put_file(cf, "abcdef", 6);
+	check("same_file: equal", same_file(cf, "abcdef", 6));
+	check("same_file: last byte differs", !same_file(cf, "abcdeg", 6));
+	check("same_file: file longer", !same_file(cf, "abcde", 5));
+	check("same_file: file shorter", !same_file(cf, "abcdefg", 7));
+	check("same_file: longer than the 256-byte piece",
+	      (memset(txt, 'x', 700), put_file(cf, txt, 700), same_file(cf, txt, 700) && (txt[699] = 'y', !same_file(cf, txt, 700))));
+	check("same_file: no file", !same_file("/tmp/test_policy.nofile", "", 0));
+	unlink(fl);
+	unlink(cf);
+}
+
 int main(void)
 {
 	test_policy();
+	test_settings();
 	test_connect_event();
 	printf("%d of %d checks failed\n", fails, tests);
 	return fails ? 1 : 0;

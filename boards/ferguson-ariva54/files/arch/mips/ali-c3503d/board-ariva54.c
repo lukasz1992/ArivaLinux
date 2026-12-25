@@ -12,6 +12,8 @@
 #include <linux/mtd/mtd.h>
 #include <linux/mtd/partitions.h>
 #include <linux/platform_data/ali-display.h>
+#include <linux/platform_data/ali-dvb.h>
+#include <linux/platform_data/ali-sys.h>
 #include <linux/platform_data/fd650.h>
 #include <linux/platform_device.h>
 #include <media/rc-map.h>
@@ -35,6 +37,9 @@
  * chunk's header are writable:
  *   maincode  0x130000..0x57ffff  its own header + data (update), stops below the erase block holding the
  *                                 osd_string header (0x58d400);
+ * maincode/osd_string below are the smallest vendor layout (V1.3B1); ali-sflash moves both to the maincode header's
+ * span at boot (the box: osd_string at 0x59c200, maincode up to 0x58ffff) and adds "rootfs" (squashfs) and
+ * "rootfs_data" (jffs2) inside maincode (docs/rootfs-layout.md);
  *   userdb    0x700000..0x7fffff  channel DB + settings (tmp_info), header at 0x6fff80 kept.
  */
 static const struct mtd_partition ariva54_flash_parts[] = {
@@ -109,8 +114,35 @@ static const struct ali_hdmi_platform_data ariva54_hdmi = {
 	.mode = "auto",
 };
 
+/*
+ * Satellite front end: the SoC's own S3505 demodulator with an M3031 tuner on SCB1 (needs the pin functions below).
+ * The stream arrives on TSI input 0, the SDK's TSI_SPI_QPSK (found on the box: input 4 carries nothing).
+ */
+static const struct ali_dvb_platform_data ariva54_dvb = {
+	.demod		= ALI_DEMOD_S3505,
+	.tuner		= ALI_TUNER_M3031,
+	.tuner_bus	= 1,
+	.tuner_addr	= 0x20,
+	.ts_input	= 0,
+	.ts_attr	= 0x83,
+};
+
+/*
+ * Pin functions: the A54 firmware's own table (38 entries at 0x80984C30 of V1.3B1), as the bits it touches and their
+ * values.  The boot loader leaves 0x001B700C / 0: the tuner's I2C (SCB1) is then not on its pins, SDA reads low, and
+ * every address seems to answer with zeros.
+ */
+#define ARIVA54_PINMUX0		0x488
+#define ARIVA54_PINMUX0_MASK	0xB37BB812
+#define ARIVA54_PINMUX0_VAL	0x002B3012
+#define ARIVA54_PINMUX1		0x48C
+#define ARIVA54_PINMUX1_MASK	0x001FFFFF
+#define ARIVA54_PINMUX1_VAL	0x00000088
+
 static void ariva54_init(void)
 {
+	ali_sys_modify(ARIVA54_PINMUX0, 32, ARIVA54_PINMUX0_MASK, ARIVA54_PINMUX0_VAL);
+	ali_sys_modify(ARIVA54_PINMUX1, 32, ARIVA54_PINMUX1_MASK, ARIVA54_PINMUX1_VAL);
 	WARN_ON(IS_ERR(platform_device_register_data(NULL, "i2c-gpio", ARIVA54_PANEL_I2C_BUS,
 			&ariva54_panel_i2c, sizeof(ariva54_panel_i2c))));
 	WARN_ON(IS_ERR(platform_device_register_data(NULL, "fd650", -1,
@@ -124,5 +156,6 @@ const struct ali_board ali_board = {
 	.nr_flash_parts	= ARRAY_SIZE(ariva54_flash_parts),
 	.ir_map		= RC_MAP_FERGUSON_RCU540,
 	.hdmi		= &ariva54_hdmi,
+	.dvb		= &ariva54_dvb,
 	.init		= ariva54_init,
 };

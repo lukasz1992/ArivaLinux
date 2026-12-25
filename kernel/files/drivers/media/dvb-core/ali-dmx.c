@@ -2,7 +2,7 @@
  * ALi C3503D DMX0: TS ring, 48 hardware PID filters, PCR capture and the
  * standard DVB demux/dvr devices (/dev/dvb/adapter0/demux0, dvr0).
  *
- * Live TS: demod -> TSI input 4 -> TS_A -> DMX0. Playback: writing to dvr0
+ * Live TS: demod -> TSI input (board description) -> TS_A -> DMX0. Playback: writing to dvr0
  * (opened O_WRONLY) feeds the TS generator (TSG), which TSI then routes to
  * DMX0 instead of the demod, so recorded streams pass the same hardware
  * filters. The ring lives in the boot-time reserved video pool.
@@ -45,7 +45,7 @@
 #define TS_PACKET	188U
 #define RING_SIZE	(PACKETS * TS_PACKET)
 #define NFILTERS	48		/* hardware PID filters */
-#define NFEEDS		24		/* simultaneous feeds: each one carries a 4.3 KB section buffer */
+#define NFEEDS		48		/* simultaneous feeds (one demux0 open each), as many as the HW filters; 4.3 KB each */
 #define POLL		20000
 /* packets per dvb_demux call: dvb_dmx_swfilter_packets runs with interrupts off for the whole batch, and a long
  * window delays the TSG done interrupt (a gap in file playback) and can overrun the UART receive FIFO */
@@ -84,13 +84,11 @@
 #define DMX_PCR_ST	0x354		/* W1C */
 
 /* TSI routing */
-#define TSI_ATTR_TSG	0x02		/* input attribute: on, SYNC/VALID active high */
-#define TSI_ATTR_SSI	0x04
-#define TSI_TS_A	0x08		/* low nibble: source of TS_A (2 = TSG, 4 = demod) */
+#define TSI_ATTR(input)	(input)		/* input attribute: 0x83 = on, SYNC/VALID active high */
+#define TSI_TS_A	0x08		/* low nibble: source of TS_A (an input number) */
 #define TSI_TS_B	0x09
 #define TSI_DMX_SEL	0x0B		/* bit 0: DMX0 <- TS_B */
 #define TSI_SRC_TSG	2
-#define TSI_SRC_DEMOD	4
 
 /* TS generator, phys 0x18026000 */
 #define TSG_ADDR	0x00		/* u32: phys & 0x3FFFFFF0 | 1 (ready) */
@@ -200,6 +198,7 @@ struct vfeed {
 	bool cc_valid, in_au;
 	bool sc_full;			/* the start-code ring overflowed during this AU: its list is incomplete */
 	u8 cc;
+	u32 gen;			/* the ring in_au belongs to (ali_ve_ring_dma_begin) */
 	u32 size;			/* VBV ring size, from ali_ve_ring_begin */
 	phys_addr_t vbv_phys;
 	u32 start, pos;			/* AU being received: [start, pos), pos <= size - VF_GUARD */
@@ -234,7 +233,8 @@ struct ali_dmx {
 	unsigned int rd;
 	unsigned int wr_seen;	/* DMX_HW_WR at the last look, and when it last moved (hw_done) */
 	unsigned long wr_moved;
-	int ts_src;		/* TSI_SRC_* feeding DMX0 */
+	int ts_src;		/* TSI input feeding DMX0: demod_src or TSI_SRC_TSG */
+	int demod_src;		/* TSI input of the demodulator */
 	bool drop_null;		/* BYPASS and nobody asked for PID 0x1FFF: the pump drops null packets in playback */
 	/* set by the interrupt, handled by the thread */
 	unsigned long events;
@@ -744,9 +744,18 @@ static void vfeed_packets(struct ali_dmx *d, const u8 *pkt, phys_addr_t phys, un
 {
 	struct vfeed *v = &d->vf;
 	unsigned int i;
+	u32 gen;
 
 	if (!v->feed)
 		return;
+	if (!ali_ve_ring_dma_begin(0, &gen)) {	/* no decoder: the VBV is not ours to write */
+		v->in_au = v->cc_valid = false;
+		return;
+	}
+	if (gen != v->gen) {
+		v->gen = gen;
+		v->in_au = v->cc_valid = false;
+	}
 	for (i = 0; i < n; i++, pkt += TS_PACKET, phys += TS_PACKET)
 		if (pkt[0] == 0x47 && (((pkt[1] & 0x1F) << 8) | pkt[2]) == v->pid)
 			vfeed_packet(v, pkt, phys);
@@ -755,6 +764,9 @@ static void vfeed_packets(struct ali_dmx *d, const u8 *pkt, phys_addr_t phys, un
 		vfeed_drop(v, false);
 	else if (v->in_au)
 		vfeed_pop_sc(v);
+	/* the decoder may give the VBV back as soon as this ends: no copy may be left, also after a timeout above */
+	ali_sgdma_drain(v->ch);
+	ali_ve_ring_dma_end(0);
 }
 
 /* --- feeds ------------------------------------------------------------------ */
@@ -1585,7 +1597,7 @@ static int ali_dmx_disconnect_frontend(struct dmx_demux *demux)
 		 */
 		for (i = 0; i < 50 && hw_wr(d) != READ_ONCE(d->rd); i++)
 			ali_msleep_idle(2);
-		route_ts_a(d, TSI_SRC_DEMOD);
+		route_ts_a(d, d->demod_src);
 	}
 	mutex_lock(&d->demux.mutex);
 	demux->frontend = NULL;
@@ -1664,18 +1676,24 @@ static void dmx_quiesce(struct ali_dmx *d)
 
 static int dmx_probe(struct platform_device *pdev, struct dvb_adapter *adap)
 {
+	const struct ali_dvb_platform_data *pd = dev_get_platdata(&pdev->dev);
 	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	struct ali_dmx *d;
 	int ret;
 
 	BUILD_BUG_ON(RING_SIZE > ALI_TS_RING_SIZE);
+	if (!pd || pd->ts_input >= TSI_TS_A || pd->ts_input == TSI_SRC_TSG) {
+		dev_err(&pdev->dev, "no usable TS input in the board description\n");
+		return -EINVAL;
+	}
 	d = devm_kzalloc(&pdev->dev, sizeof(*d), GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
 	d->adapter = adap;
 	d->dev = &pdev->dev;
 	d->pcr_flt = -1;
-	d->ts_src = TSI_SRC_DEMOD;
+	d->demod_src = pd->ts_input;
+	d->ts_src = d->demod_src;
 	mutex_init(&d->lock);
 	spin_lock_init(&d->pcr_lock);
 	platform_set_drvdata(pdev, d);
@@ -1693,13 +1711,13 @@ static int dmx_probe(struct platform_device *pdev, struct dvb_adapter *adap)
 	memset(d->ring, 0, RING_SIZE);
 	dma_cache_wback_inv((unsigned long)d->ring, RING_SIZE);
 
-	/* TSI: demod (input 4) and TSG (input 2) inputs on; TS_A -> DMX0 */
-	writeb(0x83, d->tsi + TSI_ATTR_TSG);
-	writeb(0x4B, d->tsi + TSI_ATTR_SSI);
-	writeb(TSI_SRC_DEMOD, d->tsi + TSI_TS_A);
+	/* TSI: demod and TSG inputs on; TS_A -> DMX0 */
+	writeb(pd->ts_attr, d->tsi + TSI_ATTR(d->demod_src));
+	writeb(0x83, d->tsi + TSI_ATTR(TSI_SRC_TSG));
+	writeb(d->demod_src, d->tsi + TSI_TS_A);
 	writeb(0x00, d->tsi + TSI_DMX_SEL);
 	dmx_hw_init(d);
-	writeb(TSI_SRC_DEMOD, d->tsi + TSI_TS_B);
+	writeb(d->demod_src, d->tsi + TSI_TS_B);
 
 	ret = tsg_probe(pdev, d);
 	if (ret) {

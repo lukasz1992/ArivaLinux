@@ -1,13 +1,15 @@
 /* modalias: load the kernel modules that match device aliases, without a shell or busybox modprobe.
  *
  *   modalias                  kernel uevent helper (/proc/sys/kernel/hotplug): the alias comes in $MODALIAS
- *   modalias ALIAS...         the same for each ALIAS (S05modules: the devices that were there before the helper)
- *   modalias -f               only free the .ko files of the loaded modules (see below)
+ *   modalias ALIAS...         the same for each ALIAS (initd: the devices that were there before the helper)
+ *   modalias -p NAME [PARAM...]  load module NAME with its parameters (e.g. start10=/sbin/modalias -p NAME PARAM... in initd.conf)
+ *   modalias -q -- NAME       as the kernel's modprobe (/proc/sys/kernel/modprobe): request_module(), e.g. "fs-ntfs"
+ *                             at mount -t ntfs; options are ignored, NAME is an alias or a module name; exit 0 = loaded
  *
  * An alias is matched (glob: * ? [...]) against the "alias PATTERN MODULE" lines of /lib/modules/<release>/modules.alias;
  * the module and its dependencies (modules.dep, dependencies first) go in with finit_module().  Modules that are already
- * loaded are skipped.  FREE_LOADED=1 in /etc/modules.conf: afterwards the .ko files of every loaded module are deleted
- * (the initramfs lives in RAM; the module cannot be loaded again, rmmod still works).
+ * loaded are skipped.  A NAME with a '/' is a .ko file (no dependencies); a NAME missing from modules.dep is looked for
+ * as extra/NAME.ko (a module added to the overlay later, e.g. wireguard).  The modules live in the squashfs (no RAM while not loaded).
  * Messages go to /dev/kmsg (the helper has no stdout).  No stdio, printf or malloc: the whole program stays a few KB.
  */
 #include <fcntl.h>
@@ -146,7 +148,7 @@ static const char *dep_line(const char *name, const char **colon)
 	return NULL;
 }
 
-static int load(const char *name, int depth)
+static int load(const char *name, int depth, const char *params)
 {
 	const char *l, *c, *p, *nl;
 	char path[256], fn[384];
@@ -156,8 +158,17 @@ static int load(const char *name, int depth)
 
 	if (loaded(name))
 		return 0;
-	if (depth > MAX_DEPTH || !(l = dep_line(name, &c)))
+	if (depth > MAX_DEPTH)
 		return -1;
+	if (!(l = dep_line(name, &c))) {		/* not in modules.dep: extra/NAME.ko, without dependencies */
+		if (depth || strlen(name) > 60)
+			return -1;
+		cat3(path, sizeof(path), "extra/", name, ".ko");
+		if (access(cat3(fn, sizeof(fn), dir, "/", path), F_OK))
+			return -1;			/* no such module: quiet (request_module asks for many) */
+		n = 0;
+		goto insert;
+	}
 	nl = strchr(c, '\n');
 	if (!nl)
 		nl = c + strlen(c);
@@ -178,14 +189,15 @@ static int load(const char *name, int depth)
 		char dn[64];
 
 		modname(dv[n], dl[n], dn, sizeof(dn));
-		if (load(dn, depth + 1))
+		if (load(dn, depth + 1, ""))
 			return -1;
 	}
-	if ((fd = open(cat3(fn, sizeof(fn), dir, "/", path), O_RDONLY | O_CLOEXEC)) < 0) {
-		say("cannot open ", fn, NULL);
+insert:
+	if ((fd = open(path[0] == '/' ? path : cat3(fn, sizeof(fn), dir, "/", path), O_RDONLY | O_CLOEXEC)) < 0) {
+		say("cannot open ", path[0] == '/' ? path : fn, NULL);
 		return -1;
 	}
-	r = (int)syscall(SYS_finit_module, fd, "", 0);
+	r = (int)syscall(SYS_finit_module, fd, params, 0);
 	close(fd);
 	if (r && !loaded(name)) {
 		say("cannot load ", name, NULL);
@@ -194,8 +206,8 @@ static int load(const char *name, int depth)
 	return 0;
 }
 
-/* go over modules.alias in pieces (it can be bigger than a buffer) */
-static void alias(const char *a)
+/* go over modules.alias in pieces (it can be bigger than a buffer); the number of modules that matched */
+static int alias(const char *a)
 {
 	static char buf[8192];
 	char fn[160], done[8][64];
@@ -204,7 +216,7 @@ static void alias(const char *a)
 	ssize_t r;
 
 	if ((fd = open(cat3(fn, sizeof(fn), dir, "/modules.alias", ""), O_RDONLY | O_CLOEXEC)) < 0)
-		return;
+		return 0;
 	while ((r = read(fd, buf + have, sizeof(buf) - 1 - have)) > 0 || have) {
 		char *l = buf, *nl;
 
@@ -228,7 +240,7 @@ static void alias(const char *a)
 					if (i == nd && glob(pat, a)) {
 						if (nd < 8)
 							strcpy(done[nd++], mod);
-						if (!loaded(mod) && !load(mod, 0))
+						if (!loaded(mod) && !load(mod, 0, ""))
 							say(mod, " loaded for ", a);
 					}
 				}
@@ -245,42 +257,7 @@ static void alias(const char *a)
 			break;
 	}
 	close(fd);
-}
-
-static int free_wanted(void)
-{
-	static char c[1024];
-	char *p;
-
-	if (readfile("/etc/modules.conf", c, sizeof(c)) < 0)
-		return 0;
-	for (p = c; (p = strstr(p, "FREE_LOADED=")); p += 12)
-		if (p == c || p[-1] == '\n')
-			return p[12] == '1';
-	return 0;
-}
-
-/* FREE_LOADED: delete the .ko file of every loaded module */
-static void free_loaded(void)
-{
-	char nm[64], path[256], fn[384];
-
-	if (!free_wanted())
-		return;
-	for (const char *l = dep; *l; ) {
-		const char *c = strchr(l, ':'), *nl = strchr(l, '\n');
-
-		if (!nl)
-			nl = l + strlen(l);
-		if (c && c < nl && (size_t)(c - l) < sizeof(path)) {
-			memcpy(path, l, (size_t)(c - l));
-			path[c - l] = 0;
-			modname(path, strlen(path), nm, sizeof(nm));
-			if (loaded(nm))
-				unlink(cat3(fn, sizeof(fn), dir, "/", path));
-		}
-		l = *nl ? nl + 1 : nl;
-	}
+	return nd;
 }
 
 int main(int argc, char **argv)
@@ -294,17 +271,65 @@ int main(int argc, char **argv)
 	cat3(dir, sizeof(dir), "/lib/modules/", u.release, "");
 	if (readfile(cat3(fn, sizeof(fn), dir, "/modules.dep", ""), dep, sizeof(dep)) < 0)
 		dep[0] = 0;
-	if (argc > 1 && !strcmp(argv[1], "-f")) {
-		free_loaded();
-		return 0;
-	}
 	if (act) {				/* uevent helper: argv[1] is the subsystem; only "add" events carry work */
 		if (strcmp(act, "add") || !env)
 			return 0;
 		alias(env);
-	} else
-		for (int i = 1; i < argc; i++)
-			alias(argv[i]);
-	free_loaded();
-	return 0;
+		return 0;
+	}
+	int bad = 0;
+
+	if (argc > 2 && !strcmp(argv[1], "-p")) {	/* -p NAME [PARAM...]: a module with its parameters */
+		char nm[64], pr[512] = "";
+
+		for (int i = 3; i < argc; i++) {
+			if (strlen(pr) + strlen(argv[i]) + 2 > sizeof(pr))
+				break;
+			if (pr[0])
+				strcat(pr, " ");
+			strcat(pr, argv[i]);
+		}
+		if (strchr(argv[2], '/')) {		/* a .ko file */
+			char path[256];
+
+			modname(argv[2], strlen(argv[2]), nm, sizeof(nm));
+			if (loaded(nm))
+				return 0;
+			cat3(path, sizeof(path), argv[2], "", "");
+			int fd = open(path, O_RDONLY | O_CLOEXEC), r;
+
+			if (fd < 0) {
+				say("cannot open ", path, NULL);
+				return 1;
+			}
+			r = (int)syscall(SYS_finit_module, fd, pr, 0);
+			close(fd);
+			if (r && !loaded(nm)) {
+				say("cannot load ", path, NULL);
+				return 1;
+			}
+		} else {
+			modname(argv[2], strlen(argv[2]), nm, sizeof(nm));
+			if (load(nm, 0, pr)) {
+				say("cannot load ", nm, NULL);
+				return 1;
+			}
+		}
+		say(nm, " loaded", "");
+		return 0;
+	}
+	for (int i = 1; i < argc; i++) {
+		char nm[64];
+
+		if (argv[i][0] == '-')		/* modprobe options of request_module: -q, -- */
+			continue;
+		if (alias(argv[i]))
+			continue;
+		modname(argv[i], strlen(argv[i]), nm, sizeof(nm));	/* not an alias: a module name ("-" = "_") */
+		if (load(nm, 0, ""))
+			bad = 1;
+		else
+			say(nm, " loaded", "");
+	}
+	return bad;
 }

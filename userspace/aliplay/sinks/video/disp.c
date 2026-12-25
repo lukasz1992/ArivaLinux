@@ -35,14 +35,8 @@ int disp_set_clock(int64_t stc, int hold)
 }
 
 static unsigned int cfg_w, cfg_h, cfg_codec, cfg_dar;
+static int blanked;		/* after disp_blank(): the next disp_open enables the layer again */
 static int clock_fresh;		/* after disp_restart(): the next disp_open starts the clock again */	/* what the layer was configured for */
-
-/* Where the chroma of a slot is.  ali-ve's MPEG-2 slot table puts it after the luma of the allocation (1920 x 1088:
- * ALI_VE_IOCALLOC, aligned to 32 x 16), whatever the picture size; the H.264 frame stores (avc.c) put it after the luma
- * of the picture, which is the VPO default (c_off 0).  With the default for an MPEG-2 picture smaller than 1920 x 1088
- * the VPO read the zeroed memory after the picture's luma as chroma: Cb = Cr = 0, an all-green picture. */
-#define M2V_CHROMA_OFF	(1920u * 1088u)
-static uint32_t chroma_off;
 
 /* the nearest of the layer's display aspects (ALI_VPO_DAR_*) to num:den, 0 = unknown */
 static unsigned int dar_code(unsigned int num, unsigned int den)
@@ -75,7 +69,7 @@ int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsig
 		return 0;
 	if (vpo < 0)
 		vpo = open("/dev/alivpo", O_RDWR | O_NONBLOCK);
-	else
+	else if (!blanked)
 		on = 0;			/* open and enabled: only the geometry changes (a new SPS / sequence) */
 	if (vpo < 0) {
 		perror("/dev/alivpo");
@@ -86,7 +80,6 @@ int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsig
 	cfg_h = height;
 	cfg_codec = codec;
 	cfg_dar = dar;
-	chroma_off = codec == ALI_VPO_CODEC_MPEG2 ? M2V_CHROMA_OFF : 0;
 	memset(&c, 0, sizeof(c));
 	c.width = (uint16_t)width;
 	c.height = (uint16_t)height;
@@ -105,7 +98,7 @@ int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsig
 		printf("disp: now %ux%u\n", width, height);
 		return 0;
 	}
-	clock_fresh = 0;
+	clock_fresh = blanked = 0;
 	if (disp_sync) {
 		struct ali_vpo_clock k = { ALI_VPO_CLOCK_FREE, 0, 0, 0 };
 
@@ -258,7 +251,6 @@ void disp_show(unsigned int slot, unsigned int flags, unsigned int fields, int h
 	}
 	memset(&f, 0, sizeof(f));
 	f.slot = slot;
-	f.c_off = chroma_off;
 	f.flags = flags | (disp_sync ? ALI_VPO_SYNC : 0);
 	f.fields = fields;
 	f.pts = pts;
@@ -338,7 +330,7 @@ void disp_close(void)
 	if (vpo >= 0)
 		close(vpo);		/* the driver disables the layer, stops its clock and lets go of the slots */
 	vpo = -1;
-	clock_fresh = 0;
+	clock_fresh = blanked = 0;
 	disp_forget();
 }
 
@@ -356,6 +348,24 @@ void disp_restart(void)
 	disp_held = vpo >= 0 ? held : 0;
 	clock_fresh = vpo >= 0;
 	disp_reap(0);
+}
+
+void disp_blank(void)
+{
+	unsigned int off = 0;
+
+	if (vpo < 0)
+		return;
+	if (ioctl(vpo, ALI_VPO_IOCENABLE, &off) < 0) {
+		perror("VPO DISABLE");
+		return;
+	}
+	disp_reap(0);
+	disp_held = 0;
+	if (disp_clock_held)
+		have_first = 0;		/* the driver forgot the hold (a pause): the next picture holds the clock again */
+	cfg_w = 0;			/* (disp_open: not "nothing changed") */
+	blanked = 1;
 }
 
 void disp_drain(void)

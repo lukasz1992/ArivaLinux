@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ALiLinux SDK <sdk@localhost>
+Date: Tue, 22 Dec 2026 22:00:00 +0100
+Subject: [PATCH] block-ali-blkcache
+
+block: hooks of the block cache in the free part of the video pool (arch/mips/ali-c3503d/blkcache.c)
+
+generic_make_request: reads may be answered from the cache, writes invalidate.  kill_bdev, invalidate_bdev and
+del_gendisk drop the copies together with the page cache.  bio_chain_endio: a part of a split bio that succeeds after
+another one failed no longer clears the error (the data would be taken for good, and cached).
+---
+--- a/block/blk-core.c
++++ b/block/blk-core.c
+@@ -16,6 +16,7 @@
+ #include <linux/backing-dev.h>
+ #include <linux/bio.h>
+ #include <linux/blkdev.h>
++#include <linux/platform_data/ali-blkcache.h>
+ #include <linux/blk-mq.h>
+ #include <linux/highmem.h>
+ #include <linux/mm.h>
+@@ -2034,6 +2035,10 @@
+ 	if (!generic_make_request_checks(bio))
+ 		goto out;
+ 
++	/* a read answered from the free part of the video pool; writes drop what they overwrite there */
++	if (ali_blkcache_submit(bio))
++		goto out;
++
+ 	/*
+ 	 * We only want one ->make_request_fn to be active at a time, else
+ 	 * stack usage with stacked devices could be a problem.  So use
+--- a/block/genhd.c
++++ b/block/genhd.c
+@@ -8,6 +8,7 @@
+ #include <linux/kdev_t.h>
+ #include <linux/kernel.h>
+ #include <linux/blkdev.h>
++#include <linux/platform_data/ali-blkcache.h>
+ #include <linux/backing-dev.h>
+ #include <linux/init.h>
+ #include <linux/spinlock.h>
+@@ -657,6 +658,7 @@
+ 	invalidate_partition(disk, 0);
+ 	set_capacity(disk, 0);
+ 	disk->flags &= ~GENHD_FL_UP;
++	ali_blkcache_drop_disk(disk);
+ 
+ 	sysfs_remove_link(&disk_to_dev(disk)->kobj, "bdi");
+ 	blk_unregister_queue(disk);
+--- a/block/bio.c
++++ b/block/bio.c
+@@ -300,7 +300,8 @@
+ {
+ 	struct bio *parent = bio->bi_private;
+ 
+-	parent->bi_error = bio->bi_error;
++	if (!parent->bi_error)
++		parent->bi_error = bio->bi_error;
+ 	bio_endio(parent);
+ 	bio_put(bio);
+ }
+@@ -1781,7 +1782,8 @@
+ 		 */
+ 		if (bio->bi_end_io == bio_chain_endio) {
+ 			struct bio *parent = bio->bi_private;
+-			parent->bi_error = bio->bi_error;
++			if (!parent->bi_error)		/* a later part that worked must not hide an error */
++				parent->bi_error = bio->bi_error;
+ 			bio_put(bio);
+ 			bio = parent;
+ 		} else {
+--- a/fs/block_dev.c
++++ b/fs/block_dev.c
+@@ -14,6 +14,7 @@
+ #include <linux/device_cgroup.h>
+ #include <linux/highmem.h>
+ #include <linux/blkdev.h>
++#include <linux/platform_data/ali-blkcache.h>
+ #include <linux/backing-dev.h>
+ #include <linux/module.h>
+ #include <linux/blkpg.h>
+@@ -75,6 +76,7 @@
+ {
+ 	struct address_space *mapping = bdev->bd_inode->i_mapping;
+ 
++	ali_blkcache_drop_bdev(bdev);
+ 	if (mapping->nrpages == 0 && mapping->nrshadows == 0)
+ 		return;
+ 
+@@ -97,6 +99,7 @@
+ 	 * But, for the strange corners, lets be cautious
+ 	 */
+ 	cleancache_invalidate_inode(mapping);
++	ali_blkcache_drop_bdev(bdev);
+ }
+ EXPORT_SYMBOL(invalidate_bdev);
+ 

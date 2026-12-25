@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ALiLinux SDK <sdk@localhost>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH] net-udp-tunnel-prompt
+
+NET_UDP_TUNNEL has no prompt in 4.4: only in-tree users (VXLAN, FOU, L2TP, TIPC) select it.  The
+out-of-tree WireGuard module (extras/wireguard) needs it built in, so give it a prompt and set it in
+configs/kernel.frag.
+---
+diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig
+index d1c469e..0fb24ee 100644
+--- a/net/ipv4/Kconfig
++++ b/net/ipv4/Kconfig
+@@ -310,7 +310,7 @@ config NET_IPVTI
+ 	  on top.
+ 
+ config NET_UDP_TUNNEL
+-	tristate
++	tristate "UDP tunnel sockets (out-of-tree WireGuard)"
+ 	select NET_IP_TUNNEL
+ 	default n
+ 

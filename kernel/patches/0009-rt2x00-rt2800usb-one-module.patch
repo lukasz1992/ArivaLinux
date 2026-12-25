@@ -1,0 +1,205 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] rt2x00: RT2800USB_ONE_MODULE - rt2800usb.ko with rt2x00lib, rt2x00usb and rt2800lib linked in
+
+One module instead of four (rt2x00lib, rt2x00usb, rt2800lib, rt2800usb), without their EXPORT_SYMBOLs.  The only
+rt2x00 driver of this box is rt2800usb; every module costs its own ELF overhead, symbol and relocation tables and a
+separate contiguous allocation on a no-MMU kernel.  Not selectable with another rt2x00 driver.
+
+Only rt2800usb is built, so what it cannot reach is left out: the interface helpers rt2x00_is_pci/pcie/soc/usb are
+constants (the PCI, PCIe and SoC branches of rt2800lib and rt2x00lib are not compiled) and the seven functions that
+only the other buses or drivers call are under #ifndef RT2X00_ONE_MODULE.  Checked with -ffunction-sections: no
+section of the module is unreachable from init_module and the USB driver table.
+---
+diff --git a/drivers/net/wireless/rt2x00/Kconfig b/drivers/net/wireless/rt2x00/Kconfig
+index de62f5d..c0ac35e 100644
+--- a/drivers/net/wireless/rt2x00/Kconfig
++++ b/drivers/net/wireless/rt2x00/Kconfig
+@@ -150,6 +150,15 @@ config RT2800USB
+ 
+ if RT2800USB
+ 
++config RT2800USB_ONE_MODULE
++	bool "rt2800usb - one module (rt2x00lib, rt2x00usb and rt2800lib linked in)"
++	depends on RT2X00 = m && !RT2400PCI && !RT2500PCI && !RT61PCI && !RT2800PCI && !RT2500USB && !RT73USB && !RT2800SOC
++	default n
++	---help---
++	  Builds rt2800usb.ko as a single module: no rt2x00lib.ko, rt2x00usb.ko and rt2800lib.ko, and none of
++	  their exported symbols.  Saves the per-module overhead and a few KB; useful where only this driver is built
++	  (a box with little memory).  Cannot be combined with another rt2x00 driver.
++
+ config RT2800USB_RT33XX
+ 	bool "rt2800usb - Include support for rt33xx devices"
+ 	default y
+diff --git a/drivers/net/wireless/rt2x00/Makefile b/drivers/net/wireless/rt2x00/Makefile
+index 24a6601..58c826c 100644
+--- a/drivers/net/wireless/rt2x00/Makefile
++++ b/drivers/net/wireless/rt2x00/Makefile
+@@ -8,6 +8,14 @@ rt2x00lib-$(CONFIG_RT2X00_LIB_CRYPTO)	+= rt2x00crypto.o
+ rt2x00lib-$(CONFIG_RT2X00_LIB_FIRMWARE)	+= rt2x00firmware.o
+ rt2x00lib-$(CONFIG_RT2X00_LIB_LEDS)	+= rt2x00leds.o
+ 
++ifeq ($(CONFIG_RT2800USB_ONE_MODULE),y)
++# One module for the USB RT28xx family: rt2x00lib, rt2x00usb and rt2800lib are linked into rt2800usb.ko (no other
++# rt2x00 driver is built then, Kconfig).  rt2800usb_drv.c includes rt2800usb.c: the module cannot be named after one
++# of its own objects.  RT2X00_ONE_MODULE (rt2x00.h) drops the EXPORT_SYMBOLs of the three libraries.
++ccflags-y				+= -DRT2X00_ONE_MODULE
++rt2800usb-y				+= rt2800usb_drv.o rt2800lib.o rt2x00usb.o $(rt2x00lib-y)
++obj-$(CONFIG_RT2800USB)			+= rt2800usb.o
++else
+ obj-$(CONFIG_RT2X00_LIB)		+= rt2x00lib.o
+ obj-$(CONFIG_RT2X00_LIB_MMIO)		+= rt2x00mmio.o
+ obj-$(CONFIG_RT2X00_LIB_PCI)		+= rt2x00pci.o
+@@ -23,3 +31,4 @@ obj-$(CONFIG_RT2500USB)			+= rt2500usb.o
+ obj-$(CONFIG_RT73USB)			+= rt73usb.o
+ obj-$(CONFIG_RT2800USB)			+= rt2800usb.o
+ obj-$(CONFIG_RT2800SOC)			+= rt2800soc.o
++endif
+diff --git a/drivers/net/wireless/rt2x00/rt2800usb_drv.c b/drivers/net/wireless/rt2x00/rt2800usb_drv.c
+new file mode 100644
+index 0000000..6a48ec2
+--- /dev/null
++++ b/drivers/net/wireless/rt2x00/rt2800usb_drv.c
+@@ -0,0 +1,2 @@
++/* The module rt2800usb (RT2800USB_ONE_MODULE) is built from rt2800usb.c and the libraries: see the Makefile. */
++#include "rt2800usb.c"
+diff --git a/drivers/net/wireless/rt2x00/rt2x00.h b/drivers/net/wireless/rt2x00/rt2x00.h
+index 3282ddb..72a0e71 100644
+--- a/drivers/net/wireless/rt2x00/rt2x00.h
++++ b/drivers/net/wireless/rt2x00/rt2x00.h
+@@ -41,6 +41,15 @@
+ 
+ #include <net/mac80211.h>
+ 
++#ifdef RT2X00_ONE_MODULE
++/* rt2x00lib, rt2x00usb and rt2800lib are part of rt2800usb.ko (Makefile): nobody else needs their symbols */
++#include <linux/export.h>
++#undef EXPORT_SYMBOL
++#undef EXPORT_SYMBOL_GPL
++#define EXPORT_SYMBOL(sym)
++#define EXPORT_SYMBOL_GPL(sym)
++#endif
++
+ #include "rt2x00debug.h"
+ #include "rt2x00dump.h"
+ #include "rt2x00leds.h"
+@@ -1152,6 +1161,13 @@ static inline bool rt2x00_intf(struct rt2x00_dev *rt2x00dev,
+ 	return (rt2x00dev->chip.intf == intf);
+ }
+ 
++#ifdef RT2X00_ONE_MODULE
++/* the only bus of this module is USB: the PCI/PCIe/SoC branches are compiled out */
++static inline bool rt2x00_is_pci(struct rt2x00_dev *rt2x00dev) { return false; }
++static inline bool rt2x00_is_pcie(struct rt2x00_dev *rt2x00dev) { return false; }
++static inline bool rt2x00_is_usb(struct rt2x00_dev *rt2x00dev) { return true; }
++static inline bool rt2x00_is_soc(struct rt2x00_dev *rt2x00dev) { return false; }
++#else
+ static inline bool rt2x00_is_pci(struct rt2x00_dev *rt2x00dev)
+ {
+ 	return rt2x00_intf(rt2x00dev, RT2X00_CHIP_INTF_PCI) ||
+@@ -1172,6 +1188,7 @@ static inline bool rt2x00_is_soc(struct rt2x00_dev *rt2x00dev)
+ {
+ 	return rt2x00_intf(rt2x00dev, RT2X00_CHIP_INTF_SOC);
+ }
++#endif
+ 
+ /* Helpers for capability flags */
+ 
+diff --git a/drivers/net/wireless/rt2x00/rt2x00dev.c b/drivers/net/wireless/rt2x00/rt2x00dev.c
+index 603bc4a..2c58f37 100644
+--- a/drivers/net/wireless/rt2x00/rt2x00dev.c
++++ b/drivers/net/wireless/rt2x00/rt2x00dev.c
+@@ -179,6 +179,7 @@ static void rt2x00lib_autowakeup(struct work_struct *work)
+ /*
+  * Interrupt context handlers.
+  */
++#ifndef RT2X00_ONE_MODULE	/* not used by rt2800usb: left out of the one module */
+ static void rt2x00lib_bc_buffer_iter(void *data, u8 *mac,
+ 				     struct ieee80211_vif *vif)
+ {
+@@ -201,7 +202,9 @@ static void rt2x00lib_bc_buffer_iter(void *data, u8 *mac,
+ 		skb = ieee80211_get_buffered_bc(rt2x00dev->hw, vif);
+ 	}
+ }
++#endif /* RT2X00_ONE_MODULE */
+ 
++#ifndef RT2X00_ONE_MODULE	/* not used by rt2800usb: left out of the one module */
+ static void rt2x00lib_beaconupdate_iter(void *data, u8 *mac,
+ 					struct ieee80211_vif *vif)
+ {
+@@ -221,7 +224,9 @@ static void rt2x00lib_beaconupdate_iter(void *data, u8 *mac,
+ 	WARN_ON(rt2x00_is_usb(rt2x00dev));
+ 	rt2x00queue_update_beacon(rt2x00dev, vif);
+ }
++#endif /* RT2X00_ONE_MODULE */
+ 
++#ifndef RT2X00_ONE_MODULE	/* not used by rt2800usb: left out of the one module */
+ void rt2x00lib_beacondone(struct rt2x00_dev *rt2x00dev)
+ {
+ 	if (!test_bit(DEVICE_STATE_ENABLED_RADIO, &rt2x00dev->flags))
+@@ -245,7 +250,9 @@ void rt2x00lib_beacondone(struct rt2x00_dev *rt2x00dev)
+ 		rt2x00lib_beaconupdate_iter, rt2x00dev);
+ }
+ EXPORT_SYMBOL_GPL(rt2x00lib_beacondone);
++#endif /* RT2X00_ONE_MODULE */
+ 
++#ifndef RT2X00_ONE_MODULE	/* not used by rt2800usb: left out of the one module */
+ void rt2x00lib_pretbtt(struct rt2x00_dev *rt2x00dev)
+ {
+ 	if (!test_bit(DEVICE_STATE_ENABLED_RADIO, &rt2x00dev->flags))
+@@ -257,6 +264,7 @@ void rt2x00lib_pretbtt(struct rt2x00_dev *rt2x00dev)
+ 		rt2x00lib_beaconupdate_iter, rt2x00dev);
+ }
+ EXPORT_SYMBOL_GPL(rt2x00lib_pretbtt);
++#endif /* RT2X00_ONE_MODULE */
+ 
+ void rt2x00lib_dmastart(struct queue_entry *entry)
+ {
+diff --git a/drivers/net/wireless/rt2x00/rt2x00mac.c b/drivers/net/wireless/rt2x00/rt2x00mac.c
+index 3c26ee6..5587d3e 100644
+--- a/drivers/net/wireless/rt2x00/rt2x00mac.c
++++ b/drivers/net/wireless/rt2x00/rt2x00mac.c
+@@ -748,6 +748,7 @@ void rt2x00mac_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ }
+ EXPORT_SYMBOL_GPL(rt2x00mac_flush);
+ 
++#ifndef RT2X00_ONE_MODULE	/* not used by rt2800usb: left out of the one module */
+ int rt2x00mac_set_antenna(struct ieee80211_hw *hw, u32 tx_ant, u32 rx_ant)
+ {
+ 	struct rt2x00_dev *rt2x00dev = hw->priv;
+@@ -792,7 +793,9 @@ int rt2x00mac_set_antenna(struct ieee80211_hw *hw, u32 tx_ant, u32 rx_ant)
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(rt2x00mac_set_antenna);
++#endif /* RT2X00_ONE_MODULE */
+ 
++#ifndef RT2X00_ONE_MODULE	/* not used by rt2800usb: left out of the one module */
+ int rt2x00mac_get_antenna(struct ieee80211_hw *hw, u32 *tx_ant, u32 *rx_ant)
+ {
+ 	struct rt2x00_dev *rt2x00dev = hw->priv;
+@@ -814,6 +817,7 @@ int rt2x00mac_get_antenna(struct ieee80211_hw *hw, u32 *tx_ant, u32 *rx_ant)
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(rt2x00mac_get_antenna);
++#endif /* RT2X00_ONE_MODULE */
+ 
+ void rt2x00mac_get_ringparam(struct ieee80211_hw *hw,
+ 			     u32 *tx, u32 *tx_max, u32 *rx, u32 *rx_max)
+diff --git a/drivers/net/wireless/rt2x00/rt2x00usb.c b/drivers/net/wireless/rt2x00/rt2x00usb.c
+index 7627af6..6d58b81 100644
+--- a/drivers/net/wireless/rt2x00/rt2x00usb.c
++++ b/drivers/net/wireless/rt2x00/rt2x00usb.c
+@@ -546,12 +546,14 @@ EXPORT_SYMBOL_GPL(rt2x00usb_watchdog);
+ /*
+  * Radio handlers
+  */
++#ifndef RT2X00_ONE_MODULE	/* not used by rt2800usb: left out of the one module */
+ void rt2x00usb_disable_radio(struct rt2x00_dev *rt2x00dev)
+ {
+ 	rt2x00usb_vendor_request_sw(rt2x00dev, USB_RX_CONTROL, 0, 0,
+ 				    REGISTER_TIMEOUT);
+ }
+ EXPORT_SYMBOL_GPL(rt2x00usb_disable_radio);
++#endif /* RT2X00_ONE_MODULE */
+ 
+ /*
+  * Device initialization handlers.

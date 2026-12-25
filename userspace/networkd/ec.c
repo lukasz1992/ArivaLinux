@@ -2,7 +2,7 @@
  * ec.c - P-256 helpers shared by OWE and SAE, on BearSSL: point multiplication (EC_P256, ec.h),
  * modular arithmetic mod p and mod n (the i31 integer code from BearSSL's src/inner.h, linked from
  * libbearssl.a), HKDF-SHA256.  Field operations use Montgomery form internally; the public functions
- * take and return ordinary integers.  Built only with OWE=1 or WPA3=1.
+ * take and return ordinary integers.
  */
 #include <string.h>
 #include <bearssl.h>

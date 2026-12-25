@@ -52,6 +52,7 @@
 #define START			0x51
 
 #define LOCKED			0x3F	/* R04[5:0] all set */
+#define STATS_MS		100	/* also the pass interval of s3505_tune() once locked */
 #define LOW_SYM			6500	/* kBaud: tuner +3 MHz shift and low-rate tables */
 
 struct s3505_state {
@@ -65,8 +66,9 @@ struct s3505_state {
 	u8 lock_cnt, unlock_cnt;
 	u8 last_status;
 	bool cr_unlock_fix;
-	/* signal statistics, refreshed about once a second while locked */
+	/* signal statistics, refreshed every STATS_MS */
 	unsigned long next_stats;
+	unsigned long ucb_until;	/* the quality stays capped until then: uncorrected blocks in the last second */
 	int cnr_cdb;		/* C/N, 0.01 dB */
 	int level_dbm;
 	int margin_cdb;		/* C/N above the MODCOD's QEF threshold, 0.01 dB */
@@ -108,10 +110,6 @@ void ali_s3505_adapter_put(struct dvb_adapter *a)
 	mutex_unlock(&adapter_lock);
 }
 EXPORT_SYMBOL(ali_s3505_adapter_put);
-
-static int tuner_bus = 1;
-module_param(tuner_bus, int, 0444);
-MODULE_PARM_DESC(tuner_bus, "SCB I2C adapter for the M3031 (default 1)");
 
 static u8 rd(struct s3505_state *s, unsigned int reg)
 {
@@ -556,6 +554,7 @@ static int s3505_set_frontend(struct dvb_frontend *fe)
 	s->ucb = s->ucb_last = 0;
 	s->ber = 0;
 	s->stats_valid = false;
+	s->ucb_until = jiffies;
 
 	wr(s, 0x159, 0x01);			/* PLS gold code 0 */
 	wr(s, 0x15A, 0x00);
@@ -683,7 +682,7 @@ static void read_ber_window(struct s3505_state *s)
 /*
  * Quality is our own measure, not the firmware's bar mapping: the C/N margin
  * over the MODCOD's QEF threshold, -1 dB -> 0 %, +9 dB -> 100 %, capped at
- * 10 % when uncorrected blocks were seen in the last interval.
+ * 10 % when uncorrected blocks were seen in the last second.
  */
 static void update_stats(struct s3505_state *s)
 {
@@ -707,12 +706,16 @@ static void update_stats(struct s3505_state *s)
 	}
 	s->cnr_cdb = read_cnr_cdb(s);
 	s->ucb_last = read_ucb(s);
+	if (!s->stats_valid)
+		s->ucb_last = 0;	/* the first count after a lock is from the acquisition */
 	s->ucb += s->ucb_last;
+	if (s->ucb_last)
+		s->ucb_until = jiffies + HZ;
 	read_ber_window(s);
 	qef = qef_cn(s);
 	s->margin_cdb = qef == NA ? 0 : s->cnr_cdb - qef;
 	s->quality = qef == NA ? 0 : clamp((s->margin_cdb + 100) / 10, 0, 100);
-	if (s->ucb_last)
+	if (time_before(jiffies, s->ucb_until))
 		s->quality = min(s->quality, 10);
 	s->stats_valid = true;
 	c->cnr.stat[0].scale = FE_SCALE_DECIBEL;
@@ -752,16 +755,19 @@ static int s3505_tune(struct dvb_frontend *fe, bool re_tune,
 
 	if (re_tune) {
 		ret = s3505_set_frontend(fe);
-		if (ret)
+		if (ret) {
+			/* dvb-core drops the return value: without this a dead tuner looks like "no signal" */
+			pr_warn_ratelimited("ali-s3505: tuning failed: %d\n", ret);
 			return ret;
+		}
 	}
 	monitor(s);
 	if (re_tune || time_after_eq(jiffies, s->next_stats)) {
 		update_stats(s);
-		s->next_stats = jiffies + HZ;
+		s->next_stats = jiffies + msecs_to_jiffies(STATS_MS);
 	}
 	s3505_read_status(fe, status);
-	*delay = (*status & FE_HAS_LOCK) ? msecs_to_jiffies(100) :
+	*delay = (*status & FE_HAS_LOCK) ? msecs_to_jiffies(STATS_MS) :
 					   msecs_to_jiffies(5);
 	return 0;
 }
@@ -952,7 +958,7 @@ static struct dvb_frontend_ops s3505_ops = {
 		.frequency_min = 950000,
 		.frequency_max = 2150000,
 		.frequency_stepsize = 0,
-		.symbol_rate_min = 1000000,
+		.symbol_rate_min = 200000,
 		.symbol_rate_max = 45000000,
 		.caps = FE_CAN_INVERSION_AUTO | FE_CAN_FEC_AUTO |
 			FE_CAN_QPSK | FE_CAN_2G_MODULATION,
@@ -976,11 +982,16 @@ static struct dvb_frontend_ops s3505_ops = {
 
 static int s3505_probe(struct platform_device *pdev)
 {
+	const struct ali_dvb_platform_data *pd = dev_get_platdata(&pdev->dev);
 	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	struct s3505_state *s;
 	void __iomem *regs;
 	int ret;
 
+	if (!pd || pd->tuner != ALI_TUNER_M3031) {
+		dev_err(&pdev->dev, "no supported tuner in the board description\n");
+		return -ENODEV;
+	}
 	regs = devm_ioremap_resource(&pdev->dev, res);
 	if (IS_ERR(regs))
 		return PTR_ERR(regs);
@@ -994,13 +1005,13 @@ static int s3505_probe(struct platform_device *pdev)
 	s->fe.demodulator_priv = s;
 	platform_set_drvdata(pdev, s);
 
-	s->i2c = i2c_get_adapter(tuner_bus);
+	s->i2c = i2c_get_adapter(pd->tuner_bus);
 	if (!s->i2c) {
-		dev_err(&pdev->dev, "I2C adapter %d not ready\n", tuner_bus);
+		dev_err(&pdev->dev, "I2C adapter %d not ready\n", pd->tuner_bus);
 		ret = -EPROBE_DEFER;
 		goto free_state;
 	}
-	if (!ali_m3031_attach(&s->fe, s->i2c)) {
+	if (!ali_m3031_attach(&s->fe, s->i2c, pd->tuner_addr)) {
 		ret = -ENODEV;
 		goto put_i2c;
 	}
@@ -1015,7 +1026,7 @@ static int s3505_probe(struct platform_device *pdev)
 	if (device_create_file(&pdev->dev, &dev_attr_signal))
 		dev_warn(&pdev->dev, "no sysfs signal attribute\n");
 	dev_info(&pdev->dev, "S3505 at %pR, tuner on i2c-%d, frontend registered\n",
-		 res, tuner_bus);
+		 res, pd->tuner_bus);
 	return 0;
 
 unreg_adapter:

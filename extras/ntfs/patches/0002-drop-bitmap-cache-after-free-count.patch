@@ -1,0 +1,30 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ntfs: drop the $Bitmap pages read for counting the free clusters
+
+The mount queues a work that reads the whole $Bitmap (get_nr_free_clusters).  The pages are dropped every 64 pages
+(clean, unused ones only).
+---
+--- a/super.c	2026-12-21 11:29:31.427986632 +0100
++++ b/super.c	2026-12-21 11:29:31.463572896 +0100
+@@ -2360,7 +2360,21 @@
+ 		kunmap_local(kaddr);
+ 		folio_unlock(folio);
+ 		folio_put(folio);
++#ifdef NTFS_SDK
++		/*
++		 * The bitmap is read only to be counted (16 MB for a 500 GB volume with 4 KiB clusters): on a box with 24 MB
++		 * for everything it must not stay in the page cache and fill the memory.  Every 64 pages the ones just read
++		 * are dropped; invalidate_mapping_pages() takes only clean, unused pages, so a bitmap page that is dirty
++		 * (a volume written to) or in use stays.  lcn_empty_bits_per_page keeps the per-page result, so the
++		 * allocator reads again just the page it wants.
++		 */
++		if ((index & 63) == 63)
++			invalidate_mapping_pages(mapping, index - 63, index);
++#endif
+ 	}
++#ifdef NTFS_SDK
++	invalidate_mapping_pages(mapping, max_index & ~63UL, max_index);
++#endif
+ 	ntfs_debug("Finished reading $Bitmap, last index = 0x%lx.", index - 1);
+ 	/*
+ 	 * Fixup for eventual bits outside logical ntfs volume (see function

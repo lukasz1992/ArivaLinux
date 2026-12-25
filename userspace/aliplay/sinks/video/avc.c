@@ -16,6 +16,7 @@
 #include "ali-vpo.h"
 #include "disp.h"
 #include "ring.h"
+#include "vmem.h"
 #include "avc_dpb.h"
 #include "hwdbg.h"
 #include "bitread.h"
@@ -147,8 +148,7 @@ static int se(struct bitrd *b)
 /* the picture sizes the engine and the kernel take (ali-ve ve_mb_ok: 128 x 72 MBs) */
 #define AVC_MAX_MBW	128u
 #define AVC_MAX_MBH	72u
-#define AVC_FRAME_SLOT 0x300000U	/* the kernel's ALI_FRAME_SIZE: one slot is sized for 1920x1088 */
-#define AVC_FRAME_SLOTS 8u		/* the kernel's ALI_NFRAMES */
+#define AVC_FRAME_SLOT 0x300000U	/* the kernel's ALI_FRAME_SIZE: the largest store the kernel gives (1920x1088) */
 
 /* one frame store: luma, then chroma, in the engine's tiles (rows = MB rows of the frame) */
 static unsigned int store_bytes(unsigned int mbw, unsigned int rows)
@@ -756,7 +756,8 @@ struct srec {			/* one slice of the picture being collected */
 struct tabent { unsigned int slot, i0, i1, i2; };
 struct pictab { unsigned int n; struct tabent e[AVC_DPB_MAX_SLOTS]; };
 
-static unsigned int g_stride;		/* bytes between frame stores (luma + chroma tiles, 4 KiB aligned) */
+static unsigned int g_stride;		/* bytes between frame stores (vmem_frames) */
+static int g_new_stores;		/* the engine does not have the stores' addresses yet */
 static unsigned int g_nslots;
 /* one srec is ~4 KiB (struct slice with the mmco/mod/weight tables): 256 of them were a 1 MiB .bss, which the no-MMU exec
  * cannot load as one block. 16 slices per picture cover the 1080i test stream (1 slice per picture). A picture with more
@@ -1066,7 +1067,7 @@ static void avc_dpb_restart(void)
 /* decode one picture: all its slices go to the engine in as few queue runs as the 496 record limit allows */
 static int flush_picture(int fd, const uint8_t *pic, size_t piclen, struct srec *sr, unsigned int ns,
 			 const struct sps *s, const struct ali_ve_pool *pool,
-			 const struct ali_ve_alloc *alloc, unsigned int *frames, unsigned int *slot)
+			 unsigned int *frames, unsigned int *slot)
 {
 	struct ali_ve_avc_write *w = g_wk->w, *blk = g_wk->blk;
 	struct pictab *tab = &g_wk->tab;
@@ -1179,9 +1180,10 @@ static int flush_picture(int fd, const uint8_t *pic, size_t piclen, struct srec 
 		unsigned int n0 = k;
 
 		nw = 0;
-		if (!*frames && !k) {		/* the firmware starts the first picture with luma/chroma of every slot */
-			for (unsigned int j = 0; j < alloc->frames; j++) {
-				unsigned int yk = (unsigned int)(pool->frames + j * pool->frame_size);
+		if (g_new_stores) {		/* the firmware starts the first picture with luma/chroma of every slot */
+			g_new_stores = 0;
+			for (unsigned int j = 0; j < g_nslots; j++) {
+				unsigned int yk = (unsigned int)(pool->frames + j * g_stride);
 
 				add(w, &nw, 0x44, 0x80000000U | j << 8 | 3); add(w, &nw, 0x48, yk);
 				add(w, &nw, 0x44, 0x80000000U | j << 8 | 4);
@@ -1289,16 +1291,12 @@ static int flush_picture(int fd, const uint8_t *pic, size_t piclen, struct srec 
 	return 0;
 }
 
-/* first slice: size the frame stores from the SPS, allocate, load the VLC table, start the DPB */
-static int av_setup(int fd, struct sps *s, struct ali_ve_alloc *alloc, struct ali_ve_pool *pool)
+/* first slice after a new SPS: take the frame stores it needs, load the VLC table, start the DPB */
+static int av_setup(int fd, struct sps *s, struct ali_ve_pool *pool)
 {
-	unsigned int rows = s->mbh * (s->frame_mbs_only ? 1 : 2), luma, chroma, size, fit, frame_mbs = s->mbw * rows;
+	unsigned int rows = s->mbh * (s->frame_mbs_only ? 1 : 2), size, frame_mbs = s->mbw * rows;
+	struct ali_ve_frames fr;
 
-	luma = s->mbw * ((rows + 1) / 2) * 512;
-	chroma = s->mbw * (((rows + 1) / 2 + 1) / 2) * 512;
-	g_stride = (luma + chroma + 4095) & ~4095u;
-	if (disp_on)
-		g_stride = AVC_FRAME_SLOT;	/* /dev/alivpo shows slot n at n x ALI_FRAME_SIZE (and slots < ALI_NFRAMES only) */
 	size = s->d.max_dec_frame_buffering ? s->d.max_dec_frame_buffering : avc_dpb_size_from_level(s->level, frame_mbs);
 	if (size < s->d.max_num_ref_frames)
 		size = s->d.max_num_ref_frames;
@@ -1308,16 +1306,15 @@ static int av_setup(int fd, struct sps *s, struct ali_ve_alloc *alloc, struct al
 		size = 16;
 	g_nslots = size + 1 + (disp_on ? 3 : 0);	/* display: the picture on screen, the deinterlacer's previous one, one queued */
 	g_app.slots = g_nslots;
-	/* The kernel hands out 8 full-size (1080p) frame slots, 8 * ALI_FRAME_SIZE in one block; this code places the stores
-	 * itself, g_stride apart, so a smaller picture gets as many stores as fit into that block when nothing is displayed
-	 * (the engine only needs the addresses to lie in the video pool). */
-	fit = AVC_FRAME_SLOTS * AVC_FRAME_SLOT / g_stride;
-	if (fit > 17)
-		fit = 17;
-	if (g_nslots > fit) {
-		g_nslots = fit;
+	g_vbv = ring_size();
+	if (vmem_frames(fd, ALI_VE_CODEC_H264, s->mbw * 16, rows * 16, g_nslots, &fr))
+		return 1;
+	g_stride = fr.stride;
+	g_new_stores = 1;
+	if (g_nslots > fr.frames) {
 		unsigned int keep = disp_on ? 2 : 0;	/* the stores the display holds are not the DPB's */
 
+		g_nslots = fr.frames;
 		if (s->d.max_num_ref_frames + 1 + keep > g_nslots) {
 			printf("avc: %u reference frames do not fit in %u frame stores\n", s->d.max_num_ref_frames, g_nslots);
 			return 1;
@@ -1327,9 +1324,6 @@ static int av_setup(int fd, struct sps *s, struct ali_ve_alloc *alloc, struct al
 			s->d.max_dec_frame_buffering = g_nslots - 1 - keep;
 		}
 	}
-	/* the caller allocated all the slots and the whole VBV before attaching the ring (ALLOC detaches it) */
-	g_vbv = ring_size();
-	*alloc = (struct ali_ve_alloc){ .width = s->w, .height = s->h, .frames = AVC_FRAME_SLOTS, .vbv_size = g_vbv };
 	if (ioctl(fd, ALI_VE_IOCPOOL, pool) < 0) {
 		perror("ALI_VE_IOCPOOL");
 		return 1;
@@ -1393,12 +1387,11 @@ int avc_play(int fd)
 	struct slice sl;
 	size_t at, next, pic_at = 0, pic_end = 0;
 
-	struct ali_ve_alloc alloc = { 0 };
 	int ready = 0, sps_bad = 0, newpic;
 
 	/* the ring: the next AU's start code follows the picture (the engine ends its last slice there) */
 #define FLUSH() do { \
-		if (flush_picture(fd, es + pic_at, pic_end - pic_at + 4, sr, ns, &s, &pool, &alloc, &frames, &slot)) \
+		if (flush_picture(fd, es + pic_at, pic_end - pic_at + 4, sr, ns, &s, &pool, &frames, &slot)) \
 			return 1; \
 		ns = 0; \
 	} while (0)
@@ -1557,7 +1550,7 @@ int avc_play(int fd)
 		if (g_skip_pic)
 			goto advance;
 		if (!ready) {
-			if (av_setup(fd, &s, &alloc, &pool))
+			if (av_setup(fd, &s, &pool))
 				return 1;
 			ready = 1;
 		}

@@ -1,5 +1,5 @@
 /* ec.h - P-256 helpers for OWE (RFC 8110) and SAE (802.11 12.4): ECDH, modular arithmetic mod p and
- * mod n on BearSSL's i31 integers, and HKDF-SHA256.  Built when OWE=1 or WPA3=1; no I/O. */
+ * mod n on BearSSL's i31 integers, and HKDF-SHA256.  No I/O. */
 #ifndef EC_H
 #define EC_H
 #include <stddef.h>

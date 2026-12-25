@@ -1,0 +1,4 @@
+# /etc/profile: login shells (console, telnet)
+# The shell history goes to tmpfs: /root is in the overlay, every write there wears the jffs2 flash.
+# (busybox hush reads HISTFILE after this file, when it sets up line editing)
+export HISTFILE=/tmp/.hush_history

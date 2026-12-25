@@ -1,0 +1,6 @@
+# Used by scripts/pack-modules.py only when RTL8XXXU=on (EXTRAS contains rtl8xxxu): the module and its firmware then go into the image.
+# Realtek USB WiFi (minimal 4.4 backport of upstream: one module for every chip family it knows)
+?rtl8xxxu
+# Firmware: only this (rtl8xxxu names the files of all its chips; only RTL8192EU is shipped).  Another chip loads
+# the module but fails at "request firmware": add its file here (it is already listed in firmware.sha256).
+firmware rtlwifi/rtl8192eu_nic.bin

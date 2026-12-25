@@ -35,8 +35,8 @@ struct info_audio {
 };
 
 struct info_kernel {
-	uint32_t frames, frame_bytes;	/* ALI_VE_IOCALLOC frame slots, the bytes of one frame (ALI_VE_IOCPOOL) */
-	uint32_t vbv_bytes;		/* the whole VBV region (ring + its AU / SC records, ALI_VE_IOCPOOL) */
+	uint32_t frames, frame_bytes;	/* frame slots and the bytes from one to the next (ALI_VE_IOCFRAMES) */
+	uint32_t vbv_bytes;		/* the whole VBV region (ring + its AU / SC records) */
 	uint32_t vbv_ring_bytes;	/* of which the stream ring (ALI_VE_IOCRING) */
 	uint32_t ts_ring_bytes;		/* the demux's TS ring (dvr0 -> TSG -> DMX0) */
 	uint32_t au_records, sc_records;	/* ALI_VE_IOCRING */

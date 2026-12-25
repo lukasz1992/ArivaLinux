@@ -34,7 +34,6 @@ struct devinfo {
 	enum fstype fs;
 	enum fsstate state;
 	enum devtype type;
-	int removable;
 	char label[33];
 	char uuid[40];
 	char vendor[16];
@@ -59,6 +58,8 @@ int node_exists(const char *name);			/* /dev/NAME is there */
 
 /* the device's facts; -1 when sysfs does not know it.  No signature (fs unknown) when the node cannot be read. */
 int fill_info(const char *name, struct devinfo *d);
+/* 1: $LogFile of the NTFS volume is empty or closed; 0: unfinished, or it cannot be read */
+int ntfs_journal_clean(const char *name);
 int devinfo_format(char *b, size_t n, const struct devinfo *d);	/* the device line (no newline) */
 
 #define MNT_F_RO	1u		/* the mount flags of mount_find */

@@ -34,6 +34,8 @@ int ali_sgdma_copy(struct ali_sgdma_chan *ch, phys_addr_t dst, phys_addr_t src, 
 		   unsigned int flags);
 /* wait until every queued node is done (process context) */
 int ali_sgdma_wait(struct ali_sgdma_chan *ch, unsigned int timeout_ms);
+/* the same without a limit: before the destination memory is given back */
+void ali_sgdma_drain(struct ali_sgdma_chan *ch);
 /* pop one start code: physical address of its 00 00 01 prefix and its value; -ENODATA if none */
 int ali_sgdma_get_sc(struct ali_sgdma_chan *ch, phys_addr_t *prefix, u8 *code);
 /* physical address just past the last byte written (with ALI_SGDMA_REMOVE_EP3: the real length) */

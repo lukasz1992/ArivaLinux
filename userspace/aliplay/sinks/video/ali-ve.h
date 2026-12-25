@@ -9,7 +9,8 @@
 struct ali_ve_alloc {
 	__u32 width;		/* picture width in pixels */
 	__u32 height;		/* picture height in pixels */
-	__u32 frames;		/* number of frame buffers (1..8, ALI_NFRAMES) */
+	__u32 frames;		/* number of frame buffers (1..8, ALI_NFRAMES); 0: only the stream buffer, the frames
+				 * follow with ALI_VE_IOCFRAMES once the stream's headers are known */
 	__u32 vbv_size;		/* stream buffer size in bytes */
 };
 
@@ -54,17 +55,35 @@ struct ali_ve_avc {
 #define ALI_VE_IOCALLOC  _IOW(ALI_VE_IOC_MAGIC, 1, struct ali_ve_alloc)
 #define ALI_VE_IOCDECODE _IOW(ALI_VE_IOC_MAGIC, 2, struct ali_ve_picture)
 #define ALI_VE_IOCSTATUS _IOR(ALI_VE_IOC_MAGIC, 3, struct ali_ve_status)
-#define ALI_VE_IOCFREE   _IO(ALI_VE_IOC_MAGIC, 5)
+#define ALI_VE_IOCFREE   _IO(ALI_VE_IOC_MAGIC, 5)	/* the frames; the stream buffer goes with the close */
 #define ALI_VE_IOCAVC    _IOW(ALI_VE_IOC_MAGIC, 6, struct ali_ve_avc)
 
 struct ali_ve_pool {			/* physical addresses for the H.264 command words */
 	__u64 vbv;			/* VBV region (stream ring, then its META tail) */
-	__u64 frames;			/* frame slot 0; the frames region holds 8 x 0x300000 bytes */
+	__u64 frames;			/* frame slot 0 (0 before the frames are set up); slot n: ALI_VE_IOCFRAMES */
 	__u64 mbcol;			/* VE+0x50: MB col region */
 	__u64 neigh;			/* VE+0x54: the engine's scratch (in the VBV region's META tail; 0 before ALLOC) */
 	__u64 maf;			/* VE+0x58: the MB-neighbour region (the name is historical: not the MAF) */
 	__u32 frame_size, vbv_size;	/* bytes of one picture's frame store, of the VBV given to ALI_VE_IOCALLOC */
 };
+
+/*
+ * ALI_VE_IOCFRAMES: the frame slots for the stream's picture size, packed; after ALI_VE_IOCALLOC (frames 0), and again
+ * when the size changes.  Slot n is at phys + n * stride, its chroma luma_size further on.  It takes exactly
+ * frames x stride bytes of the video pool, the rest stays free for the kernel.  The stream buffer and an attached
+ * ring are not touched; the contents of the slots are lost when their layout changes.
+ * EBUSY: pictures are queued for decoding, or the video layer (/dev/alivpo) holds a slot that would move: stop it
+ * first (ALI_VPO_IOCENABLE 0).  EINVAL: the picture is too large.
+ */
+struct ali_ve_frames {
+	__u32 codec;			/* ALI_VE_CODEC_*: the tile layout */
+	__u32 width, height;		/* coded picture (frame) size in pixels */
+	__u32 frames;			/* in: slots wanted; out: slots given (at most 8, ALI_NFRAMES) */
+	__u32 stride;			/* out: bytes from one slot to the next */
+	__u32 luma_size;		/* out: bytes of the luma = offset of the chroma in a slot */
+	__u64 phys;			/* out: physical address of slot 0 */
+};
+#define ALI_VE_IOCFRAMES _IOWR(ALI_VE_IOC_MAGIC, 16, struct ali_ve_frames)
 
 struct ali_ve_stream {
 	__u32 len;

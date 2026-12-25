@@ -96,7 +96,6 @@ struct ve_dev {
 	void *vbv;
 	phys_addr_t vbv_phys;
 	size_t vbv_size, luma_size;
-	void *frames[MAX_FRAMES];
 	phys_addr_t frame_phys[MAX_FRAMES];
 	size_t frame_size;
 	unsigned int nframes;
@@ -121,6 +120,8 @@ struct ve_dev {
 	spinlock_t ring_lock;
 	wait_queue_head_t ring_wait;
 	bool ring_on;				/* a ring is attached (ALI_VE_IOCRING by the owner) */
+	u32 ring_gen;				/* changes with every attach and detach */
+	struct mutex ring_dma;			/* held by the demux while it copies into the VBV ring */
 	/* the decoder's owner: the first file that changed its state (v->lock).  Only it may change the state
 	 * (ALI_VE_IOCRING, SUBMIT, AVC, FLUSH, ...); other files (a status tool) get -EBUSY, read-only ioctls
 	 * stay open to all.  Its close flushes everything and frees the decoder for the next client. */
@@ -221,71 +222,94 @@ static void ve_reset(struct ve_dev *v)
 	ve_write(v, VE_START, (ve_read(v, VE_START) & 0xF8FFFFF0U) | (2U << 24));
 }
 
+/* ALI_VE_IOCFRAMES (and ALLOC with frames): take the frame stores for this picture size */
+static int ve_set_frames(struct ve_dev *v, struct ali_ve_frames *q)
+{
+	struct ali_pool_frames f;
+	unsigned int i;
+	int ret;
+
+	if (!v->vbv || q->codec > ALI_VE_CODEC_H264)
+		return -EINVAL;
+	ret = ali_pool_layout(q->codec == ALI_VE_CODEC_H264, q->width, q->height, q->frames, &f);
+	if (ret)
+		return ret;
+	/* a picture that ended with an error may have left the engine running: it must not write the old stores any more */
+	if (v->nframes)
+		ve_reset(v);
+	ret = ali_pool_set_frames(&f);
+	if (ret)
+		return ret;
+	spin_lock(&v->qlock);
+	v->dpb = 0;				/* the references were in the old stores */
+	spin_unlock(&v->qlock);
+	v->frame_size = f.size;
+	v->luma_size = f.luma;
+	v->nframes = f.count;
+	for (i = 0; i < f.count; i++)
+		v->frame_phys[i] = ali_pool_phys(ALI_FRAMES_OFF + i * f.stride);
+	/* Slots keep the pictures they hold (a seek sets them up again) and a picture that failed to decode may show them.
+	 * What held anything else was cleared when the pool took it: a user's file never gets on the screen. */
+	q->frames = f.count;
+	q->stride = f.stride;
+	q->luma_size = f.luma;
+	q->phys = v->frame_phys[0];
+	pr_debug("alive: %u frames at %pa, stride %u KiB\n", f.count, &v->frame_phys[0], f.stride >> 10);
+	return 0;
+}
+
 static int ve_alloc(struct ve_dev *v, struct ali_ve_alloc *a)
 {
-	unsigned int i;
-	static bool frames_cleared;
-	size_t luma, chroma;
-
-	if (!a->width || !a->height || a->width > 4096 || a->height > 4096 ||
-	    a->frames < 1 || a->frames > ALI_NFRAMES ||
-	    a->vbv_size < 4096 || a->vbv_size > ALI_VBV_SIZE)
+	if (a->vbv_size < 4096 || a->vbv_size > ALI_VBV_SIZE || a->frames > ALI_NFRAMES)
 		return -EINVAL;
-	luma = ((a->width + 31) / 32 * 32) * ((a->height + 15) / 16 * 16);
-	chroma = ((a->width + 31) / 32 * 32) * ((a->height + 31) / 32 * 32) / 2;
-	if (luma + chroma > ALI_FRAME_SIZE)
-		return -EINVAL;
-	v->frame_size = luma + chroma;
-	v->luma_size = luma;
-	v->nframes = a->frames;
-	v->vbv_size = a->vbv_size;
+	if (v->vbv)
+		ve_reset(v);			/* again on the same file: (ve_free) */
 	/* all buffers come from the boot-time reservation, never from the buddy allocator */
+	ali_pool_get(ALI_POOL_VE);
+	v->nframes = 0;
+	v->vbv_size = a->vbv_size;
 	v->vbv = ali_pool_virt(ALI_VBV_OFF);
 	v->vbv_phys = ali_pool_phys(ALI_VBV_OFF);
 	memset(v->vbv, 0, v->vbv_size);
-	/* The frames are cleared once, at the first ALLOC after boot (and flushed out of the cache).  Later ones (a seek
-	   restarts the pipeline, one ALLOC each) keep what the slots hold: the decoder writes every macroblock of a
-	   picture and only complete pictures are shown, so clearing 8 slots of 3 MB (24 MB of memset and cache flush)
-	   bought nothing, and the picture still on screen stays intact. */
-	for (i = 0; i < v->nframes; i++) {
-		v->frames[i] = ali_pool_virt(ALI_FRAMES_OFF + i * ALI_FRAME_SIZE);
-		v->frame_phys[i] = ali_pool_phys(ALI_FRAMES_OFF + i * ALI_FRAME_SIZE);
-	}
-	if (!frames_cleared) {
-		for (i = 0; i < ALI_NFRAMES; i++)
-			memset(ali_pool_virt(ALI_FRAMES_OFF + i * ALI_FRAME_SIZE), 0, ALI_FRAME_SIZE);
-		dma_cache_wback_inv((unsigned long)ali_pool_virt(ALI_FRAMES_OFF), ALI_NFRAMES * ALI_FRAME_SIZE);
-		frames_cleared = true;
-	}
-	pr_debug("alive: vbv %pa, frames %pa.. (%zu KiB each)\n",
-		 &v->vbv_phys, &v->frame_phys[0], v->frame_size >> 10);
 	dma_cache_wback_inv((unsigned long)v->vbv, v->vbv_size);
 	/* flag maps 0xFF ("static"), VALUE planes zero */
 	memset(ali_pool_virt(ALI_MAF_OFF), 0xFF, ALI_NFRAMES * ALI_MAF_FLAG_SIZE);
 	memset(ali_pool_virt(MAF_VAL(0, 0)), 0, 4 * ALI_MAF_PLANE_SIZE);
 	dma_cache_wback_inv((unsigned long)ali_pool_virt(ALI_MAF_OFF), ALI_MAF_SIZE);
 	v->maf_set = v->maf_prev = v->maf_old = v->maf_cur = 0;
+	if (a->frames) {
+		struct ali_ve_frames q = {
+			.codec = ALI_VE_CODEC_MPEG2, .width = a->width, .height = a->height, .frames = a->frames,
+		};
+
+		return ve_set_frames(v, &q);
+	}
 	return 0;
 }
 
+/* the decoder's client is gone (no job left, the ring detached): the memory goes back.  The last picture may have ended
+ * with an error and the engine still be running: the reset stops its DMA first. */
 static void ve_free(struct ve_dev *v)
 {
-	unsigned int i;
-
-	for (i = 0; i < ALI_NFRAMES; i++)
-		v->frames[i] = NULL;
+	if (v->vbv)
+		ve_reset(v);
 	v->vbv = NULL;
+	v->avc_ring = NULL;
 	v->nframes = 0;
+	ali_pool_put(ALI_POOL_VE);
 }
 
 static int ve_mpeg2_run(struct ve_dev *v, const struct ve_pic *p);
 
-/* the engine writes mbw x mbh macroblocks into the frame: never more than the frame holds (tiles of 16 x 32 px,
- * 512 B; luma then chroma) */
+/* the engine writes mbw x mbh macroblocks into the frame: never more than the frame holds (tiles of 32 x 16 px,
+ * 512 B: an odd mbw takes one more; luma, then the chroma at luma_size) */
 static bool ve_mb_ok(struct ve_dev *v, u16 mbw, u16 mbh)
 {
-	return mbw && mbh && mbw <= 128 && mbh <= 72 &&
-	       (size_t)mbw * (((mbh + 1) / 2) + (((mbh + 1) / 2 + 1) / 2)) * 512 <= v->frame_size;
+	size_t w = ALIGN(mbw, 2), rows = DIV_ROUND_UP(mbh, 2);
+
+	return mbw && mbh && mbw <= 128 && mbh <= 72 && v->luma_size <= v->frame_size &&
+	       w * rows * 512 <= v->luma_size &&
+	       w * DIV_ROUND_UP(rows, 2) * 512 <= v->frame_size - v->luma_size;
 }
 
 /* IOCDECODE: the stream is copied to the start of the VBV */
@@ -395,13 +419,13 @@ static int ve_mpeg2_run(struct ve_dev *v, const struct ve_pic *p)
 	v->done = 0;
 	v->error = 0;
 	ve_write(v, VE_START, (ve_read(v, VE_START) & ~0xFU) | 0xFU);
-	/* vendor firmware polls VE_STATUS rather than relying on IRQ 9.  Wait for either: the ISR sets v->done and clears
-	 * the status, the poll sees the status first on a fast picture; whoever gets there first acknowledges it. */
+	/* IRQ 9 comes once per picture (221 of 221 on the box).  The vendor firmware polls VE_STATUS instead, so a lost
+	 * interrupt is still covered: the status is also looked at every 8 ms (2 ticks). */
 	{
 		unsigned long stop = jiffies + msecs_to_jiffies(300);
 		u32 st;
 
-		while (!READ_ONCE(v->done)) {
+		while (!ali_wait_event_timeout_idle(v->wait, READ_ONCE(v->done), msecs_to_jiffies(8))) {
 			st = ve_read(v, VE_STATUS) & VE_ST_IRQ;
 			if (st) {
 				ve_write(v, VE_STATUS, st);	/* W1C */
@@ -409,6 +433,7 @@ static int ve_mpeg2_run(struct ve_dev *v, const struct ve_pic *p)
 				if (st & 0x02 && !v->error)
 					v->error = 1;
 				v->done = 1;
+				pr_warn_ratelimited("alive: MPEG-2 picture done without an interrupt, status=%08x\n", st);
 				break;
 			}
 			if (time_after(jiffies, stop)) {
@@ -417,7 +442,6 @@ static int ve_mpeg2_run(struct ve_dev *v, const struct ve_pic *p)
 				ve_reset(v);		/* stops the DMA of a stuck picture */
 				return -ETIMEDOUT;
 			}
-			ali_usleep_range_idle(50, 150);
 		}
 	}
 	return v->error ? -EIO : 0;
@@ -462,14 +486,15 @@ static void ve_avc_store(u32 header, u32 *luma, u32 *chroma)
 	*chroma = mbw * (((rows + 1) / 2 + 1) / 2) * 512;
 }
 
-static int ve_avc_check(const struct ali_ve_avc_write *w, unsigned int n, bool maf)
+static int ve_avc_check(const struct ve_dev *ve, const struct ali_ve_avc_write *w, unsigned int n, bool maf)
 {
 	/* the engine is reset before every run: without a VE+0x00 write in the list its picture size is unknown, so
 	 * assume the largest one the register can hold (then no frame address passes) */
-	u32 luma = 0, chroma = 0, l, c;
-	bool have_header = false;
+	u32 luma = 0, chroma = 0, l, c, have_y = 0, have_c = 0, index = 0;
+	bool have_header = false, have_slot = false, indexed = false, was_indexed;
 	int item = -1;
 	unsigned int i;
+	unsigned long frames = ve->nframes ? ve->nframes * ALI_SZ8K(ve->frame_size) : 0;
 
 	for (i = 0; i < n; i++)
 		if (w[i].offset == VE_HEADER) {
@@ -484,6 +509,8 @@ static int ve_avc_check(const struct ali_ve_avc_write *w, unsigned int n, bool m
 	for (i = 0; i < n; i++) {
 		u32 off = w[i].offset & 0x1FFU, v = w[i].value;
 
+		was_indexed = indexed;
+		indexed = false;
 		if (w[i].offset & ~(0x1FFU | ALI_VE_AVC_WAIT | ALI_VE_AVC_WAIT0))
 			return -EINVAL;
 		if (off >= 0x100)		/* 0xB8004300/0x400 pages (MAF, DView): not through the queue */
@@ -519,17 +546,33 @@ static int ve_avc_check(const struct ali_ve_avc_write *w, unsigned int n, bool m
 			break;
 		case 0x44:			/* buffer table index: items 3 (luma) and 4 (chroma) carry frame addresses */
 			item = v & 0x80000000U ? (int)(v & 0xFF) : -1;
+			index = v >> 8 & 0xFF;
+			indexed = v & 0x80000000U;
 			/* items 5 and 6 also carry addresses, of unknown extent: aliplay does not use them */
 			if (item == 5 || item == 6)
 				return -EINVAL;
 			continue;
 		case 0x48:
-			/* the frame stores may be packed closer than ALI_FRAME_SIZE (avc.c): any place in the frames region */
-			if ((item == 3 && !ve_dma_in(v, luma, ALI_FRAMES_OFF, ALI_NFRAMES * ALI_FRAME_SIZE)) ||
-			    (item == 4 && !ve_dma_in(v, chroma, ALI_FRAMES_OFF, ALI_NFRAMES * ALI_FRAME_SIZE)))
+			/* only right after its index: otherwise nobody knows which entry the engine changes.
+			 * any place in the frame stores this client was given: what follows them is not the engine's */
+			if (!was_indexed || (item == 3 && !ve_dma_in(v, luma, ALI_FRAMES_OFF, frames)) ||
+			    (item == 4 && !ve_dma_in(v, chroma, ALI_FRAMES_OFF, frames)))
 				return -EINVAL;
+			if (item == 3 && index < 32)
+				have_y |= BIT(index);
+			if (item == 4 && index < 32)
+				have_c |= BIT(index);
 			item = -1;
 			continue;
+		case 0x4C:			/* the slot decoded into: its addresses come from this list, not from an older one */
+			if (v >= 32 || !(have_y & have_c & BIT(v)))
+				return -EINVAL;
+			have_slot = true;
+			break;
+		case 0x84:			/* start */
+			if (!have_slot)
+				return -EINVAL;
+			break;
 		}
 		item = -1;
 	}
@@ -665,17 +708,23 @@ static void ve_ring_mirror(struct ve_dev *v)
 	ctl->sc_rd = v->sc_rd;
 }
 
-/* drop the ring: detached, indices and counters zero (takes ring_lock) */
+/* drop the ring: detached, indices and counters zero; on return the demux no longer writes the VBV (process context) */
 static void ve_ring_flush(struct ve_dev *v)
 {
 	unsigned long flags;
 
+	if (!v->vbv)
+		return;				/* never set up: the memory is not ours */
 	spin_lock_irqsave(&v->ring_lock, flags);
 	v->ring_on = false;
+	v->ring_gen++;
 	v->vbv_wr = v->vbv_rd = v->au_wr = v->au_rd = v->sc_wr = v->sc_rd = 0;
 	v->ring_err = v->ring_discont = false;
 	memset(ve_ring_ctl(), 0, sizeof(struct ali_ve_ring_ctl));
 	spin_unlock_irqrestore(&v->ring_lock, flags);
+	/* a copy that started before ring_on went off ends first */
+	mutex_lock(&v->ring_dma);
+	mutex_unlock(&v->ring_dma);
 	wake_up_interruptible(&v->ring_wait);
 }
 
@@ -685,7 +734,7 @@ static int ve_ring_attach(struct ve_dev *v, struct ali_ve_ring *r)
 	unsigned long flags;
 	int ret = 0;
 
-	if (r->dmx || r->flags)
+	if (r->dmx || r->flags || !v->vbv)
 		return -EINVAL;
 	/* a queued picture would see the VBV as it was at submit: a non-ring one writes its tail and pad into it, a ring
 	 * one reads the old ring's bytes.  Attach (or reset the ring) only with the queue empty. */
@@ -696,6 +745,7 @@ static int ve_ring_attach(struct ve_dev *v, struct ali_ve_ring *r)
 		return ret;
 	spin_lock_irqsave(&v->ring_lock, flags);
 	v->ring_on = true;
+	v->ring_gen++;
 	v->vbv_wr = v->vbv_rd = v->au_wr = v->au_rd = v->sc_wr = v->sc_rd = 0;
 	v->ring_err = v->ring_discont = false;
 	memset(ve_ring_ctl(), 0, sizeof(struct ali_ve_ring_ctl));
@@ -780,7 +830,7 @@ static int ve_avc_run(struct ve_dev *v, struct ali_ve_avc *a)
 	unsigned int slot = a->flags >> ALI_VE_AVC_SLOT_SHIFT & 0xFF;
 	int ret;
 
-	if (!a->count || a->count > 496)
+	if (!v->vbv || !a->count || a->count > 496)
 		return -EINVAL;
 	if (a->flags & ~(ALI_VE_AVC_SLOT | ALI_VE_AVC_MAF | ALI_VE_AVC_FIELD | ALI_VE_AVC_BFF |
 			 0xFFU << ALI_VE_AVC_SLOT_SHIFT) ||
@@ -795,7 +845,7 @@ static int ve_avc_run(struct ve_dev *v, struct ali_ve_avc *a)
 		kfree(w);
 		return -EFAULT;
 	}
-	if (ve_avc_check(w, a->count, a->flags & ALI_VE_AVC_MAF)) {
+	if (ve_avc_check(v, w, a->count, a->flags & ALI_VE_AVC_MAF)) {
 		kfree(w);
 		return -EINVAL;
 	}
@@ -919,7 +969,7 @@ static int ve_submit(struct ve_dev *v, const struct ali_ve_submit *s)
 			ret = -EFAULT;
 			goto out;
 		}
-		if (ve_avc_check(j->w, n, false)) {
+		if (ve_avc_check(v, j->w, n, false)) {
 			ret = -EINVAL;
 			goto out;
 		}
@@ -1066,6 +1116,7 @@ static bool ve_cmd_claims(unsigned int cmd)
 	switch (cmd) {
 	case ALI_VE_IOCALLOC: case ALI_VE_IOCDECODE: case ALI_VE_IOCAVC: case ALI_VE_IOCVBV:
 	case ALI_VE_IOCVBVFLUSH: case ALI_VE_IOCRING: case ALI_VE_IOCCONSUME: case ALI_VE_IOCSUBMIT:
+	case ALI_VE_IOCFRAMES:
 		return true;
 	}
 	return false;
@@ -1085,6 +1136,7 @@ static long ve_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	u32 mask;
 	struct ali_ve_ring r;
 	struct ali_ve_consume c;
+	struct ali_ve_frames f;
 	int ret = 0;
 
 	if (_IOC_TYPE(cmd) != ALI_VE_IOC_MAGIC)
@@ -1102,7 +1154,7 @@ static long ve_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	/* the worker owns the engine and the VBV while pictures are queued */
 	if (ve_engine_busy(v) && (cmd == ALI_VE_IOCALLOC || cmd == ALI_VE_IOCDECODE ||
 				  cmd == ALI_VE_IOCAVC || cmd == ALI_VE_IOCVBV ||
-				  cmd == ALI_VE_IOCVBVFLUSH)) {
+				  cmd == ALI_VE_IOCVBVFLUSH || cmd == ALI_VE_IOCFRAMES)) {
 		mutex_unlock(&v->lock);
 		return -EBUSY;
 	}
@@ -1120,6 +1172,15 @@ static long ve_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			ve_ring_flush(v);
 			ret = ve_alloc(v, &a);
 		}
+		break;
+	case ALI_VE_IOCFRAMES:
+		if (copy_from_user(&f, (void __user *)arg, sizeof(f))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = ve_set_frames(v, &f);
+		if (!ret && copy_to_user((void __user *)arg, &f, sizeof(f)))
+			ret = -EFAULT;
 		break;
 	case ALI_VE_IOCRING:
 		if (copy_from_user(&r, (void __user *)arg, sizeof(r))) {
@@ -1159,7 +1220,7 @@ static long ve_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 	case ALI_VE_IOCPOOL:
 		pool.vbv = v->vbv_phys;
-		pool.frames = v->frame_phys[0];
+		pool.frames = v->nframes ? v->frame_phys[0] : 0;
 		pool.mbcol = ali_pool_phys(ALI_MBCOL_OFF);
 		/* VE+0x54 (OEM: 0x10000 bytes): the unused tail of the VBV span; VE+0x58 (OEM: 0x20000 bytes) = the MB-neighbour
 		 * region: the engine's own scratch (the OEM copies a table there; decoding does not need it, measured) */
@@ -1198,8 +1259,16 @@ static long ve_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		dma_cache_wback_inv((unsigned long)v->vbv, stream.len);
 		break;
 	case ALI_VE_IOCFREE:
+		/* only the frames: the stream buffer may be mapped, it goes back when the file (and its mapping) is gone */
 		ve_flush(v);
-		ve_free(v);
+		if (v->vbv) {
+			static const struct ali_pool_frames none;
+
+			ve_reset(v);		/* (ve_free) */
+			ret = ali_pool_set_frames(&none);
+			if (!ret)
+				v->nframes = 0;
+		}
 		break;
 	case ALI_VE_IOCSUBMIT:
 		if (copy_from_user(&sub, (void __user *)arg, sizeof(sub)))
@@ -1247,6 +1316,7 @@ static int ve_release(struct inode *inode, struct file *file)
 	 * not take them from the decoder */
 	if (!--v->users || v->owner == file) {
 		ve_flush(v);
+		ve_free(v);
 		WRITE_ONCE(v->owner, NULL);
 	}
 	mutex_unlock(&v->lock);
@@ -1289,7 +1359,10 @@ static bool ve_mmap_ok(unsigned long pgoff, unsigned long len)
 static unsigned long ve_get_unmapped_area(struct file *file, unsigned long addr, unsigned long len,
 					  unsigned long pgoff, unsigned long flags)
 {
-	if (!ve_mmap_ok(pgoff, len))
+	struct ve_dev *v = file->private_data;
+
+	/* only the owner: its mapping holds the file, so the memory is not given back before the mapping is gone */
+	if (!ve_mmap_ok(pgoff, len) || !v->vbv || READ_ONCE(v->owner) != file)
 		return -EINVAL;
 	return (unsigned long)ali_pool_virt(ALI_VBV_OFF + (pgoff << PAGE_SHIFT));
 }
@@ -1302,8 +1375,14 @@ static int ve_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
+/* asked for every mmap, also one that would share a mapping the owner has: nobody else gets at the stream buffer (his
+ * mapping would keep the owner's file, and with it the memory, after the owner is gone) */
 static unsigned int ve_mmap_capabilities(struct file *file)
 {
+	struct ve_dev *v = file->private_data;
+
+	if (READ_ONCE(v->owner) != file)
+		return 0;
 	return NOMMU_MAP_DIRECT | NOMMU_MAP_READ | NOMMU_MAP_WRITE;
 }
 
@@ -1336,6 +1415,36 @@ static void ve_ring_inv(u32 off, u32 len)
 	if (len > first)
 		dma_cache_inv((unsigned long)base, len - first);
 }
+
+/*
+ * Around every stretch of copies into the VBV ring.  False: no ring is attached, the VBV may not be written (nothing
+ * to end).  A *gen other than last time's: the ring was detached or reset meanwhile, an AU begun before is void.
+ * Until the end call the ring stays the decoder's memory (ve_ring_flush waits).
+ */
+bool ali_ve_ring_dma_begin(unsigned int dmx, u32 *gen)
+{
+	struct ve_dev *v = ve_state;
+	unsigned long flags;
+	bool on;
+
+	if (dmx || !v)
+		return false;
+	mutex_lock(&v->ring_dma);
+	spin_lock_irqsave(&v->ring_lock, flags);
+	on = v->ring_on;
+	*gen = v->ring_gen;
+	spin_unlock_irqrestore(&v->ring_lock, flags);
+	if (!on)
+		mutex_unlock(&v->ring_dma);
+	return on;
+}
+EXPORT_SYMBOL_GPL(ali_ve_ring_dma_begin);
+
+void ali_ve_ring_dma_end(unsigned int dmx)
+{
+	mutex_unlock(&ve_state->ring_dma);
+}
+EXPORT_SYMBOL_GPL(ali_ve_ring_dma_end);
 
 int ali_ve_ring_begin(unsigned int dmx, struct ali_ve_ring_space *s)
 {
@@ -1461,6 +1570,7 @@ static int __init ve_init(void)
 	mutex_init(&ve_state->lock);
 	init_waitqueue_head(&ve_state->wait);
 	mutex_init(&ve_state->rlock);
+	mutex_init(&ve_state->ring_dma);
 	spin_lock_init(&ve_state->qlock);
 	INIT_LIST_HEAD(&ve_state->queue);
 	init_waitqueue_head(&ve_state->done_wait);

@@ -30,6 +30,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "pages.h"
 #include "tsmux.h"
 #include "tsrc.h"
 #include "tsutil.h"
@@ -985,7 +986,7 @@ static void mp4_close(struct tsrc *s)
 	close(m->fd);
 	free_trk(m->v);
 	free_trk(m->a);
-	free(m);
+	pages_free(m, sizeof *m);
 }
 
 /* programme and update stay NULL (optional: the remuxer knows everything at open) */
@@ -1528,7 +1529,7 @@ struct tsrc *tsrc_mp4_open(int fd)
 	    ty != T('w', 'i', 'd', 'e') && ty != T('f', 'r', 'e', 'e') && ty != T('s', 'k', 'i', 'p'))
 		return NULL;
 
-	m = calloc(1, sizeof *m);
+	m = pages_alloc(sizeof *m);
 	if (!m) {
 		tsrc_err = "out of memory";
 		return NULL;
@@ -1630,6 +1631,6 @@ struct tsrc *tsrc_mp4_open(int fd)
 fail:
 	free_trk(m->v);
 	free_trk(m->a);
-	free(m);
+	pages_free(m, sizeof *m);
 	return NULL;
 }

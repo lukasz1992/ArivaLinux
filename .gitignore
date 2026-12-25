@@ -1,4 +1,4 @@
-dl/
+dl
 out/
 out-*/
 build/
@@ -20,3 +20,4 @@ boards/*/README.md
 boards/*/display-init/
 
 # out-of-tree drivers: their own repositories (history of the upstream import and the port)
+*.log

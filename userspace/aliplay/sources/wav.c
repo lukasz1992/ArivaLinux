@@ -10,6 +10,7 @@
 #include "tsrc.h"
 #include "tsmux.h"
 #include "tsutil.h"
+#include "pages.h"
 
 #define FRAME_BYTES	(TSRC_PCM_HDR + 4 * TSRC_PCM_SAMPLES)	/* one APCM frame: 4104 bytes */
 #define FRAMES_PER_PES	7	/* 7 x 4104 B = 28728: a PES payload must fit the audio decoder's 32 KiB ES buffer (core/audio.c) */
@@ -238,7 +239,7 @@ static void wav_close(struct tsrc *s)
 {
 	struct wavsrc *m = (struct wavsrc *)s;
 
-	free(m->ib);
+	pages_free(m->ib, IN_BUF);
 	free(m->pcm);
 	close(s->fd);
 	free(m);
@@ -337,10 +338,10 @@ struct tsrc *tsrc_wav_open(int fd)
 		tsrc_err = "WAV: out of memory";
 		return NULL;
 	}
-	m->ib = malloc(IN_BUF);
+	m->ib = pages_alloc(IN_BUF);
 	m->pcm = malloc(PCM_BUF);
 	if (!m->ib || !m->pcm) {
-		free(m->ib);
+		pages_free(m->ib, IN_BUF);
 		free(m->pcm);
 		free(m);
 		tsrc_err = "WAV: out of memory";

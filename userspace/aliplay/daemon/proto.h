@@ -38,7 +38,7 @@
      audio:  codec=mp2|mp3|ac3|eac3|aac|dts|pcm rate= ch= (channels coded, the LFE counted) [kbps=] (from the frame header;
              not for AAC) [profile=layer2|lc|he|hev2] [lang=] (ISO 639 from the PMT)
      kernel: frames= frame_bytes= vbv_bytes= vbv_ring_bytes= ts_ring_bytes= au_records= sc_records= pool_bytes=
-             (pool_bytes = frames x frame_bytes + vbv_bytes + ts_ring_bytes, see core/play.c)
+             (pool_bytes = frames x frame_bytes + vbv_bytes + ts_ring_bytes, see sinks/video/vmem.c; sent when the picture size is known and again when it changes)
    info:  the lines last sent for the source being played, "+ info video ...", "+ info audio ...",
           "+ info kernel ...", then "ok info"; "ok info (none)" when nothing is known (no source, or it ended). */
 #ifndef ALIPLAY_DAEMON_PROTO_H

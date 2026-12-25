@@ -2,7 +2,7 @@
  * the password element by hunting-and-pecking or by hash-to-element (H2E, SSWU), the commit exchange
  * with the anti-clogging token, KCK / PMK / PMKID, confirm.  Checked against the Annex J.10 test vectors
  * (test_ext.c).  Crypto only: the I/O (AUTHENTICATE / ASSOCIATE through nl80211) is in networkd.c.
- * Built with WPA3=1. */
+ * */
 #ifndef WPA3_H
 #define WPA3_H
 #include <stddef.h>

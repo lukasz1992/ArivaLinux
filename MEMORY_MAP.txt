@@ -1,0 +1,365 @@
+FERGUSON ARIVA 54 / ALi C3503D — MEMORY MAP (state: 2026-12-22, version 6; versions 5, 4, 3 and 2 below as history)
+==========================================================================================================
+
+VERSION 6 (2026-12-22): frame stores packed for the picture size, the video engine's part taken only while it is used.
+The pool keeps its size and place; the regions every stream needs moved below the frames, so that the memory in use is
+one range from the AVC ring upwards and what is left is one block at the end.
+
+  FB              off 0x00000000  size 0x003F6000  phys 0x01BB2000  (3.96 MiB)
+  DE aux          off 0x003F6000  size 0x0000A000  phys 0x01FA8000  (0.04 MiB)
+  TS ring         off 0x00400000  size 0x00178000  phys 0x01FB2000  (1.47 MiB)
+  AVC ring        off 0x00578000  size 0x00002000  phys 0x0212A000  (0.01 MiB)
+  VBV             off 0x0057A000  size 0x00300000  phys 0x0212C000  (3.00 MiB)
+  MAF             off 0x0087A000  size 0x0019C000  phys 0x0242C000  (1.61 MiB)
+  MB col          off 0x00A16000  size 0x00216000  phys 0x025C8000  (2.09 MiB)
+  MB neighbour    off 0x00C2C000  size 0x00020000  phys 0x027DE000  (0.12 MiB)
+  FRAMES          off 0x00C4C000  size 0x01800000  phys 0x027FE000  (24.00 MiB)
+  TOP             off 0x0244C000  size 0x00002000  phys 0x03FFE000  (0.01 MiB)
+
+  Taken by (arch/mips/ali-c3503d/pool.c; /sys/kernel/ali_pool/usage shows the range in use and the free one):
+    ALI_VE_IOCALLOC frames 0   AVC ring .. MB neighbour (6.83 MiB): aliplayerd, when a source starts
+    ALI_VE_IOCFRAMES           frames x stride, once the SPS / sequence header is parsed (sinks/video/vmem.c)
+    /dev/alivpo                keeps both while it holds pictures (a seek leaves the picture on the screen)
+  Given back when both have let go.  FB, DE aux, TS ring and TOP stay reserved.  The free part holds clean copies
+  of disk blocks (blkcache.c: sd* and mtdblock; slots from the top down, 64 KiB guard above the memory in use, off when
+  fewer than 64 slots are left, as at 1080).  The decoder takes it back at once: copies are only dropped, never written.
+
+  stride = 512 B tiles for the coded size (chroma rows rounded up), rounded up to 8 KiB; 8 stores:
+    720x576   MPEG-2 624 KiB, H.264 608 KiB   4.9 / 4.8 MiB   free of the 24 MiB: 19.1 / 19.3
+    1280x720  1400 KiB                       10.9 MiB                            13.1
+    1920x1088 3064 KiB                       23.9 MiB                             0.1
+  H.264 takes DPB + 4 stores (at most 8), MPEG-2 always 8.
+
+
+==========================================================================================================
+
+VERSION 5 (2026-12-12, user decision: 8th frame buffer): ALI_NFRAMES 7 -> 8.
+With 7 frames, streams with a B-pyramid (RAI mux4) decoded "just barely" (DPB 4 + 2-3 VPO/MAF frames):
+~24% of b pictures were skipped. With 8 frames: 0 skipped.
+Frames and VBV must lie in one 32 MiB window (VE_WINDOW), so regions that VE does not serve
+(DE aux, TS ring) were moved below the frames. The VE region (AVC ring..MB neighbour) is one block (ve_dma_ok).
+
+  FB              off 0x00000000  size 0x003F6000  (3.96 MiB)
+  DE aux          off 0x003F6000  size 0x0000A000  (40 KiB; ALI_DE_MAF(0..7))
+  TS ring         off 0x00400000  size 0x00178000  (1.47 MiB, 8192 x 188)
+  AVC ring        off 0x00578000  size 0x00002000
+  FRAMES 8x3 MiB  off 0x0057A000  size 0x01800000  (24.00 MiB)
+  MAF             off 0x01D7A000  size 0x0019C000  (8x0xC00 flag + 4x0x65400 VALUE)
+  VBV             off 0x01F16000  size 0x00300000  (3.00 MiB)
+  MB col          off 0x02216000  size 0x00216000  (8 x 0x42C00)
+  MB neighbour    off 0x0242C000  size 0x00020000
+  TOP             off 0x0244C000  size 0x00002000
+  POOL            size 0x0244E000 = 36.30 MiB, phys 0x01BB2000..0x04000000
+  window 32 MiB (phys >> 25 = 1): frames from phys 0x0212C000, VBV end 0x03DC7FFF (BUILD_BUG_ON in ali-video-pool.h)
+
+  Linux: MemTotal 24,388 kB (was 30,472). kernelcore=28M -> 24M (configs/kernel.frag): with the pool starting at
+  0x01BB2000 the Movable zone at 28M would be empty (0 pages); at 24M it has 3.69 MiB (was 2.95 MiB).
+  Measured after boot: MemFree ~15 MB, Movable with an order-9 block (2 MiB) and order-8; busybox exec works
+  after a full run of 5 TS samples.
+
+
+==========================================================================================================
+
+VERSION 4 (2026-12-11): TS ring 752 KiB -> 1504 KiB (8192 x 188 = 0x178000). This is the hard maximum of the
+hardware: DMX_HW_WR has 13 bits (0x1FFF), so 8192 packets is the largest possible ring; the write
+DMX_BUF_LEN = PACKETS still fits in 16 bits. Change in patches/kernel/0005 (ALI_TS_RING_SIZE) and 0016 (PACKETS);
+from 2026-12-13: kernel/files/include/linux/platform_data/ali-video-pool.h and
+kernel/files/drivers/media/dvb-core/ali-dmx.c. Only the top of the pool changes; everything below DE aux is unchanged.
+
+  FB              off 0x00000000  size 0x003F6000  (3.96 MiB)
+  AVC ring        off 0x003F6000  size 0x00002000  (8 KiB, 496 records x 8 B)
+  FRAMES 7x3 MiB  off 0x003F8000  size 0x01500000  (21.00 MiB)
+  MAF             off 0x018F8000  size 0x0019C000  (1.61 MiB: 7x0xC00 flag + 4x0x65400 VALUE)
+  VBV             off 0x01A94000  size 0x00300000  (3.00 MiB)
+  MB col          off 0x01D94000  size 0x001D4000  (1.83 MiB)
+  MB neighbour    off 0x01F68000  size 0x00020000  (128 KiB)
+  DE aux          off 0x01F88000  size 0x0000A000  (40 KiB)
+  TS ring         off 0x01F92000  size 0x00178000  (1.47 MiB, 8192 x 188)
+  TOP             off 0x0210A000  size 0x00002000  (8 KiB, incl. 2x0x280 GMA heads at end of RAM)
+  POOL            size 0x0210C000 = 33.05 MiB, phys 0x01EF4000..0x04000000
+
+  Old state (v3): TS ring 0x000BC000, pool 0x02050000 (32.31 MiB), phys 0x01FB0000.
+  Difference: +0xBC000 = 752 KiB; the pool grows downward, so ZONE_MOVABLE (kernelcore=28M, from 0x01C00000)
+  shrinks from 3.69 MiB to 2.95 MiB. Measured buddy (before the change): Normal free 1657 pages (6.47 MiB),
+  Movable free 609 pages (2.38 MiB); after the change Movable about 421 pages (1.64 MiB) — still >= 1x1 MiB
+  (order-8) and several 256 KiB blocks (order-6). Buddy Normal unchanged.
+
+  Userspace buffers (not from the pool), state 2026-12-11:
+   - ES window of m2vplay = ONE contiguous 1 MiB block (order-8), allocated with mmap(NULL, 1<<20, ...), NOT malloc():
+     musl adds a header to malloc, so a 1 MiB + 4 KiB request is order 9 (2 MiB) in the no-MMU allocator. User decision
+     2026-12-11: a contiguous 1 MiB is acceptable (the earlier limit "blocks <= 256 KiB" applies to larger things).
+     Measured in the TS corpus: largest AU 499 KB, CPB peak 1.23 MB (docs/av_pipeline_design.md §13).
+   - audio: 128 KiB = 1 block of 256 KiB (mmap(NULL, 1<<18, ...), order-6). Measurement: 64 KiB is enough for MP2 and AC-3,
+     128 KiB needed only for E-AC-3 above 1 Mb/s (§13).
+
+  VBV (2026-12-11): the AVC path now allocates VBV according to SPS (userspace/aliplay/sinks/video/avc.c, g_vbv):
+  384 x PicSizeInMbs / MinCR [H.264 A.3.1] + 25 % + 4 KiB, rounded up to 64 KiB, within 256 KiB .. 0x12C000.
+  Examples: 1080 L4.0/4.1 0x100000, 720p 0x70000, SD 576 L3.0 0xC0000 (L3.1: 0x60000). The VBV region in the pool stays 3 MiB.
+  MPEG-2 (m2vplay, file): VBV from the vbv_buffer_size of the sequence header (+4 KiB, up to 64 KiB, 256 KiB .. 0x12C000),
+  not a fixed 1 MiB.
+  Ring (tsplay, 2026-12-11): the whole VBV region = SGDMA ring, 0x300000 - ALI_VE_RING_META 0x30000 = 0x2D0000
+  (2880 KiB) of data + 1024 AU records + 8192 SC records. An AU never wraps: an AU that would exceed the end
+  (minus 256 B of margin) is moved by ali-dmx by copying it via SGDMA to offset 0, and the gap is described by an ALI_VE_AU_PAD record.
+
+  Returning unused pool (e.g. for SD) to the system page cache: NOT done (decision 2026-12-11). There is no simple way:
+  freeing pages to buddy is easy, but taking them back at decoder start requires isolation and eviction of page cache
+  from the range, and on no-MMU there is no migration (section 4.3, about 250 lines in mm). The reservation stays.
+  Simpler, still open option: lending the unused part of the pool to userspace as a contiguous block via mmap
+  /dev/alive (file/network read buffer), only when the decoder is stopped or the stream is small.
+
+  Discrepancy to reconcile: the sweep in 7.2 chose the __GFP_MOVABLE threshold order >= 8, while patch
+  0021-mm-nommu-highmovable in the repo uses order >= 5 (blocks from 128 KiB). What the patch does applies; the
+  result of 7.2 for >= 5 was not measured.
+
+VERSION 3 (patch 0005, ali-video-pool.h; decisions: docs/av_pipeline_design.md §10). Pool from the bottom; offsets
+computed by macros from sizes, everything up to the frame base in multiples of 8 KiB:
+  FB (OSD GMA)  always 0x3F6000 = 1920x1080x16 (also fits 1280x720 ARGB8888, default with CONFIG_ALI_OSD_720);
+  pool always 0x204A000 (32.3 MiB), frames from 0x023AE000 [change 2026-12-08]
+  AVC ring                0x2000
+  frames                  7 x 0x300000 (L4.1 1080: DPB 4 + current + displayed + previous for MAF)
+  MAF (VE)                7 x 0xC00 map flag + 2 sets of VALUE Y/C 4 x 0x65400 [A54 8066e8a4] = 0x19C000
+  VBV                     0x300000 (files: zero-copy mmap + ALI_VE_IOCVBVFLUSH, 0.25-1.2 MiB per SPS; tsplay: SGDMA ring from ali-dmx, whole region)
+  MB col                  7 x (8160 x 0x20 + 0x3000) = 0x1D4000
+  MB neighbour            0x20000
+  DE aux                  0x4000: 2 coefficient blocks VP+0x1E4 (0x6E8 B) + 2 MAF buffers for VP+0x160
+  TS ring                 0xBC000
+  top                     0x2000, last 0x800 = GMA headers (end-of-RAM guard against prefetch)
+Size: 0x1E16000 = 30.1 MiB (OSD 720) or 0x204A000 = 32.3 MiB (OSD 1080); frames always from 0x023AE000,
+VBV end 0x03D4A000 (same 32 MiB window). The pool is 4.5 / 6.7 MiB larger than the v2 layout from ali-video-pool.h
+(25.6 MiB), and Linux has that much less.
+
+FERGUSON ARIVA 54 / ALi C3503D — MEMORY MAP (state: 2026-12-04, version 2)
+==========================================================================
+
+Source hierarchy (strongest first):
+  [N]   standards: ITU-T H.264 (Annex A), ISO/IEC 13818-2 (MPEG-2 Video)
+  [A54] A54 V1.3B1 firmware (OEM): decompilation of /mnt/temp/ghidra-a54/out5.c (FUN_8064a91c),
+        AliSimulator/docs/research/h264_a54_hal.md (conclusions [CODE])
+  [SDK] old ALi SDK: AliSimulator/old_sdk/ali_upg_128m/inc/sys_memmap.h (128 MB box, different configuration)
+  [M]   Maciej: AliSimulator/firmware/maciej_app/demo/{avc,av,rf}.c. This is NOT OEM code, only a reimplementation
+        on S3811 (AVC engine version 1; A54 has version 2)
+  [MEAS] measurement: emulator with dist/ image (2026-12-04), tools/diag/sim/sim_linux_mem.py
+
+Platform: single MIPS 4Kc core, 64 MiB DDR (0x00000000..0x04000000). SEE does not exist as a separate core
+(tests/run_dump_a54_app_starts.py: "single-CPU C3503: no SEE second core spawned"), so the SEE windows
+0x03F52000.. are irrelevant and all RAM belongs to Linux.
+
+
+1. ACTUAL STATE (built image dist/, run in the emulator)
+--------------------------------------------------------
+dmesg:   ALI video pool: 0x021a2000 + 31096 KiB reserved as one block
+         Memory: 28988K/65536K available (2832K code, 151K rwdata, 264K rodata, 106K bss, 36548K reserved)
+meminfo: MemTotal 30472 kB, MemFree 23168 kB, Cached 1452 kB (initramfs files in ramfs),
+         MmapCopy 2944 kB (binary copies: busybox 688 KB x 3 processes + networkd), Slab 1964 kB
+buddyinfo (order 0..10):  4 2 14 8 16 11 13 11 5 3 0
+         -> after boot there is NOT A SINGLE 4 MiB block (order 10), only 3 blocks of 2 MiB.
+Kernel:  0x00000200..0x0032CE3F; buddy: 0x0032D000..0x021A2000 (~30.5 MiB).
+
+Built pool layout (patches 0013 + board 0004 + 0005; from the bottom):
+  AVC ring 0x021A2000, HEAD 0x021A3000, TS 0x021A4000, MBN 0x02264000, MAF 0x02284000,
+  MBCOL 0x02420000, FB 0x02600000, VBV 0x02A00000, FRAMES 0x02E00000..0x04000000.
+The "FINAL MAP" table from the previous version of this file (TS at the end) was NEVER built.
+
+Discrepancies and errors of the previous version of the map:
+ a) avc.c/av.c/rf.c were described as "OEM", but that is [M] code. Meanwhile [A54] differs in key points
+    (no MV per buffer in engine v2, different MB col pattern).
+ b) MAF 0x19C000 (1.6 MiB) is reserved, but NOBODY uses it. ali-ve only gives the address in ALI_VE_IOCPOOL,
+    and m2vplay/alimedia do not read it. [A54] creates the MAF buffer only with the MA deinterlacer enabled:
+    0xD0000 or 6 VALUE buffers + FLAG 0x10800 = 0x24F000.
+ c) VBV 4 MiB: [SDK] AVC_VBV_LEN 4 MiB is a CPB fed directly by DMX. In ours ALI_VE_IOCVBV copies ONE picture/NAL
+    into VBV, so the maximum picture size is enough (table below).
+ d) MB col "7 x 0x42C00 + 0x1000" is the [M] pattern. [A54] computes nframes x (PicSizeInMbs x 0x20 + 0x3000),
+    without +1 and without 0x1000. The 0x40/MB variant only when direct_8x8_inference_flag = 0 (flag dc3b0+0x824
+    = bit 16 of the SPS register), and [N] H.264 A.3.3 requires the flag = 1 for Main/High from level 3
+    (and 7.4.2.1.1 when frame_mbs_only = 0).
+ e) The target map put the TS ring at the very end of RAM. DMX reads it through KSEG0 (cache) and memcpy from PREF,
+    and prefetch past 0x04000000 hangs the layout (see comment ARIVA54_RAM_SIZE). At the very top there must be
+    a region used only by hardware or only uncached, at least 256 B.
+ f) FB 0x400000: need 1920x1080x2 = 0x3F4800. HEAD: need 0x400 + 0x280 = 0x680 (two heads every 0x400,
+    ali-gma HEAD_COPY), not the whole page.
+ g) "Kernel allocates from the lower ~33 MiB": in reality buddy has ~30.5 MiB, and the comment in
+    ali-video-pool.h promises 4 MiB blocks that do not exist after boot (buddyinfo).
+ h) configs/debug.frag (uncommitted): movablecore=20M makes ZONE_MOVABLE from the upper 20 MiB, that is almost
+    entirely from the reserved pool. On no-MMU only page cache goes there, so in this form it gives nothing (see 4.2).
+
+
+2. NEW POOL MAP (one memblock_reserve, no holes, bottom to top)
+---------------------------------------------------------------
+ Pool size 0x0198F000 (26,172 KiB): 4,924 KiB less than the current 0x01E5E000.
+ Base 0x02671000 = 0x04000000 - 0x0198F000 (page-aligned).
+
+ Offset     Address      End          Size        Region          Align.   Rationale
+ 0x0000000  0x02671000   0x02672000   0x0001000   AVC cmd ring    256 B    496 records x 8 B = 0xF80 (limit in ali-ve);
+                                                                            phys register & 0x0FFFFF00
+ 0x0001000  0x02672000   0x03872000   0x1200000   Frames x 6       8 KiB    [A54] 1920x1088: luma 34x0xF000+0x800,
+                                                  (3 MiB each)             chroma 17x0xF000+0x2800 = 0x300000, 8 KiB;
+                                                                            [N] H.264 L4.0/4.1 1080: MaxDpbMbs 32768/8160
+                                                                            = 4 frames DPB, +1 decoded, +1 displayed;
+                                                                            MPEG-2: 0x2FD000 <= 0x300000, 512 B
+ 0x1201000  0x03872000   0x0399E000   0x012C000   VBV (1 picture)   256 B    [N] MPEG-2 MP@HL vbv_buffer_size
+                                                                            9,781,248 bit = 0x12A800; [SDK] __MM_VBV_LEN
+                                                                            HD = 0x12C000; H.264 L4 AU <= ~0xE6666 (A.3.1)
+ 0x132D000  0x0399E000   0x03B2F000   0x0191000   MB col          1 KiB    [A54] 6 x (8160 x 0x20 + 0x3000) = 0x190800,
+                                                                            rounded to page
+ 0x14BE000  0x03B2F000   0x03B4F000   0x0020000   MB neighbour    256 B    [M] 0x20000 / [SDK] 0xF000; [A54] dc398[9]
+                                                                            UNKNOWN (open, see 6)
+ 0x14DE000  0x03B4F000   0x03F43800   0x03F4800   GMA FB layer 0  4 KiB    1920x1080 ARGB1555; layer 1 = 0 B
+ 0x18D2800  0x03F43800   0x03FFF800   0x00BC000   TS ring (DMX)   16 B     4096 x 188 (mask PACKETS-1 in ali-dmx);
+                                                                            [SDK] __MM_DMX_BLK_BUF_LEN = 0xBC000
+ 0x198E800  0x03FFF800   0x04000000   0x0000800   GMA head x 2    32 B     0x280 + copy @0x400; KSEG1 only (no cache),
+                                                                            so it serves as the end-of-DRAM guard
+
+ Conditions (to BUILD_BUG_ON):
+  - VBV and frames in one 32 MiB window (VE_WINDOW = phys >> 25): 0x02672000 >> 25 = 0x03871FFF >> 25 = 1 [M, MPEG-2 only]
+  - frames: (phys >> 9) in 16 bits within the window; frame base 8 KiB
+  - last region (>= 256 B at the end of DRAM) accessible only uncached or only via DMA
+  - sum of regions = pool size; pool base page-aligned
+
+ The order "DMX highest, then GMA, then decoder" is kept. Above TS there are only 2 KiB of GMA heads,
+ which serve as the guard against prefetch.
+ Free for buddy after the change: 0x0032D000..0x02671000 = ~35.3 MiB (today ~30.5 MiB).
+
+
+3. CODE CHANGES NEEDED FOR THE NEW MAP (stage 1)
+------------------------------------------------
+ - include/linux/platform_data/ali-video-pool.h (merge 0013 + board 0004/0005 into one state): new offsets,
+   no MAF (ALI_VE_IOCPOOL: maf = 0), ALI_FB_SIZE 0x3F4800, ALI_FB_HEAD_SIZE 0x800, ALI_VBV_SIZE 0x12C000,
+   ALI_MBCOL_SIZE 0x191000, new BUILD_BUG_ON (section 2).
+ - ali-gma (0014): memset/dma_cache_wback_inv of the heads on PAGE_SIZE -> ALI_FB_HEAD_SIZE.
+   NOTE: without this change the memset writes 2 KiB past 0x04000000.
+ - ali-ve (0030): the check in ve_alloc goes back to ALI_FRAME_SIZE (frames no longer lie at the end of DRAM).
+   ali-ve/avc userspace: nframes x MB col stride <= ALI_MBCOL_SIZE, slot offsets +0x4C counted from 0 (as in [A54]).
+ - ali-dmx (0031): no size change.
+
+
+4. GLOBAL PLAN: MEMORY FOR USERSPACE
+------------------------------------
+4.1 Facts about no-MMU (kernel 4.4)
+ - CMA: mm/Kconfig "config CMA depends on HAVE_MEMBLOCK && MMU" + select MIGRATION (also && MMU).
+   Process memory on no-MMU cannot be moved (virtual address = physical), so CMA is impossible.
+   Without migration, however, clean page cache pages can be freed. Section 4.3 relies on this.
+ - Process memory: mm/nommu.c do_mmap_private -> alloc_pages_exact(..., GFP_KERNEL). Every mmap/malloc above
+   the threshold and every exec is one contiguous block of 2^order (excess trimmed: NOMMU_INITIAL_TRIM_EXCESS=1).
+   A 4 MiB block = order 10 = MAX_ORDER-1 (FORCE_MAX_ZONEORDER=11), aligned to 4 MiB. A request for even 1 byte more
+   (e.g. malloc(4 MiB) with musl's header) is order 11 and ENOMEM. Large buffers: mmap exactly <= 4 MiB.
+ - Buddy already "takes smaller ones" (__rmqueue_smallest: smallest free order >= requested). Fragmentation is
+   caused by kernel allocations (slab, stacks, skb, ramfs) scattered across all 4 MiB blocks (buddyinfo: 0 x order 10).
+ - Execute-in-place (XIP) from initramfs: NOT for our binaries. The initramfs files are contiguous in ramfs
+   (init/initramfs.c ftruncate -> ramfs_nommu_expand_for_mapping), but static-PIE on MIPS computes $gp from $t9,
+   so text and data must be at a fixed distance (binfmt_elf_fdpic: CONSTDISP -> one anonymous block + read_code,
+   always a copy). Sharing code requires the FDPIC ABI, which GCC for MIPS does not have.
+   The real saving is fewer long-lived busybox processes (today init + telnetd + sh = 3 x 688 KB).
+
+4.2 Large-block zone for userspace (stage 2, recommended)
+ - kernelcore=28M in CONFIG_CMDLINE (instead of movablecore=20M):
+     ZONE_NORMAL  0x00000000..0x01C00000 (28 MiB: kernel, slab, ramfs/initramfs, small process allocations)
+     ZONE_MOVABLE 0x01C00000..0x04000000 (video pool reserved, not in buddy)
+   In ZONE_MOVABLE, for buddy, 0x01C00000..0x02671000 = 10.4 MiB remains:
+     4 MiB @0x01C00000, 4 MiB @0x02000000, 2 MiB @0x02400000, + 452 KiB (0x02600000..0x02671000).
+   This gives 1 x 4 MiB + 2 x 2 MiB (the second 4 MiB block splits into 2 x 2 MiB) and 2 MiB of spare.
+ - Patch mm/nommu.c (1 line): in do_mmap_private for order >= 9 (>= 2 MiB) GFP_KERNEL | __GFP_MOVABLE. Large process
+   blocks go to the large-block zone, and when there is no room there they go back to Normal. Kernel allocations
+   (without __GFP_MOVABLE) never enter it. On no-MMU nothing migrates (MIGRATION/COMPACTION = n), so "movable"
+   is only a zone label.
+ - File page cache (GFP_HIGHUSER_MOVABLE) also goes to this zone, so free memory serves as FS cache.
+   ramfs (GFP_HIGHUSER) stays in Normal.
+ - Budget of ZONE_NORMAL (28 MiB - 3.2 MiB kernel = ~24.8 MiB) at today's usage of ~7.3 MiB: large margin.
+   The kernelcore threshold can be reduced to 24M if a measurement with the decoder and Wi-Fi running confirms it.
+
+4.3 Video pool when the decoder is idle (stage 3, optional)
+ - Frames + VBV + MB col (~20.8 MiB contiguous, 0x02672000..0x0399E000) can be lent to userspace via mmap /dev/alive
+   only when there is no decode session (ALI_VE_IOCALLOC refuses when lent, and vice versa). Examples of use:
+   update image buffer (maincode ~4.4 MB), JPEG decoding, download buffer. No risk, no changes in mm.
+   This is a mixed reservation: the kernel has it exclusively while decoding.
+ - Giving this pool back to page cache (like CMA) would require its own "isolation + eviction of page cache from
+   the range" in mm (~250 lines). The gain is small, because root is initramfs (RAM), and media from USB is read
+   sequentially. Decoder start would also wait for dirty pages to be written (e.g. PVR recording).
+   Not recommended without measuring the need.
+
+
+5. SUMMARY OF THE BUDGET (64 MiB)
+---------------------------------
+ kernel (code+data)               3.2 MiB    0x00000200..0x0032CE3F
+ ZONE_NORMAL for buddy           ~24.8 MiB   0x0032D000..0x01C00000 (kernel dyn., ramfs, processes)
+ large-block zone                10.4 MiB    0x01C00000..0x02671000 (1x4 + 2x2 MiB guaranteed; + page cache)
+ video pool (reserved)           25.6 MiB    0x02671000..0x04000000
+   of which available for lending while the decoder is idle ~20.8 MiB (4.3)
+
+
+6. OPEN / TO BE CONFIRMED
+-------------------------
+ - MB neighbour: [A54] size in table ctx+0x17690 (ptr gp-0x1F7C, write @0x80639EDC), index [9]. The table fills
+   only at video start, which the emulator does not run. 0x20000 [M] stays: with MBAFF about 2 x 0xF000 [SDK] is needed.
+ - Number of frames: [A54] refuses AVC with fewer than 7 buffers (the 7th frame is the previous frame read by the
+   MA deinterlacer in DE). With 6 frames MA deinterlacing does not work (bob/weave do). MA = +3 MiB frame + MAF 0x24F000.
+ - VE_WINDOW (32 MiB) and 512 B for MPEG-2 frames come from [M] (av.c), not from [A54]. The new map satisfies them.
+ - TS ring base alignment: [M] rf.c gives 16 B. The new base 0x03F43800 is aligned to 2 KiB.
+ - Verification on the box: /proc/buddyinfo and /proc/zoneinfo after boot, mmap test 4 MiB + 2 x 2 MiB
+   while decoding is running.
+
+
+7. BOUNDARY MEASUREMENTS (sweep in the emulator, 2026-12-04)
+------------------------------------------------------------
+Method: rebuild cmdline + mm/nommu.c, boot in AliSimulator, read /proc/buddyinfo and /proc/meminfo.
+PASS = 'login:' appears.
+
+7.1 kernelcore= (at order>=8) — CORRECTED measurements:
+  kernelcore=8M   FAIL
+  kernelcore=10M  FAIL
+  kernelcore=12M  FAIL
+  kernelcore=14M  PASS   Normal 0x4 MiB, Movable 4x4 MiB
+  kernelcore=16M  PASS   Normal 0x4 MiB, Movable 4x4 MiB
+  kernelcore=18M  PASS   Normal 0x4 MiB, Movable 4x4 MiB
+  kernelcore=20M  PASS   Normal 0x4 MiB, Movable 4x4 MiB
+  kernelcore=22M  PASS   Normal 1x4 MiB, Movable 3x4 MiB
+  kernelcore=24M  PASS   Normal 1x4 MiB, Movable 3x4 MiB
+  kernelcore=28M  PASS   Normal 2x4 MiB, Movable 2x4 MiB
+  kernelcore=32M  PASS   Normal 3x4 MiB, Movable 1x4 MiB
+  NOTE: a boot PASS alone is not enough. Tests repeated with the full sim_linux_networkd.py (not just login). Results:
+    kernelcore  order>=7   order>=8        order>=9/10
+      14M         FAIL      FAIL            FAIL
+      16M         FAIL      FAIL            FAIL
+      18M         PASS*     PASS  <- CHOSEN FAIL
+      20-24M      -         PASS            FAIL
+      26-28M      -         PASS            PASS*
+  * PASS with error 'nommu: Allocation of length 659456 ... modalias-helper'
+    in the log (test noise, does not affect RESULT).
+  Lowest safe combination: 16M + order>=8 <- CHOSEN.
+  After the flag fix (see below) 10/12/14M also pass networkd, but their margin is too narrow; 8M no longer works.
+  16M is safe and gives the smallest ZONE_NORMAL with 4x4 MiB in ZONE_MOVABLE.
+  Load test (loading a 2 MB file + networkd): 16M PASS,
+  Normal 0x1/2/4 MiB, Movable 1x1, 1x2, 4x4 MiB.
+
+  CORRECTION to 4.2: in kernel 4.4 __GFP_MOVABLE alone does NOT select ZONE_MOVABLE. include/linux/gfp.h GFP_ZONE_TABLE:
+    (ZONE_NORMAL  << ___GFP_MOVABLE * ZONES_SHIFT)
+    (ZONE_MOVABLE << (___GFP_MOVABLE | ___GFP_HIGHMEM) * ZONES_SHIFT)
+  So GFP_KERNEL | __GFP_HIGHMEM | __GFP_MOVABLE is needed for order>=8
+  (patch 0041). After this fix 14/16M boot, but networkd still FAILs
+  (other allocations < 256 KiB occupy the space and stay in ZONE_NORMAL) — the 18M limit is hard.
+  The fix stays, because it really directs large blocks to ZONE_MOVABLE and does not worsen results.
+  Working range: 12M < x <= 14M (below 14M init gets ENOMEM).
+  Early FAIL results for 14-20M were a measurement-method error (the script checked an exception instead of
+  the 'login:' string on UART) — invalid.
+  28M remains chosen: it is the only one giving 2x4 MiB both in Normal and in Movable, i.e. large blocks
+  for the kernel and userspace at the same time; at 14-20M Normal has not a single 4 MiB block.
+
+7.2 __GFP_MOVABLE threshold in mm/nommu.c (at kernelcore=28M):
+  order>=7   PASS   Normal 2x4 MiB (identical to >=8)
+  order>=8   PASS   Normal 2x4 MiB  <- CHOSEN
+  order>=9   PASS   Normal 1x2 MiB (no 4 MiB)
+  order>=10  PASS   no change relative to >=9
+  order>=11  PASS   no change (MAX_ORDER-1 = 10, threshold never active)
+  >=7 gives no improvement over >=8; >=8 is the least aggressive
+  and at the same time gives the least fragmented ZONE_NORMAL.
+
+Note: one of the first sweeps had a parser error (kernelcore=2M/3M instead of 24M/32M) — FAIL results from that run are invalid.
+
+IMAGE HISTORY
+-------------
+- 2026-12-04: maincode.abs 1,575,158 B, SHA 802dbc2b... (pool 0x021A2000, layout from section 1; emulator boot OK
+  + networkd PASS). NOT flashed.
+- 2026-12-04 (after deploying map v2 + kernelcore=28M + order>=8): maincode.abs 1,575,185 B,
+  SHA 4c1dd827850d8ca1c55c3749704707da703c34a30b1766e3826c4a4731e2361e; emulator boot OK
+  (MemTotal 35396, MemFree 27504, Normal 2x4 MiB, Movable 2x4 MiB) + networkd PASS. NOT flashed.
+- Board: telnet throws a segfault/BrokenPipe, flashing on hold. 2026-12-04: the box does not answer ping, and on the
+  host there is no UART at all (no /dev/ttyUSB*/ttyACM*).

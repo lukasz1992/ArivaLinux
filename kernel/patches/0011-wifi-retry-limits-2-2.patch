@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ALiLinux SDK <sdk@localhost>
+Date: Tue, 22 Dec 2026 20:00:00 +0100
+Subject: [PATCH] 0011-wifi-retry-limits-2-2
+
+cfg80211: a retry limit of 2 for short and long frames (were the MIB defaults 7 and 4), as rt2800 of Linux 7.3 sets
+for itself; here for every driver.  A lost frame is left to the upper layers instead of queueing everything behind it.
+rt2800: the limits 15/31 written at init are gone, mac80211 overwrites them as soon as the interface is up.
+---
+diff --git a/drivers/net/wireless/rt2x00/rt2800lib.c b/drivers/net/wireless/rt2x00/rt2800lib.c
+--- a/drivers/net/wireless/rt2x00/rt2800lib.c
++++ b/drivers/net/wireless/rt2x00/rt2800lib.c
+@@ -4723,8 +4723,7 @@ static int rt2800_init_registers(struct rt2x00_dev *rt2x00dev)
+ 	rt2800_register_write(rt2x00dev, PBF_MAX_PCNT, 0x1f3fbf9f);
+ 
+ 	rt2800_register_read(rt2x00dev, TX_RTY_CFG, &reg);
+-	rt2x00_set_field32(&reg, TX_RTY_CFG_SHORT_RTY_LIMIT, 15);
+-	rt2x00_set_field32(&reg, TX_RTY_CFG_LONG_RTY_LIMIT, 31);
++	/* the retry limits: rt2800_config_retry_limit(), from mac80211 */
+ 	rt2x00_set_field32(&reg, TX_RTY_CFG_LONG_RTY_THRE, 2000);
+ 	rt2x00_set_field32(&reg, TX_RTY_CFG_NON_AGG_RTY_MODE, 0);
+ 	rt2x00_set_field32(&reg, TX_RTY_CFG_AGG_RTY_MODE, 0);
+diff --git a/net/wireless/core.c b/net/wireless/core.c
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@ -462,8 +462,12 @@ use_default_name:
+ 	 * Fragmentation and RTS threshold are disabled by default with the
+ 	 * special -1 value.
+ 	 */
+-	rdev->wiphy.retry_short = 7;
+-	rdev->wiphy.retry_long = 4;
++	/*
++	 * Not the MIB defaults (7 and 4): a frame the air loses is left to the
++	 * upper layers instead of holding up everything queued behind it.
++	 */
++	rdev->wiphy.retry_short = 2;
++	rdev->wiphy.retry_long = 2;
+ 	rdev->wiphy.frag_threshold = (u32) -1;
+ 	rdev->wiphy.rts_threshold = (u32) -1;
+ 	rdev->wiphy.coverage_class = 0;

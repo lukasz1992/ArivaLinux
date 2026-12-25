@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ALiLinux SDK <sdk@localhost>
+Date: Tue, 22 Dec 2026 20:00:00 +0100
+Subject: [PATCH] 0012-rt2x00-usb-errors
+
+rt2x00 USB: error handling after Linux 7.3
+- more than 3 vendor requests in a row with -EPROTO/-ETIMEDOUT: the device is gone (4.4: only -ENODEV, every request was
+  repeated until its timeout).  Unlike 7.3 a request that succeeds clears the count.
+- asynchronous register reads are anchored and killed before the queues are freed; the workqueue and the tx status fifo
+  are freed after that, not before.
+- one module (rt2800usb only): without the 4-byte alignment of the frame, which only the PCI drivers used.  The host
+  controller driver aligns USB buffers (0005).  The L2 padding stays: it is the frame format of the chip.
+---
+diff --git a/drivers/net/wireless/rt2x00/rt2x00.h b/drivers/net/wireless/rt2x00/rt2x00.h
+--- a/drivers/net/wireless/rt2x00/rt2x00.h
++++ b/drivers/net/wireless/rt2x00/rt2x00.h
+@@ -38,6 +38,7 @@
+ #include <linux/kfifo.h>
+ #include <linux/hrtimer.h>
+ #include <linux/average.h>
++#include <linux/usb.h>
+ 
+ #include <net/mac80211.h>
+ 
+@@ -1010,6 +1011,12 @@ struct rt2x00_dev {
+ 
+ 	/* Extra TX headroom required for alignment purposes. */
+ 	unsigned int extra_tx_headroom;
++
++	/* USB: vendor requests that failed in a row with -EPROTO/-ETIMEDOUT */
++	unsigned int num_proto_errs;
++
++	/* USB: asynchronous register reads in flight */
++	struct usb_anchor anchor;
+ };
+ 
+ struct rt2x00_bar_list_entry {
+diff --git a/drivers/net/wireless/rt2x00/rt2x00dev.c b/drivers/net/wireless/rt2x00/rt2x00dev.c
+--- a/drivers/net/wireless/rt2x00/rt2x00dev.c
++++ b/drivers/net/wireless/rt2x00/rt2x00dev.c
+@@ -1066,8 +1066,10 @@ static int rt2x00lib_probe_hw(struct rt2x00_dev *rt2x00dev)
+ 	 */
+ 	if (rt2x00_has_cap_flag(rt2x00dev, REQUIRE_L2PAD))
+ 		rt2x00dev->hw->extra_tx_headroom += RT2X00_L2PAD_SIZE;
++#ifndef RT2X00_ONE_MODULE
+ 	else if (rt2x00_has_cap_flag(rt2x00dev, REQUIRE_DMA))
+ 		rt2x00dev->hw->extra_tx_headroom += RT2X00_ALIGN_SIZE;
++#endif
+ 
+ 	/*
+ 	 * Tell mac80211 about the size of our private STA structure.
+@@ -1443,13 +1445,6 @@ void rt2x00lib_remove_dev(struct rt2x00_dev *rt2x00dev)
+ 		cancel_work_sync(&rt2x00dev->rxdone_work);
+ 		cancel_work_sync(&rt2x00dev->txdone_work);
+ 	}
+-	if (rt2x00dev->workqueue)
+-		destroy_workqueue(rt2x00dev->workqueue);
+-
+-	/*
+-	 * Free the tx status fifo.
+-	 */
+-	kfifo_free(&rt2x00dev->txstatus_fifo);
+ 
+ 	/*
+ 	 * Kill the tx status tasklet.
+@@ -1465,6 +1460,18 @@ void rt2x00lib_remove_dev(struct rt2x00_dev *rt2x00dev)
+ 	 */
+ 	rt2x00lib_uninitialize(rt2x00dev);
+ 
++	/*
++	 * Only now: until its URBs are dead the driver can still queue work and
++	 * write to the fifo.
++	 */
++	if (rt2x00dev->workqueue)
++		destroy_workqueue(rt2x00dev->workqueue);
++
++	/*
++	 * Free the tx status fifo.
++	 */
++	kfifo_free(&rt2x00dev->txstatus_fifo);
++
+ 	/*
+ 	 * Free extra components
+ 	 */
+diff --git a/drivers/net/wireless/rt2x00/rt2x00queue.c b/drivers/net/wireless/rt2x00/rt2x00queue.c
+--- a/drivers/net/wireless/rt2x00/rt2x00queue.c
++++ b/drivers/net/wireless/rt2x00/rt2x00queue.c
+@@ -145,6 +145,7 @@ void rt2x00queue_free_skb(struct queue_entry *entry)
+ 	entry->skb = NULL;
+ }
+ 
++#ifndef RT2X00_ONE_MODULE	/* DMA of the PCI drivers; for USB the host controller driver aligns */
+ void rt2x00queue_align_frame(struct sk_buff *skb)
+ {
+ 	unsigned int frame_length = skb->len;
+@@ -157,6 +158,7 @@ void rt2x00queue_align_frame(struct sk_buff *skb)
+ 	memmove(skb->data, skb->data + align, frame_length);
+ 	skb_trim(skb, frame_length);
+ }
++#endif /* RT2X00_ONE_MODULE */
+ 
+ /*
+  * H/W needs L2 padding between the header and the paylod if header size
+@@ -662,8 +664,10 @@ int rt2x00queue_write_tx_frame(struct data_queue *queue, struct sk_buff *skb,
+ 	 */
+ 	if (rt2x00_has_cap_flag(queue->rt2x00dev, REQUIRE_L2PAD))
+ 		rt2x00queue_insert_l2pad(skb, txdesc.header_length);
++#ifndef RT2X00_ONE_MODULE
+ 	else if (rt2x00_has_cap_flag(queue->rt2x00dev, REQUIRE_DMA))
+ 		rt2x00queue_align_frame(skb);
++#endif
+ 
+ 	/*
+ 	 * That function must be called with bh disabled.
+diff --git a/drivers/net/wireless/rt2x00/rt2x00usb.c b/drivers/net/wireless/rt2x00/rt2x00usb.c
+--- a/drivers/net/wireless/rt2x00/rt2x00usb.c
++++ b/drivers/net/wireless/rt2x00/rt2x00usb.c
+@@ -31,6 +31,26 @@
+ #include "rt2x00.h"
+ #include "rt2x00usb.h"
+ 
++/*
++ * True when the device is gone: the host controller says so, or more than three
++ * requests in a row got no valid answer.
++ */
++static bool rt2x00usb_check_usb_error(struct rt2x00_dev *rt2x00dev, int status)
++{
++	if (status == -ENODEV || status == -ENOENT)
++		return true;
++
++	if (!test_bit(DEVICE_STATE_STARTED, &rt2x00dev->flags))
++		return false;
++
++	if (status == -EPROTO || status == -ETIMEDOUT)
++		rt2x00dev->num_proto_errs++;
++	else
++		rt2x00dev->num_proto_errs = 0;
++
++	return rt2x00dev->num_proto_errs > 3;
++}
++
+ /*
+  * Interfacing with the HW.
+  */
+@@ -54,10 +74,13 @@ int rt2x00usb_vendor_request(struct rt2x00_dev *rt2x00dev,
+ 		status = usb_control_msg(usb_dev, pipe, request, requesttype,
+ 					 value, offset, buffer, buffer_length,
+ 					 timeout / 2);
+-		if (status >= 0)
++		if (status >= 0) {
++			/* only errors in a row count */
++			rt2x00dev->num_proto_errs = 0;
+ 			return 0;
++		}
+ 
+-		if (status == -ENODEV) {
++		if (rt2x00usb_check_usb_error(rt2x00dev, status)) {
+ 			/* Device has disappeared. */
+ 			clear_bit(DEVICE_STATE_PRESENT, &rt2x00dev->flags);
+ 			break;
+@@ -171,8 +194,11 @@ static void rt2x00usb_register_read_async_cb(struct urb *urb)
+ {
+ 	struct rt2x00_async_read_data *rd = urb->context;
+ 	if (rd->callback(rd->rt2x00dev, urb->status, le32_to_cpu(rd->reg))) {
+-		if (usb_submit_urb(urb, GFP_ATOMIC) < 0)
++		usb_anchor_urb(urb, &rd->rt2x00dev->anchor);
++		if (usb_submit_urb(urb, GFP_ATOMIC) < 0) {
++			usb_unanchor_urb(urb);
+ 			kfree(rd);
++		}
+ 	} else
+ 		kfree(rd);
+ }
+@@ -185,6 +211,10 @@ void rt2x00usb_register_read_async(struct rt2x00_dev *rt2x00dev,
+ 	struct urb *urb;
+ 	struct rt2x00_async_read_data *rd;
+ 
++	/* no new reads once rt2x00usb_uninitialize() may be running */
++	if (!test_bit(DEVICE_STATE_PRESENT, &rt2x00dev->flags))
++		return;
++
+ 	rd = kmalloc(sizeof(*rd), GFP_ATOMIC);
+ 	if (!rd)
+ 		return;
+@@ -206,8 +236,11 @@ void rt2x00usb_register_read_async(struct rt2x00_dev *rt2x00dev,
+ 	usb_fill_control_urb(urb, usb_dev, usb_rcvctrlpipe(usb_dev, 0),
+ 			     (unsigned char *)(&rd->cr), &rd->reg, sizeof(rd->reg),
+ 			     rt2x00usb_register_read_async_cb, rd);
+-	if (usb_submit_urb(urb, GFP_ATOMIC) < 0)
++	usb_anchor_urb(urb, &rt2x00dev->anchor);
++	if (usb_submit_urb(urb, GFP_ATOMIC) < 0) {
++		usb_unanchor_urb(urb);
+ 		kfree(rd);
++	}
+ 	usb_free_urb(urb);
+ }
+ EXPORT_SYMBOL_GPL(rt2x00usb_register_read_async);
+@@ -315,7 +348,7 @@ static bool rt2x00usb_kick_tx_entry(struct queue_entry *entry, void *data)
+ 
+ 	status = usb_submit_urb(entry_priv->urb, GFP_ATOMIC);
+ 	if (status) {
+-		if (status == -ENODEV)
++		if (rt2x00usb_check_usb_error(rt2x00dev, status))
+ 			clear_bit(DEVICE_STATE_PRESENT, &rt2x00dev->flags);
+ 		set_bit(ENTRY_DATA_IO_FAILED, &entry->flags);
+ 		rt2x00lib_dmadone(entry);
+@@ -404,7 +437,7 @@ static bool rt2x00usb_kick_rx_entry(struct queue_entry *entry, void *data)
+ 
+ 	status = usb_submit_urb(entry_priv->urb, GFP_ATOMIC);
+ 	if (status) {
+-		if (status == -ENODEV)
++		if (rt2x00usb_check_usb_error(rt2x00dev, status))
+ 			clear_bit(DEVICE_STATE_PRESENT, &rt2x00dev->flags);
+ 		set_bit(ENTRY_DATA_IO_FAILED, &entry->flags);
+ 		rt2x00lib_dmadone(entry);
+@@ -736,6 +769,15 @@ void rt2x00usb_uninitialize(struct rt2x00_dev *rt2x00dev)
+ {
+ 	struct data_queue *queue;
+ 
++	/*
++	 * A register read that completes may start the timer or queue the work
++	 * again, so the reads go first.
++	 */
++	usb_kill_anchored_urbs(&rt2x00dev->anchor);
++	hrtimer_cancel(&rt2x00dev->txstatus_timer);
++	cancel_work_sync(&rt2x00dev->rxdone_work);
++	cancel_work_sync(&rt2x00dev->txdone_work);
++
+ 	queue_for_each(rt2x00dev, queue)
+ 		rt2x00usb_free_entries(queue);
+ }
+@@ -807,6 +849,7 @@ int rt2x00usb_probe(struct usb_interface *usb_intf,
+ 
+ 	rt2x00_set_chip_intf(rt2x00dev, RT2X00_CHIP_INTF_USB);
+ 
++	init_usb_anchor(&rt2x00dev->anchor);
+ 	INIT_WORK(&rt2x00dev->rxdone_work, rt2x00usb_work_rxdone);
+ 	INIT_WORK(&rt2x00dev->txdone_work, rt2x00usb_work_txdone);
+ 	hrtimer_init(&rt2x00dev->txstatus_timer, CLOCK_MONOTONIC,
