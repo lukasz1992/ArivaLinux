@@ -25,9 +25,10 @@
 #include "pvrd.h"
 #include "rec.h"
 #include "ts.h"
+#include "../common/arena_use.h"
 
 #define EV_SLOTS	16
-#define EV_TEXT		200			/* longest event text, with the NUL */
+#define EV_TEXT		320			/* longest event text, with the NUL */
 
 static const char *sock_path = PVRD_SOCK;
 static volatile sig_atomic_t quit_req;
@@ -98,7 +99,7 @@ void ev_flush(void)
 		pthread_mutex_unlock(&evmu);
 		if (lost)
 			ctl_event("error events lost (queue full)");
-		ctl_event(t);
+		ctl_event("%s", t);
 	}
 }
 
@@ -116,6 +117,17 @@ static int split(char *s, char **argv, int max)
 		}
 		if (n == max)
 			return -1;
+		if (*s == '"') {		/* a word with blanks in it (a file name) */
+			argv[n++] = ++s;
+			while (*s && *s != '"')
+				s++;
+			if (!*s)
+				return -2;
+			*s++ = 0;
+			if (*s && *s != ' ')	/* the closing quote ends the word */
+				return -2;
+			continue;
+		}
 		argv[n++] = s;
 		while (*s && *s != ' ')
 			s++;
@@ -130,7 +142,7 @@ static int parse_num(const char *s, unsigned long *v)
 	const char *d = hex ? s + 2 : s;
 	char *e;
 
-	if (!*d || (!hex && (*d < '0' || *d > '9')) || (hex && !*d))
+	if (!*d || (!hex && (*d < '0' || *d > '9')))
 		return -1;
 	errno = 0;
 	*v = strtoul(d, &e, hex ? 16 : 10);
@@ -181,7 +193,7 @@ static int parse_limit(const char *s, uint64_t *bytes, unsigned *secs)
 	return *bytes ? 0 : -1;
 }
 
-/* FILE: an absolute path of printable characters (it is shown in events and replies) */
+/* FILE: an absolute path without control characters or " (UTF-8 and blanks are fine: it is shown in events) */
 static int valid_file(const char *s)
 {
 	size_t i, n = strlen(s);
@@ -189,7 +201,10 @@ static int valid_file(const char *s)
 	if (s[0] != '/' || n < 2 || n > 199 || s[n - 1] == '/')
 		return 0;
 	for (i = 0; i < n; i++)
-		if (s[i] <= 0x20 || s[i] >= 0x7F)
+		if ((unsigned char)s[i] < 0x20 || s[i] == 0x7F || s[i] == '"')
+			return 0;
+	for (i = 0; i + 2 < n; i++)	/* no ".." on the way */
+		if (s[i] == '/' && s[i + 1] == '.' && s[i + 2] == '.' && (i + 3 == n || s[i + 3] == '/'))
 			return 0;
 	return 1;
 }
@@ -214,7 +229,7 @@ static void cmd_record(struct ctl_client *k, int argc, char **argv)
 		return;
 	}
 	if (!valid_file(argv[1])) {
-		ctl_end(k, "err record: FILE must be an absolute path of printable characters, 199 bytes at most");
+		ctl_end(k, "err record: FILE must be an absolute path of at most 199 bytes, no control characters");
 		return;
 	}
 	memset(&rq, 0, sizeof(rq));
@@ -258,7 +273,6 @@ static void cmd_record(struct ctl_client *k, int argc, char **argv)
 				ctl_end(k, "err record: bad limit (Ns, or N[K|M|G] bytes)");
 				return;
 			}
-#ifdef PVRD_TEST
 		} else if (!strncmp(argv[i], "pmt=", 4)) {
 			unsigned pid;
 
@@ -267,7 +281,6 @@ static void cmd_record(struct ctl_client *k, int argc, char **argv)
 				return;
 			}
 			rq.pmt = (uint16_t)pid;
-#endif
 		} else {
 			ctl_end(k, "err record: unknown option %s", argv[i]);
 			return;
@@ -347,7 +360,7 @@ void ctl_command(struct ctl_client *k, char *line)
 	int argc = split(line, argv, 16);
 
 	if (argc < 0) {
-		ctl_end(k, "err too many arguments");
+		ctl_end(k, argc == -2 ? "err unterminated \"" : "err too many arguments");
 		return;
 	}
 	if (argc == 0) {
@@ -415,6 +428,10 @@ static void on_signal(int sig)
 
 int main(int argc, char **argv)
 {
+	/* two chunks of the recording (rec_reserve), and the rest: stacks of 16 KiB, small things */
+	static const size_t regions[] = { 192 << 10, 192 << 10, 124 << 10, 0 };
+
+	arena_take("pvrd", regions);
 	struct sigaction sa;
 	uint64_t next_sec;
 	int ls, opt;
@@ -477,7 +494,8 @@ int main(int argc, char **argv)
 		say("pvrd: pipe: %s", strerror(errno));
 		return 1;
 	}
-	ls = ctl_listen(sock_path);
+	rec_reserve();		/* while memory is in one piece */
+	ls = ctl_open(sock_path);
 	if (ls < 0) {
 		say("pvrd: %s: %s", sock_path, strerror(errno));
 		return 1;
@@ -510,8 +528,10 @@ int main(int argc, char **argv)
 			ctl_accept(ls);
 		if (k > 0)
 			ctl_input(p + 2, n - 2);
-		if (rec_tick())
+		if (rec_tick()) {
 			on_finished();
+			arena_report();
+		}
 		if (mono_ns() >= next_sec) {
 			rec_second();
 			next_sec = mono_ns() + 1000000000ULL;

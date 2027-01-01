@@ -39,7 +39,7 @@ static char g_lang[4];		/* the picked audio PID's language (psi_run) */
 /* the PSI loop of core/play.c on n packets */
 static void psi_run(const uint8_t *d, size_t n, int print)
 {
-	struct psi *pat = calloc(2, sizeof(*pat)), *pmt = pat + 1;
+	struct psi_find *find = calloc(1, sizeof(*find));
 
 	nstreams = 0;
 	pmt_pid = 0xffff;
@@ -49,20 +49,16 @@ static void psi_run(const uint8_t *d, size_t n, int print)
 		const uint8_t *pkt = d + i;
 
 		if (pkt[0] != 0x47) continue;
-		if (pid_of(pkt) == 0 && psi_feed(pat, pkt)) parse_pat(pat->buf, pat->len);
-		if (pmt_pid != 0xffff && pid_of(pkt) == pmt_pid && psi_feed(pmt, pkt)) {
-			parse_pmt(pmt->buf, pmt->len);
-			if (nstreams) {
-				g_lang[0] = 0;
-				info_pmt_lang(pmt->buf, pmt->len, pick(1), g_lang);
-				break;
-			}
+		if (psi_find(find, pkt)) {
+			g_lang[0] = 0;
+			info_pmt_lang(find->pmt.buf, find->pmt.len, pick(1), g_lang);
+			break;
 		}
 	}
 	if (print)
 		printf("  PMT 0x%04x PCR 0x%04x streams %d video 0x%04x audio 0x%04x\n", pmt_pid, pcr_pid, nstreams, pick(0),
 		       pick(1));
-	free(pat);
+	free(find);
 }
 
 /* the PID's PES payload (the elementary stream), at most max bytes */

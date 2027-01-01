@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include "audio_dec.h"
 #include "audio_state.h"
+#include "pages.h"
 
 union audio_dec_state {
     struct mp2_state mp2;
@@ -17,7 +18,7 @@ int audio_dec_open(void)
 {
     if (state)
         return 0;
-    state = calloc(1, sizeof(*state));
+    state = pages_alloc(sizeof(*state));	/* (some 115 KiB, zeroed: core/pool.c) */
     if (!state)
         return -1;
     mp2_attach(&state->mp2);
@@ -29,6 +30,6 @@ int audio_dec_open(void)
 
 void audio_dec_close(void)
 {
-    free(state);
+    pages_free(state, sizeof(*state));
     state = NULL;
 }

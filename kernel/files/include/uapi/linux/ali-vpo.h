@@ -42,7 +42,8 @@
 
 struct ali_vpo_config {
 	__u16 width, height;		/* coded picture size (the decoder's, sets the line stride) */
-	__u16 crop_x, crop_y, crop_w, crop_h;	/* ignored, use sysfs (crop) */
+	__u16 crop_x, crop_y, crop_w, crop_h;	/* the part of it the stream wants shown (dar is of that part);
+						 * crop_w == 0: all of it.  The sysfs crop, when set, goes first */
 	__s16 dst_x, dst_y;		/* ignored, use sysfs (window) */
 	__u16 dst_w, dst_h;		/* ignored, use sysfs (window) */
 	__u8 codec;			/* ALI_VPO_CODEC_* */
@@ -116,7 +117,8 @@ struct ali_vpo_clock {
  * ALI_VPO_IOCSTC: set the FREE clock to stc (90 kHz) now, running or held (ALI_VPO_STC_HOLD).  For an audio master:
  * the player steers the video clock by the sound card's position and holds it while the sound waits for input, so
  * a slow source stalls both instead of pulling them apart.  A held clock keeps the shown picture.  Only for
- * ALI_VPO_CLOCK_FREE (EINVAL otherwise); ALI_VPO_IOCCLOCK and IOCFLUSH go back to "starts at the first picture".
+ * ALI_VPO_CLOCK_FREE (EINVAL otherwise); ALI_VPO_IOCCLOCK with another source and IOCFLUSH go back to "starts at the first
+ * picture".
  */
 struct ali_vpo_stc {
 	__s64 stc;

@@ -34,7 +34,7 @@
  *   +7A divider (b7 broadcast), +7B low count.
  *
  * Interfaces (on the platform device, /sys/devices/platform/ali-hdmi/):
- *   mode       rw  720p50 720p60 1080i50 1080i60 1080p50 1080p60, or "auto" (best mode the TV lists, 50 Hz first);
+ *   mode       rw  720p50 720p60 1080i50 1080i60 1080p50 1080p60 1080p5994, or "auto" (best mode the TV lists, 50 Hz first);
  *                  a DVI sink gets no interlaced mode (refused here, replaced by the progressive one at plug-in)
  *   modes      ro  the modes, '*' = listed by the TV's EDID
  *   connected  ro  0/1 (hot plug)
@@ -187,6 +187,8 @@ static const struct ali_mode ali_modes[] = {
 	MODE(1080i60, 1920, 1080, 1, 60, 5,  TMDS_74,  2, 2200, 44, 148, 1125, 5, 15, 0x7FFF, 0x7FFF),
 	MODE(1080p50, 1920, 1080, 0, 50, 31, TMDS_148, 3, 2640, 44, 148, 1125, 5, 36, 0x7FFF, 0x7FFF),
 	MODE(1080p60, 1920, 1080, 0, 60, 16, TMDS_148, 3, 2200, 44, 148, 1125, 5, 36, 0x7FFF, 0x7FFF),
+	/* 59.946 Hz for 29.97 material, the line 2 pixels longer at the same clock (no fractional PLL known) */
+	MODE(1080p5994, 1920, 1080, 0, 60, 16, TMDS_148, 3, 2202, 44, 148, 1125, 5, 36, 0x7FFF, 0x7FFF),
 };
 /* "auto": the first of these the TV lists (50 Hz first, progressive before interlaced) */
 static const char * const ali_auto_order[] = {
@@ -219,6 +221,7 @@ struct ali_hdmi {
 	const struct ali_mode *mode;
 	u8 phy_cal;			/* OTP PHY calibration (0: none) */
 	bool auto_mode, connected, transmitting;
+	bool off;			/* sysfs "output": no picture and sound out, CEC stays */
 	struct ali_hdmi_audio audio;	/* from the sound driver (ali_display_set_audio) */
 	enum { SINK_NONE, SINK_DVI, SINK_HDMI } sink;
 	u8 edid[256];
@@ -709,6 +712,8 @@ static void ali_start_tx(struct ali_hdmi *h)
 	tx_m(h, CEC_CTRL, 0xFF, 0);
 	tx_m(h, CEC_OPT2, 0x04, 0);				/* CEC out of reset */
 	ali_cec_biu(h);
+	if (h->off)
+		return;
 	tx_m(h, TX_CFG1, 0x04, dvi ? 0x04 : 0);
 	tx_m(h, TX_CFG6, 0, CFG6_PORD_MASK);
 	tx_m(h, TX_CTRL, CTRL_PDB, 0);
@@ -1294,6 +1299,40 @@ static ssize_t mode_store(struct device *d, struct device_attribute *a, const ch
 }
 static DEVICE_ATTR_RW(mode);
 
+/* 0: the output goes dark (standby), CEC keeps working; 1: back */
+static ssize_t output_show(struct device *d, struct device_attribute *a, char *buf)
+{
+	struct ali_hdmi *h = dev_get_drvdata(d);
+
+	return sprintf(buf, "%d\n", !h->off);
+}
+
+static ssize_t output_store(struct device *d, struct device_attribute *a, const char *buf, size_t n)
+{
+	struct ali_hdmi *h = dev_get_drvdata(d);
+	bool on;
+	int ret = strtobool(buf, &on);
+
+	if (ret)
+		return ret;
+	mutex_lock(&h->lock);
+	if (on && h->off) {
+		h->off = false;
+		if (h->connected)
+			ali_start_tx(h);
+	} else if (!on && !h->off) {
+		h->off = true;
+		if (h->transmitting) {
+			ali_gcp(h, true);
+			msleep(50);
+			ali_stop_tx(h);
+		}
+	}
+	mutex_unlock(&h->lock);
+	return n;
+}
+static DEVICE_ATTR_RW(output);	/* (not "power": the driver core has that directory) */
+
 static ssize_t modes_show(struct device *d, struct device_attribute *a, char *buf)
 {
 	struct ali_hdmi *h = dev_get_drvdata(d);
@@ -1373,7 +1412,8 @@ static ssize_t edid_read(struct file *f, struct kobject *kobj, struct bin_attrib
 static BIN_ATTR_RO(edid, 256);
 
 static struct attribute *ali_hdmi_attrs[] = {
-	&dev_attr_mode.attr, &dev_attr_modes.attr, &dev_attr_connected.attr, &dev_attr_sink.attr,
+	&dev_attr_mode.attr,
+	&dev_attr_output.attr, &dev_attr_modes.attr, &dev_attr_connected.attr, &dev_attr_sink.attr,
 	&dev_attr_irq_stats.attr, &dev_attr_cec_phys_addr.attr, &dev_attr_cec_logical_addr.attr, NULL,
 };
 static struct bin_attribute *ali_hdmi_bin_attrs[] = { &bin_attr_edid, NULL };
@@ -1499,7 +1539,7 @@ static int ali_hdmi_remove(struct platform_device *pdev)
 static struct platform_driver ali_hdmi_driver = {
 	.probe	= ali_hdmi_probe,
 	.remove	= ali_hdmi_remove,
-	.driver	= { .name = "ali-hdmi" },
+	.driver	= { .name = "ali-hdmi", .suppress_bind_attrs = true },	/* /dev/cec0 may be open */
 };
 module_platform_driver(ali_hdmi_driver);
 

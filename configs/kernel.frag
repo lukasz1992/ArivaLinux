@@ -2,7 +2,8 @@
 # Firmware: not built into the kernel.  scripts/pack-modules.py copies the files a shipped module names in its modinfo
 # (rt2870.bin, mt7601u.bin, rtlwifi/) into the rootfs /lib/firmware, where the kernel's own file loader finds them.
 # CONFIG_EXTRA_FIRMWARE is empty.
-# WiFi: RT5370 (rt2800usb) and MT7601U, modules (see "Driver modules").  The in-tree rtl8xxxu of 4.4 stays off (it knows
+# WiFi: RT5370 (rt2800usb), module (see "Driver modules").  MT7601U is the backport in extras/mt7601u (the in-tree
+# one stays off).  The in-tree rtl8xxxu of 4.4 stays off (it knows
 # only RTL8723AU and RTL8188CU/8192CU): Realtek dongles (8188E/F, 8192E/F, 8710B, 8723A/B) use the backport in
 # extras/rtl8xxxu (EXTRAS in sdk.conf, built by scripts/30-kernel.sh).
 CONFIG_RT2800USB_RT53XX=y
@@ -78,7 +79,7 @@ CONFIG_RT2800USB=m
 CONFIG_RT2800USB_ONE_MODULE=y
 # CONFIG_RTL8XXXU is not set
 CONFIG_WL_MEDIATEK=y
-CONFIG_MT7601U=m
+# CONFIG_MT7601U is not set
 
 # trim: no IPsec/LRO/diagnostics, no USB HID, no vendor tuner helpers
 # CONFIG_XFRM is not set
@@ -99,7 +100,7 @@ CONFIG_MT7601U=m
 # CONFIG_MEDIA_TUNER_XC5000 is not set
 # CONFIG_MEDIA_TUNER_XC4000 is not set
 # CONFIG_MEDIA_TUNER_MC44S803 is not set
-CONFIG_LOG_BUF_SHIFT=16
+CONFIG_LOG_BUF_SHIFT=14
 
 # CONFIG_MEDIA_TUNER_TEA5761 is not set
 # CONFIG_MEDIA_TUNER_TEA5767 is not set
@@ -294,3 +295,7 @@ CONFIG_JFFS2_RTIME=y
 CONFIG_JFFS2_CMODE_PRIORITY=y
 CONFIG_OVERLAY_FS=y
 # CONFIG_XZ_DEC is not set
+
+# OSD 1920x1080 CLUT8 with two pages (page flip) for the application; the framebuffer region is the same size
+CONFIG_ALI_OSD_1080=y
+# CONFIG_ALI_OSD_720 is not set

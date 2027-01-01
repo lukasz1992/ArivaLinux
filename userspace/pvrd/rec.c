@@ -21,6 +21,7 @@
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
+#include "../common/tskey.h"
 #include "ctl.h"
 #include "fmt.h"
 #include "pvrd.h"
@@ -31,15 +32,19 @@
 #define DVB_DEMUX	"/dev/dvb/adapter0/demux0"
 #define CHUNK_BYTES	(TS_PKT * 1024)		/* 188 KiB, whole packets: the size of the driver's dvr buffer */
 #define QMAX		64			/* queued chunks at most (the cache limit allows 44) */
-#define POOL_KEEP	2			/* empty chunks kept for reuse during a recording */
+#define POOL_KEEP	2			/* empty chunks kept between recordings */
+#define POOL_MAX	48			/* during one: REC_CACHE_MAX_KB in chunks, and some over */
+#define TAKE_MAX	(4u << 20)		/* the most a recording takes for its cache ... */
+#define HINT_SPAN	(4u << 20)		/* see writer_main(): how far back the pages are dropped */
+#define MEM_LEFT	(3u << 20)		/* ... and what it leaves to the rest of the system */
+#define BIG_LEFT	4u			/* free 512 KiB blocks below which it takes no more: a program
+						 * to be started needs one in one piece (no MMU) */
 #define LEARN_MAX	32			/* PIDs learned from PAT/PMT, not yet given a filter */
 #define PMT_MAX		8			/* programs taken from the PAT */
-#define SYNC_BYTES	(4u << 20)		/* fdatasync and drop the written pages every 4 MB */
 #define GATE_NS		5000000000ULL		/* no PAT/PMT within 5 s: record from the first packet anyway */
 #define READ_MS		100			/* poll slice: the reader looks at the stop request this often */
-#define MEM_RESERVE	(4u << 20)		/* see mem_update() */
 #define MIN_CACHE	(2u * CHUNK_BYTES)
-#define STACK_BYTES	(48u * 1024u)		/* no MMU: small stacks; the threads need a few hundred bytes */
+#define STACK_BYTES	(16u * 1024u)		/* no MMU: small stacks; the threads need a few hundred bytes */
 
 struct chunk {
 	uint32_t len;				/* bytes to write */
@@ -63,6 +68,7 @@ struct rd {				/* the reader's own state, one recording */
 	uint64_t src_total;			/* bytes read from the source, for -R */
 	uint64_t t0;
 	int gate, pat_seen, lvl_armed[3];
+	struct tskey key;			/* the file begins with a key frame */
 	unsigned npat;
 	uint16_t pat_pmt[PMT_MAX];
 	uint16_t pmt_user;
@@ -80,9 +86,9 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static struct chunk *queue[QMAX];
 static unsigned qhead, qlen;
-static struct chunk *pool[POOL_KEEP];
+static struct chunk *pool[POOL_MAX];
 static unsigned npool;
-static uint64_t cache_bytes, cache_max;		/* bytes queued or being written; the limit (mem_update) */
+static uint64_t cache_bytes, cache_max;		/* bytes queued or being written; the limit (take_cache) */
 static int stop_req, stop_reason, reader_done, writer_done, ioerr;
 static uint64_t c_in, c_written, c_drop, c_cc_err, c_cc_lost, c_overflow, c_sync;
 static uint8_t keep[TS_PIDS / 8];		/* the PIDs the test source passes (and the PIDs of the filters) */
@@ -97,7 +103,7 @@ static unsigned test_rate;
 static unsigned disk_kbps;			/* -D: a slow disk, test builds only */
 #endif
 static unsigned cache_cfg_kb = REC_CACHE_DEF_KB;
-static int running, mem_low_reported, have_rd, have_wr;
+static int running, have_rd, have_wr;
 static char cur_file[200];
 static int file_fd = -1;
 static pthread_t th_rd, th_wr;
@@ -149,6 +155,13 @@ static void bit_set(uint8_t *b, unsigned pid, int on)
 
 /* ---- chunks ---------------------------------------------------------------- */
 
+/* at the start: the chunks a recording cannot do without, while memory is in one piece (they stay) */
+void rec_reserve(void)
+{
+	while (npool < POOL_KEEP && (pool[npool] = malloc(sizeof(*pool[0]))))
+		npool++;
+}
+
 static struct chunk *take_chunk(void)
 {
 	struct chunk *c = NULL;
@@ -167,12 +180,19 @@ static void put_chunk(struct chunk *c)
 	if (!c)
 		return;
 	lock();
-	if (npool < POOL_KEEP) {
+	if (npool < POOL_MAX) {
 		pool[npool++] = c;
 		c = NULL;
 	}
 	unlock();
 	free(c);
+}
+
+/* after a recording: back to the ones that stay */
+static void trim_pool(void)
+{
+	while (npool > POOL_KEEP)
+		free(pool[--npool]);
 }
 
 /* a disk failure ends the recording at once, by itself: the writer drops the cache, the reader stops, and the
@@ -307,7 +327,12 @@ static uint32_t process(struct rd *r, uint8_t *b, uint32_t n, struct cnt *c)
 		} else if (ts_pusi(p) && is_pmt(r, pid)) {
 			learn_pmt(r, p, pid);
 		}
-		if (!r->gate && !gate_open(r))
+		if (!r->gate && !gate_open(r)) {
+			if (pid == TS_PAT_PID || is_pmt(r, pid))
+				tskey_pass(&r->key, p);	/* the tables only: nothing of the file yet */
+			continue;
+		}
+		if (!tskey_pass(&r->key, p))
 			continue;
 		lost = ts_cc_check(r->cc, p);
 		if (lost) {
@@ -535,7 +560,7 @@ static int write_all(int fd, const uint8_t *p, size_t n, size_t *put)
 
 static void *writer_main(void *arg)
 {
-	uint64_t pos = 0, synced = 0, unsynced = 0;
+	uint64_t pos = 0;
 
 	(void)arg;
 	for (;;) {
@@ -559,8 +584,6 @@ static void *writer_main(void *arg)
 
 		e = write_all(file_fd, c->data + c->done, c->len - c->done, &put);
 		len = c->len;
-		pos += put;
-		unsynced += put;
 		lock();
 		c->done += (uint32_t)put;
 		c_written += put;
@@ -586,21 +609,15 @@ static void *writer_main(void *arg)
 		if (disk_kbps)				/* a slow disk: about disk_kbps kilobits per second */
 			sleep_ns((uint64_t)len * 8000000ULL / disk_kbps);
 #endif
-		if (unsynced >= SYNC_BYTES) {
-			if (fdatasync(file_fd)) {
-				set_ioerr(errno, "sync", cur_file);
-				lock();
-				drop_queue();
-				unlock();
-				put_chunk(c);
-				break;
-			}
-			posix_fadvise(file_fd, (off_t)synced, (off_t)(pos - synced), POSIX_FADV_DONTNEED);
-			synced = pos;
-			unsynced = 0;
-		}
+		/* "write this out soon, and forget it": starts the writeback without waiting (skipped by the kernel while the
+		 * disk's queue is full), and frees what has reached the disk by now */
+		pos += put;
+		posix_fadvise(file_fd, (off_t)(pos > HINT_SPAN ? pos - HINT_SPAN : 0),
+			      (off_t)(pos > HINT_SPAN ? HINT_SPAN : pos), POSIX_FADV_DONTNEED);
 		put_chunk(c);
 	}
+	/* when the data goes to the disk is the kernel's business (forcing it every few MB only made a slow disk, a
+	 * spinning one most of all, be waited for); once, at the end, so that a failure is not missed */
 	if (!ioerr && fdatasync(file_fd))		/* (after an error there is nothing more to save) */
 		set_ioerr(errno, "sync", cur_file);
 	lock();
@@ -687,12 +704,11 @@ static void learned_add(unsigned pid)
 		ev_post("error PID 0x%04x not recorded: %s", pid, err);
 }
 
-/* the memory limit: at most half of MemAvailable minus MEM_RESERVE, and at most the configured size */
+/* what the kernel can give now, KiB (0: unknown); also kept for the status */
 static void mem_update(void)
 {
-	unsigned long ma = 0, mf = 0, avail;
+	unsigned long ma = 0, mf = 0;
 	char buf[1024], *p;
-	uint64_t cfg = (uint64_t)cache_cfg_kb * 1024, dyn, eff;
 	int fd = open("/proc/meminfo", O_RDONLY);
 
 	if (fd >= 0) {				/* "MemAvailable:   123 kB": the first 1 KiB holds both lines */
@@ -715,29 +731,74 @@ static void mem_update(void)
 			p = nl + 1;
 		}
 	}
-	avail = ma ? ma : mf;
-	if (!avail) {				/* no /proc/meminfo: no cap */
-		dyn = cfg;
-		mem_avail_kb = 0;
-	} else {
-		dyn = (uint64_t)avail * 1024 / 2;	/* half of what is free ... */
-		dyn = dyn > MEM_RESERVE ? dyn - MEM_RESERVE : 0;	/* ... minus the reserve */
-		mem_avail_kb = (unsigned)avail;
-	}
-	eff = cfg < dyn ? cfg : dyn;
-	if (eff < MIN_CACHE)
-		eff = MIN_CACHE;
-	lock();
-	cache_max = eff;
-	unlock();
-	if (avail && dyn < cfg) {
-		if (!mem_low_reported) {
-			mem_low_reported = 1;
-			ev_post("mem_low avail_kb=%u cache_kb=%u", mem_avail_kb, (unsigned)(eff / 1024));
+	mem_avail_kb = (unsigned)(ma ? ma : mf);
+}
+
+/* the free memory in pieces of 512 KiB and more, counted in 512 KiB (/proc/buddyinfo: free blocks of 2^0 .. 2^10
+ * pages for each zone); unknown: plenty */
+static unsigned big_free(void)
+{
+	char buf[1024], *p;
+	unsigned total = 0, order = 0;
+	int fd = open("/proc/buddyinfo", O_RDONLY);
+	ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+
+	if (fd >= 0)
+		close(fd);
+	if (n <= 0)
+		return ~0u;
+	buf[n] = 0;
+	for (p = buf; (p = strstr(p, "zone")); ) {
+		p += 4;
+		p += strspn(p, " ");
+		p += strcspn(p, " \n");		/* the zone's name */
+		for (order = 0; order <= 10; order++) {
+			char *end;
+			unsigned long v = strtoul(p, &end, 10);
+
+			if (end == p)
+				break;
+			p = end;
+			if (order >= 7)
+				total += (unsigned)v << (order - 7);
 		}
-	} else {
-		mem_low_reported = 0;
 	}
+	return total;
+}
+
+/* at the start of a recording: its cache, all at once, so that nothing is allocated while it runs.  As much as was
+ * asked for, at most TAKE_MAX, leaving MEM_LEFT to the system, and as far as there are blocks in one piece.  (The
+ * reader holds one chunk already; the pool gets the ones the cache is made of.) */
+static void take_cache(void)
+{
+	uint64_t cfg = (uint64_t)cache_cfg_kb * 1024, avail, want, got;
+	unsigned n;
+
+	mem_update();
+	avail = (uint64_t)mem_avail_kb * 1024;
+	want = cfg < TAKE_MAX ? cfg : TAKE_MAX;
+	if (avail) {
+		uint64_t spare = avail > MEM_LEFT ? avail - MEM_LEFT : 0;
+
+		if (want > spare)
+			want = spare;
+	}
+	if (want < MIN_CACHE)
+		want = MIN_CACHE;
+	n = (unsigned)((want + CHUNK_BYTES - 1) / CHUNK_BYTES);
+	while (npool < n && npool < POOL_MAX && (npool < POOL_KEEP || big_free() >= BIG_LEFT) &&
+	       (pool[npool] = malloc(sizeof(*pool[0]))))
+		npool++;
+	got = (uint64_t)npool * CHUNK_BYTES;
+	if (got > want)
+		got = want;
+	if (got < MIN_CACHE)
+		got = MIN_CACHE;
+	lock();
+	cache_max = got;
+	unlock();
+	if (got < (cfg < TAKE_MAX ? cfg : TAKE_MAX))
+		ev_post("mem_low avail_kb=%u cache_kb=%u", mem_avail_kb, (unsigned)(got / 1024));
 }
 
 void rec_set_test(const char *src, unsigned rate_kbps)
@@ -768,6 +829,33 @@ int rec_stopping(void)
 	return s;
 }
 
+/* Before anything is recorded: a first sector written and on the disk, so a sleeping disk has spun up and a disk
+ * that cannot be written is told at once.  The file is closed again; the recording opens it empty.  May take seconds:
+ * no filter is open yet, nothing is lost meanwhile.  fd is closed in any case.  The descriptor to record into, or -1
+ * with errno. */
+#define PROBE_BYTES	512u
+
+static int probe_disk(int fd, const char *file)
+{
+	static const uint8_t zero[PROBE_BYTES];
+	uint64_t t0 = now_ns();
+	ssize_t n;
+	int e = 0;
+
+	errno = 0;
+	n = write(fd, zero, sizeof(zero));
+	if (n != (ssize_t)sizeof(zero) || fsync(fd))
+		e = errno ? errno : ENOSPC;
+	if (close(fd) && !e)
+		e = errno ? errno : EIO;
+	fd = -1;
+	if (!e && (fd = open(file, O_WRONLY | O_TRUNC | O_CLOEXEC)) < 0)
+		e = errno;
+	say("pvrd: %s: first write %s after %u ms", file, e ? "failed" : "done", (unsigned)((now_ns() - t0) / 1000000ULL));
+	errno = e;
+	return fd;
+}
+
 int rec_start(const struct rec_req *rq, char *err, size_t errlen)
 {
 	struct rd *r;
@@ -782,6 +870,13 @@ int rec_start(const struct rec_req *rq, char *err, size_t errlen)
 	fd = open(rq->file, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
 	if (fd < 0) {
 		fmt(err, errlen, "%s: %s", rq->file, strerror(errno));
+		return -1;
+	}
+	fd = probe_disk(fd, rq->file);
+	if (fd < 0) {
+		e = errno;
+		unlink(rq->file);
+		fmt(err, errlen, "%s: %s", rq->file, strerror(e));
 		return -1;
 	}
 	src = open(test_src ? test_src : DVB_DVR, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -823,6 +918,7 @@ int rec_start(const struct rec_req *rq, char *err, size_t errlen)
 	r->test = test_src != NULL;
 	r->rate_kbps = test_rate;
 	r->pmt_user = rq->pmt;
+	tskey_init(&r->key, rq->pmt);
 	for (i = 0; i < 3; i++)
 		r->lvl_armed[i] = 1;
 	memset(r->cc, 0xFF, sizeof(r->cc));
@@ -832,7 +928,7 @@ int rec_start(const struct rec_req *rq, char *err, size_t errlen)
 	cache_cfg_kb = rq->cache_kb ? rq->cache_kb : REC_CACHE_DEF_KB;
 	limit_bytes = rq->limit_bytes;
 	limit_sec = rq->limit_sec;
-	mem_update();
+	take_cache();
 	lock();
 	stop_req = stop_reason = reader_done = writer_done = ioerr = 0;
 	qhead = qlen = 0;
@@ -858,12 +954,16 @@ int rec_start(const struct rec_req *rq, char *err, size_t errlen)
 	have_wr = 1;
 	rdp = r;
 	running = 1;
-	if (pthread_create(&th_rd, &at, reader_main, r)) {
+	int bad = pthread_create(&th_rd, &at, reader_main, r);
+
+	if (bad) {
 		/* no reader: the writer gets the end at once and the recording finishes empty, with an error */
 		lock();
 		stop_req = 1;
 		stop_reason = REC_STOP_ERROR;
-		ioerr = errno ? errno : ENOMEM;
+		ioerr = bad;
+		put_chunk(r->cur);	/* (only the reader would have passed it on) */
+		r->cur = NULL;
 		reader_done = 1;
 		pthread_cond_broadcast(&cv);
 		unlock();
@@ -877,6 +977,7 @@ int rec_start(const struct rec_req *rq, char *err, size_t errlen)
 
 fail:
 	close_filters();
+	trim_pool();
 	if (r) {
 		put_chunk(r->cur);
 		free(r);
@@ -953,14 +1054,6 @@ int rec_request_stop(int reason)
 	return 1;
 }
 
-static void free_pool(void)
-{
-	lock();
-	while (npool)
-		free(pool[--npool]);
-	unlock();
-}
-
 int rec_tick(void)
 {
 	uint16_t l[LEARN_MAX];
@@ -1005,8 +1098,8 @@ int rec_tick(void)
 	last.err = ioerr;
 	free(rdp);
 	rdp = NULL;
-	free_pool();
 	running = 0;
+	trim_pool();
 	in_kbps = wr_kbps = 0;
 	return 1;
 }
@@ -1030,14 +1123,15 @@ void rec_second(void)
 	wr_kbps = (unsigned)((wr - mon_wr) * 8 / 1000);
 	mon_in = in;
 	mon_wr = wr;
-	/* the disk does not keep up when the cache stays at least half full: the event after 2 seconds of that,
-	 * then at most every 10 seconds */
+	/* the disk does not keep up when the cache is at least half full in 2 seconds of this, without having run empty in
+	 * between: the event then, and at most every 10 seconds.  (The cache goes by whole chunks: with a small one it
+	 * drops under half each time the writer takes a chunk, though the disk is far behind.) */
 	if (!stopping && cache * 2 >= max) {
 		if (++slow_secs >= 2 && now_ns() - slow_ev_ns >= 10000000000ULL) {
 			slow_ev_ns = now_ns();
 			ev_post("disk_slow write_kbps=%u in_kbps=%u", wr_kbps, in_kbps);
 		}
-	} else {
+	} else if (stopping || !cache) {
 		slow_secs = 0;
 	}
 }

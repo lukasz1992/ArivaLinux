@@ -7,10 +7,9 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$HERE/../../sources
-WORK=${WORK:-/mnt/temp/alisdk/ps}
-P=/mnt/bookworm/opt/media/usr
-L=$P/lib/x86_64-linux-gnu
-export LD_LIBRARY_PATH=$L:$L/pulseaudio
+WORK=${WORK:-/var/tmp/alisdk/ps}
+P=${FFMPEG_PREFIX:-/usr}			# the directory with bin/ffmpeg and bin/ffprobe
+[ "$P" = /usr ] || { L=$P/lib/x86_64-linux-gnu; export LD_LIBRARY_PATH=$L:$L/pulseaudio; }
 F=$P/bin/ffmpeg
 M=$WORK/media
 FAIL=0

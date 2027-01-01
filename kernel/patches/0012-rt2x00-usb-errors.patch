@@ -8,8 +8,8 @@ rt2x00 USB: error handling after Linux 7.3
   repeated until its timeout).  Unlike 7.3 a request that succeeds clears the count.
 - asynchronous register reads are anchored and killed before the queues are freed; the workqueue and the tx status fifo
   are freed after that, not before.
-- one module (rt2800usb only): without the 4-byte alignment of the frame, which only the PCI drivers used.  The host
-  controller driver aligns USB buffers (0005).  The L2 padding stays: it is the frame format of the chip.
+- one module (rt2800usb only): without the 4-byte alignment of the frame, which only the PCI drivers used.  The L2
+  padding stays: it is the frame format of the chip, and it brings the header to 4 bytes as well.
 ---
 diff --git a/drivers/net/wireless/rt2x00/rt2x00.h b/drivers/net/wireless/rt2x00/rt2x00.h
 --- a/drivers/net/wireless/rt2x00/rt2x00.h
@@ -89,7 +89,7 @@ diff --git a/drivers/net/wireless/rt2x00/rt2x00queue.c b/drivers/net/wireless/rt
  	entry->skb = NULL;
  }
  
-+#ifndef RT2X00_ONE_MODULE	/* DMA of the PCI drivers; for USB the host controller driver aligns */
++#ifndef RT2X00_ONE_MODULE	/* DMA of the PCI drivers; a USB frame is aligned by its L2 padding */
  void rt2x00queue_align_frame(struct sk_buff *skb)
  {
  	unsigned int frame_length = skb->len;

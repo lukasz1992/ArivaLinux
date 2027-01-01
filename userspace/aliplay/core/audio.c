@@ -20,6 +20,8 @@
 #include "alsa.h"
 #include "aclock.h"
 #include "pes.h"
+#include "pace.h"
+#include "ring.h"
 #include "audio.h"
 #include "info.h"
 
@@ -27,12 +29,13 @@
    1152 at 16 kHz is 3458, lower rates (AAC 7.35 .. 11.025 kHz) take proportionally smaller pieces */
 #define RES_FRAMES 3460
 
-static void pcm_out(int pcm, const int16_t *in, unsigned int n, unsigned int rate, int16_t *res)
+/* pc: a live stream, kept at the broadcaster's pace (pace.h); NULL: as it is */
+static void pcm_out(int pcm, int16_t *in, unsigned int n, unsigned int rate, int16_t *res, struct pace *pc)
 {
 	unsigned int max_in = rate >= 16000 ? 1152 : rate * 1152 / 16000;
 
 	if (rate == 48000) {
-		pcm_write(pcm, in, n);
+		pcm_write(pcm, in, pc ? pace_cut(pc, in, n) : n);
 		return;
 	}
 	if (!max_in || rate > 48000)
@@ -41,7 +44,7 @@ static void pcm_out(int pcm, const int16_t *in, unsigned int n, unsigned int rat
 		unsigned int part = n - at > max_in ? max_in : n - at;
 		int k = mp2_resample(in + 2 * at, (int)part, rate, res, RES_FRAMES);
 
-		pcm_write(pcm, res, (unsigned int)k);
+		pcm_write(pcm, res, pc && k > 0 ? pace_cut(pc, res, (unsigned int)k) : (unsigned int)k);
 		at += part;
 	}
 }
@@ -109,6 +112,55 @@ static void audio_pause(int pcm, struct aclock *c, unsigned int period)
 		c->state = 2;
 }
 
+/* A stream from the network comes in bursts, with breaks far longer than what the card holds.  Without a reserve the
+   video clock stops at every one of them, and a moment later again.  So the sound waits (and with it the clock, held at
+   the first picture or where the sound ran dry) until a->reserve ms of it are there.  What a break adds to the delay
+   stays, so the next one of that length is not noticed. */
+struct reserve {
+	int wait;			/* filling up */
+	unsigned long holds, told;	/* aclock's count when last looked at, and when last told */
+	uint64_t since, told_at;	/* ms */
+};
+
+static uint64_t mono_ms(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+/* 1: not enough yet */
+static int reserve_wait(struct reserve *w, const struct audio *a, struct aclock *c, const uint8_t *in, size_t in_len, size_t in_sz)
+{
+	uint64_t now = mono_ms(), last, first;
+	int64_t clk = c->sync ? disp_clock() : -1;
+
+	if (!w->wait) {
+		if (c->holds == w->holds)
+			return 0;
+		w->wait = 1;
+		w->since = now;
+	}
+	w->holds = c->holds;
+	if (now - w->since < 5000 && in_len < in_sz - 8192 &&	/* (no picture for long, or no time stamps: as it comes) */
+	    !(es_ring && clk >= 0 && ring_free() < ring_size() / 4)) {
+		if (c->sync ? clk < 0 : !pes_first(in, in_len, &first))
+			return 1;
+		if (!pes_newest(in, in_len, &last) ||
+		    pts_diff(last, c->sync ? (uint64_t)clk : first) < (int64_t)a->reserve * 90)
+			return 1;
+	}
+	w->wait = 0;
+	if (w->holds > w->told && (!w->told || now - w->told_at > 10000)) {
+		printf("tsplay: live: the stream ran dry (%lu times by now), the picture stood for %u ms\n", w->holds,
+		       (unsigned int)(now - w->since));
+		w->told = w->holds;
+		w->told_at = now;
+	}
+	return 0;
+}
+
 void *audio_main(void *arg)
 {
 	struct audio *a = arg;
@@ -130,6 +182,11 @@ void *audio_main(void *arg)
 	unsigned long frames = 0, bad_pes = 0;
 	struct info_audio said = { 0 };		/* the last "event info audio" */
 	struct aclock ck = { .sync = a->sync, .start_ticks = (int64_t)3 * (bypass ? 1536 : 1024) * 90000 / 48000 };
+	struct reserve rsv = { .wait = 1, .since = mono_ms() };
+	struct pace pace = { 0 }, *live = a->live ? &pace : NULL;
+	uint64_t newest = 0, jump_to = 0, told = 0;
+	int have_newest = 0, jumping = 0;
+	unsigned long held = 0;
 	ck.zero = calloc(2 * 1536, sizeof(int16_t));	/* pcm_silence: 1024 frames a write; a paused bypass: one 1536 period */
 
 	pcm = pcm_open(bypass ? 1 : 0, bypass ? 1536 : 1024);
@@ -170,6 +227,36 @@ void *audio_main(void *arg)
 				break;
 			aclock_idle(&ck, pcm);
 			usleep(5000);
+			continue;
+		}
+		if (live && r > 0 && pes_newest(in, in_len, &newest))
+			have_newest = 1;
+		if (live && r > 0 && have_newest && ck.have_end && ck.state == 1 && !jumping) {
+			uint64_t now = mono_ms(), at_speaker = (ck.end_pts - (uint64_t)pcm_delay(pcm)) & 0x1FFFFFFFFULL;
+			int64_t much;
+
+			if (a->reserve && ck.holds != held)	/* a break of the network: what it added stays */
+				pace_again(live, now);
+			held = ck.holds;
+			pace_look(live, pts_diff(newest, at_speaker), now, (int64_t)(a->reserve ? a->reserve + 300 : 1000) * 90);
+			much = pace_jump(live, es_ring && ring_free() < ring_size() / 8, now);
+			if (much) {
+				jump_to = (ck.end_pts + (uint64_t)much) & 0x1FFFFFFFFULL;
+				jumping = 1;
+				printf("tsplay: live: %d ms too late (video buffer %u %% free): jumping over them\n", (int)(much / 90),
+				       es_ring ? ring_free() / (ring_size() / 100) : 100);
+			}
+			if (!told)
+				told = now;
+			if (now - told > 600000) {
+				told = now;
+				printf("tsplay: live: %d ms behind, %d kept, %lu samples taken out\n", (int)(live->lag / 90),
+				       (int)(live->base / 90), live->cut);
+			}
+		}
+		if (a->reserve && reserve_wait(&rsv, a, &ck, in, in_len, IN_SZ)) {
+			aclock_idle(&ck, pcm);
+			usleep(10000);
 			continue;
 		}
 		/* PES packets: pes.c */
@@ -305,11 +392,21 @@ void *audio_main(void *arg)
 				}
 				next_pts = (fpts + ticks) & 0x1FFFFFFFFULL;
 				have_next = 1;
+				if (jumping) {
+					int64_t left = pts_diff(jump_to, fpts);
+
+					if (left > 0 && left < 20 * 90000) {
+						f += len;
+						continue;
+					}
+					jumping = 0;
+					aclock_jump(&ck, pcm, fpts);
+				}
 				if (aclock_before(&ck, pcm, fpts, ticks, bypass) < 0) {
 					;
 				} else if (aac) {
 					/* a broken frame comes out as silence: the timeline stays */
-					pcm_out(pcm, pcm_in, xh.samples, xh.rate, res);
+					pcm_out(pcm, pcm_in, xh.samples, xh.rate, res, live);
 					frames++;
 					aclock_after(&ck, pcm, fpts, ticks);
 				} else if (dts) {
@@ -330,7 +427,7 @@ void *audio_main(void *arg)
 				} else if (ac3 && !bypass) {
 					/* a broken frame comes out as silence: the timeline stays */
 					ac3_decode(es_buf + f, &ah, pcm_in);
-					pcm_out(pcm, pcm_in, ah.samples, ah.rate, res);
+					pcm_out(pcm, pcm_in, ah.samples, ah.rate, res, live);
 					frames++;
 					aclock_after(&ck, pcm, fpts, ticks);
 				} else if (ac3) {
@@ -350,16 +447,16 @@ void *audio_main(void *arg)
 					aclock_after(&ck, pcm, fpts, ticks);
 				} else if (pcmfmt) {
 					memcpy(pcm_in, es_buf + f + TSRC_PCM_HDR, TSRC_PCM_SAMPLES * 4);	/* (s16le; es_buf + f is not aligned) */
-					pcm_out(pcm, pcm_in, TSRC_PCM_SAMPLES, pcm_rate, res);
+					pcm_out(pcm, pcm_in, TSRC_PCM_SAMPLES, pcm_rate, res, live);
 					frames++;
 					aclock_after(&ck, pcm, fpts, ticks);
 				} else if (mp3f) {
 					mp3_decode(es_buf + f, &mh, pcm_in);	/* a broken frame comes out as silence: the timeline stays */
-					pcm_out(pcm, pcm_in, mh.samples, mh.rate, res);
+					pcm_out(pcm, pcm_in, mh.samples, mh.rate, res, live);
 					frames++;
 					aclock_after(&ck, pcm, fpts, ticks);
 				} else if (mp2_decode(es_buf + f, &hd, pcm_in) == 0) {
-					pcm_out(pcm, pcm_in, hd.samples, hd.rate, res);
+					pcm_out(pcm, pcm_in, hd.samples, hd.rate, res, live);
 					frames++;
 					aclock_after(&ck, pcm, fpts, ticks);
 				}

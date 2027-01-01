@@ -177,7 +177,7 @@ struct ali_ve_consume {			/* ALI_VE_IOCCONSUME: everything before these indices 
 #define ALI_VE_CODEC_MPEG2	0
 #define ALI_VE_CODEC_H264	1
 
-#define ALI_VE_PIC_FIELD	(1 << 0)	/* field picture ... */
+#define ALI_VE_PIC_FIELD	(1 << 0)	/* field picture (these three: not done yet, EOPNOTSUPP) ... */
 #define ALI_VE_PIC_BOTTOM	(1 << 1)	/* ... the bottom field */
 #define ALI_VE_PIC_SECOND	(1 << 2)	/* second field of a frame (motion-adaptive deinterlacer history) */
 #define ALI_VE_PIC_REF		(1 << 3)	/* reference: the slot stays held by the DPB until ALI_VE_IOCRELEASE */
@@ -220,6 +220,9 @@ struct ali_ve_slots {			/* ALI_VE_IOCSLOTS: who holds which frame slot (bit = sl
 #define ALI_VE_IOCSUBMIT  _IOW(ALI_VE_IOC_MAGIC, 11, struct ali_ve_submit)
 #define ALI_VE_IOCRELEASE _IOW(ALI_VE_IOC_MAGIC, 12, __u32)	/* slot mask the DPB no longer references */
 #define ALI_VE_IOCSLOTS   _IOR(ALI_VE_IOC_MAGIC, 13, struct ali_ve_slots)
+/* the owner as producer of the ring, in the demux's place: it has written [offset, offset + len) at vbv_wr through its
+ * mapping (or publishes an ALI_VE_AU_PAD), this writes the cache back and publishes the record */
+#define ALI_VE_IOCCOMMIT  _IOW(ALI_VE_IOC_MAGIC, 17, struct ali_ve_au)
 #define ALI_VE_IOCFLUSH   _IO(ALI_VE_IOC_MAGIC, 14)	/* channel change: drop rings, pending pictures, DPB holds */
 
 #endif /* _UAPI_LINUX_ALI_VE_H */

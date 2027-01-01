@@ -18,14 +18,12 @@ BS="$BUILD_DIR/bearssl-$BEARSSL_VER"; rm -rf "$BS"; mkdir -p "$BS"; tar -xzf "$D
 ( cd "$BS" && for c in $(find src -name '*.c'); do o="obj/${c#src/}"; o="${o%.c}.o"; mkdir -p "${o%/*}"
       "$SDK_CC" -c -Iinc -Isrc "$c" -o "$o" || exit 1; done && "$TC/bin/${MUSL_PREFIX}ar" rcs libbearssl.a $(find obj -name '*.o') ) \
     || die "BearSSL: build error"
-DIAG="$OUT_DIR/diag"; rm -rf "$DIAG"; mkdir -p "$DIAG"
 for d in "$SDK_ROOT"/userspace/*/; do
     [ -f "$d/Makefile" ] || continue
-    n=$(basename "$d"); o="$R/bin"
+    n=$(basename "$d")
     case " $USERSPACE_SKIP " in *" $n "*) log "userspace: $n skipped (USERSPACE_SKIP)"; continue ;; esac
-    case " $USERSPACE_DIAG " in *" $n "*) o="$DIAG";; esac      # diagnostic tools: built, not in the image
-    log "userspace: $n${o#$R/bin}"
-    make -C "$d" CC="$SDK_CC" OUT="$o" BEARSSL="$BS" install && make -C "$d" clean >/dev/null || die "userspace: $n: build error"
+    log "userspace: $n"
+    make -C "$d" CC="$SDK_CC" OUT="$R/bin" BEARSSL="$BS" install && make -C "$d" clean >/dev/null || die "userspace: $n: build error"
 done
 # layout: /sbin = daemons (PID 1 initd and what it or the user starts for good), /bin = clients, tools, busybox.
 # Every userspace/*/ installs into bin/; the daemons are moved here, one list.
@@ -35,7 +33,7 @@ for d in initd modalias networkd aliplayerd diskd pvrd; do [ ! -e "$R/bin/$d" ] 
 for b in "$R"/bin/* "$R"/sbin/*; do [ -f "$b" ] && [ ! -L "$b" ] || continue
     ! readelf -h "$b" 2>/dev/null | grep -q 'Flags:.*mips16' || die "$b contains MIPS16 code (it faults on this CPU)"; done
 # strip: the binaries are read by the kernel from the squashfs; the checks above ran on the unstripped files
-for b in "$R"/bin/* "$R"/sbin/* "$DIAG"/*; do [ -e "$b" ] || continue; [ -L "$b" ] || "$TC/bin/${MUSL_PREFIX}strip" $SDK_STRIP "$b" || die "strip failed: $b"; done
+for b in "$R"/bin/* "$R"/sbin/*; do [ -e "$b" ] || continue; [ -L "$b" ] || "$TC/bin/${MUSL_PREFIX}strip" $SDK_STRIP "$b" || die "strip failed: $b"; done
 # initramfs tree: skeleton, links for applets invoked by path (exec from init/telnetd and from the kernel),
 # empty directories, the root password hash in /etc/passwd (MD5-crypt; salt derived from the password = reproducible image)
 cp -a "$SDK_ROOT/rootfs/skeleton/." "$R/"

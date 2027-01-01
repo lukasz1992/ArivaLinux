@@ -1,0 +1,4 @@
+# Used by scripts/pack-modules.py only when MT7601U=on (EXTRAS contains mt7601u): the module and its firmware then go
+# into the image.  MediaTek MT7601U USB WiFi (4.4 backport of upstream).
+?mt7601u
+firmware mt7601u.bin

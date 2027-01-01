@@ -18,15 +18,17 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "../../common/arena_use.h"
 #include "play.h"
 #include "info.h"
 #include "state.h"
 #include "proto.h"
 #include "fault.h"
 #include "alsa.h"
+#include "pages.h"
 
 #define MAX_CLIENTS 8
-#define WORKER_STACK	(64u << 10)	/* the playback thread (avc_play's chain ~13 KB, -fcallgraph-info=su); no-MMU:
+#define WORKER_STACK	(32u << 10)	/* the playback thread (avc_play's chain ~13 KB, -fcallgraph-info=su); no-MMU:
 					   one contiguous block, musl's default is 128 KiB */
 
 enum state { ST_IDLE, ST_OPEN, ST_PLAYING, ST_STOPPING, ST_PAUSED };
@@ -35,12 +37,16 @@ static const char *state_name[] = { "idle", "open", "playing", "stopping", "paus
 struct client {
 	int fd;
 	int skip;			/* the rest of a too long line is dropped, up to its newline */
+	int more;			/* buf holds more after the line being carried out */
 	size_t len;
 	char buf[ALIPLAY_LINE_MAX];
+	int passed, passed2;		/* 1 + the descriptors the client sent along (SCM_RIGHTS), for "open -": the stream,
+					   and the sound of a fragmented MP4 stream in two pipes; 0: none */
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static enum state st = ST_IDLE;		/* under lock */
+static int stream_owner = -1;		/* the client whose "open -" waits for "play" */
 static char path[256];			/* the open file, under lock */
 static char event[ALIPLAY_LINE_MAX];	/* the last event text, under lock; sent to every client */
 static int event_new;			/* under lock: event not sent yet */
@@ -75,11 +81,24 @@ static void on_usr1(int sig)
 	}
 }
 
+static void stream_abandon(int c);
+
+static void passed_close(int c)
+{
+	if (clients[c].passed)
+		close(clients[c].passed - 1);
+	if (clients[c].passed2)
+		close(clients[c].passed2 - 1);
+	clients[c].passed = clients[c].passed2 = 0;
+}
+
 static void client_drop(int c)
 {
 	if (clients[c].fd >= 0)
 		close(clients[c].fd);
+	passed_close(c);
 	clients[c].fd = -1;
+	stream_abandon(c);
 }
 
 /* a line to client c, never blocking: a client that does not read (its socket buffer full) is dropped */
@@ -111,6 +130,32 @@ static void reply(int c, const char *fmt, ...)
 	client_send(c, line, (size_t)n);
 }
 
+static struct play_opts opts;		/* of the open source (open and live set the PIDs and the audio mode) */
+
+/* the stream that was open is done with (its sender sees the pipe close).  Under lock */
+
+static void stream_drop(void)
+{
+	if (opts.stream)
+		close(opts.stream - 1);
+	if (opts.stream2)
+		close(opts.stream2 - 1);
+	opts.stream = opts.stream2 = 0;
+}
+
+/* client c has gone before "play": nobody would read what it passed, and the writer would hang */
+static void stream_abandon(int c)
+{
+	pthread_mutex_lock(&lock);
+	if (stream_owner == c && st == ST_OPEN && opts.stream) {
+		stream_drop();
+		st = ST_IDLE;
+	}
+	if (stream_owner == c)
+		stream_owner = -1;
+	pthread_mutex_unlock(&lock);
+}
+
 static void *worker(void *arg)
 {
 	struct play_opts *o = arg;
@@ -121,9 +166,14 @@ static void *worker(void *arg)
 	strcpy(file, path);
 	pthread_mutex_unlock(&lock);
 	rc = play_run(file, o);
+	arena_report();
 	info_clear();		/* "info" knows nothing now; the info events still queued go out before the end */
 	pthread_mutex_lock(&lock);
 	st = ST_OPEN;
+	if (o->stream) {		/* read once: there is nothing left to play again */
+		stream_drop();
+		st = ST_IDLE;
+	}
 	if (play_err)
 		snprintf(event, sizeof(event), "event end %s rc=%d err %s", file, rc, play_err);
 	else
@@ -135,7 +185,7 @@ static void *worker(void *arg)
 	return NULL;
 }
 
-static struct play_opts opts;		/* of the open source (open and live set the PIDs and the audio mode) */
+
 
 /* a PID as "open" replies it: "auto" or the number */
 static const char *pid_str(uint16_t pid, char *buf)
@@ -164,8 +214,8 @@ static int parse_pid(const char *v)
    spaces) */
 static int open_args(char *arg, struct play_opts *o, const char **bad)
 {
-	o->vpid = o->apid = 0;
-	o->raw = 0;
+	o->vpid = o->apid = o->pmt = 0;
+	o->raw = o->reserve = 0;
 	for (;;) {
 		char *sp = strrchr(arg, ' '), *w = sp ? sp + 1 : NULL;
 		uint16_t *dst;
@@ -183,13 +233,26 @@ static int open_args(char *arg, struct play_opts *o, const char **bad)
 			*sp = 0;
 			continue;
 		}
+		if (!strncmp(w, "reserve=", 8)) {
+			int v = parse_pid(w + 8);	/* ms: the same range of numbers will do */
+
+			if (v < 0 || v > 3000) {
+				*bad = w;
+				return -1;
+			}
+			o->reserve = v;
+			*sp = 0;
+			continue;
+		}
 		if (!strncmp(w, "vpid=", 5))
 			dst = &o->vpid;
 		else if (!strncmp(w, "apid=", 5))
 			dst = &o->apid;
+		else if (!strncmp(w, "pmt=", 4))
+			dst = &o->pmt;
 		else
 			return 0;
-		pid = parse_pid(w + 5);
+		pid = parse_pid(strchr(w, '=') + 1);
 		if (pid < 0) {
 			*bad = w;
 			return -1;
@@ -284,8 +347,25 @@ static void command(int c, char *line)
 			reply(c, "err open: no stream: give vpid=auto|PID and/or apid=auto|PID");
 			return;
 		}
+		if (!strcmp(arg, "-")) {	/* a stream: the descriptor that came with the line */
+			if (!clients[c].passed) { reply(c, "err open: -: no descriptor came with it"); return; }
+			if (!release_source()) { reply(c, "err open: the source playing does not stop"); return; }
+			pthread_mutex_lock(&lock);
+			stream_drop();
+			po.live = 0;
+			po.stream = clients[c].passed;
+			po.stream2 = clients[c].passed2;
+			clients[c].passed = clients[c].passed2 = 0;
+			stream_owner = c;
+			strcpy(path, "-");
+			opts = po;
+			st = ST_OPEN;
+			pthread_mutex_unlock(&lock);
+			reply(c, "ok open - vpid=%s apid=%s audio=%s", pid_str(po.vpid, vbuf), pid_str(po.apid, abuf),
+				po.raw ? "raw" : "pcm");
+			return;
+		}
 		if (strlen(arg) >= sizeof(path)) { reply(c, "err open: path too long"); return; }
-		if (!release_source()) { reply(c, "err open: the source playing does not stop"); return; }
 		/* the file itself, not a symlink (play opens it the same way); O_NONBLOCK: a FIFO does not hang us */
 		f = open(arg, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 		if (f < 0 || fstat(f, &sb) < 0 || !S_ISREG(sb.st_mode)) {
@@ -295,9 +375,12 @@ static void command(int c, char *line)
 			return;
 		}
 		close(f);
+		if (!release_source()) { reply(c, "err open: the source playing does not stop"); return; }
 		pthread_mutex_lock(&lock);
 		memcpy(path, arg, strlen(arg) + 1);
+		stream_drop();
 		po.live = 0;
+		po.stream = po.stream2 = 0;
 		opts = po;
 		st = ST_OPEN;
 		pthread_mutex_unlock(&lock);
@@ -328,7 +411,9 @@ static void command(int c, char *line)
 		if (!release_source()) { reply(c, "err live: the source playing does not stop"); return; }
 		pthread_mutex_lock(&lock);
 		snprintf(path, sizeof(path), "live %d", po.adapter);
+		stream_drop();
 		po.live = 1;
+		po.stream = po.stream2 = 0;
 		opts = po;
 		st = ST_OPEN;
 		pthread_mutex_unlock(&lock);
@@ -372,9 +457,14 @@ static void command(int c, char *line)
 			reply(c, "err play: no thread");
 			return;
 		}
-		/* the PIDs "auto" came to: known once the programme was found (a live PAT can take a few seconds) */
+		/* the PIDs "auto" came to: known once the programme was found (a live PAT can take a few seconds).  Not when
+		   the client has asked for something else already: zapping fast, every channel passed would take its seconds */
 		for (int i = 0; i < 300 && (play_vpid < 0 || play_apid < 0); i++) {
+			struct pollfd more = { .fd = clients[c].fd, .events = POLLIN };
 			int going;
+
+			if (clients[c].more || poll(&more, 1, 0) > 0)
+				break;
 
 			pthread_mutex_lock(&lock);
 			going = st == ST_PLAYING;
@@ -452,6 +542,9 @@ static void command(int c, char *line)
 		if (st == ST_PLAYING || st == ST_PAUSED) {
 			st = ST_STOPPING;
 			playing = 1;
+		} else if (st == ST_OPEN && opts.stream) {
+			stream_drop();
+			st = ST_IDLE;
 		}
 		pthread_mutex_unlock(&lock);
 		if (playing) {
@@ -462,8 +555,8 @@ static void command(int c, char *line)
 		}
 	} else if (!strcmp(word, "help")) {
 		static const char *const text[] = {
-			"open PATH [vpid=P] [apid=P] [audio=pcm|raw]   a file (TS, M2TS, MP4/MOV, MPEG-PS, MP3, WAV: found by content); P: 0 (none), auto, or a PID (decimal or 0x hex)",
-			"live N [vpid=P] [apid=P] [audio=pcm|raw]      the stream of tuner N (0..); raw: AC-3 and DTS undecoded to HDMI",
+			"open PATH [vpid=P] [apid=P] [audio=pcm|raw]   a file (TS, M2TS, MP4/MOV, MPEG-PS, MP3, WAV: found by content); -: a stream (TS, MP3, AAC, fMP4) from the descriptor sent with the line (fMP4: a second one for the sound); P: 0 (none), auto, or a PID (decimal or 0x hex)",
+			"live N [pmt=P] [vpid=P] [apid=P] [audio=pcm|raw] [reserve=MS]      the stream of tuner N (0..); raw: AC-3 and DTS undecoded to HDMI",
 			"play | pause | stop           start or resume, hold the picture, end the source",
 			"seek SECONDS | +SECONDS | -SECONDS    go to a time in the file (or step from here), fractions allowed",
 			"status | info                 state and file; the video, audio and kernel info of the source",
@@ -553,8 +646,14 @@ static void command(int c, char *line)
 				 (long long)(pos % 1000), (long long)(dur / 1000), (long long)(dur % 1000));
 		else if (pos >= 0)
 			snprintf(tm, sizeof(tm), " pos=%lld.%03lld", (long long)(pos / 1000), (long long)(pos % 1000));
-		reply(c, "ok state=%s%s%s file=%s", state_name[st], tm, pids, st == ST_IDLE ? "-" : path);
-		pthread_mutex_unlock(&lock);
+		{
+			char out[ALIPLAY_LINE_MAX];
+
+			snprintf(out, sizeof(out), "ok state=%s%s%s file=%s", state_name[st], tm, pids,
+				 st == ST_IDLE ? "-" : path);
+			pthread_mutex_unlock(&lock);	/* before: a failed send drops the client, which takes it */
+			reply(c, "%s", out);
+		}
 	} else {
 		reply(c, "err unknown command: %s", word);
 	}
@@ -568,7 +667,36 @@ static void client_data(int c)
 
 	if (k->fd < 0)
 		return;			/* (dropped by send_event() in this round) */
-	r = read(k->fd, k->buf + k->len, sizeof(k->buf) - 1 - k->len);
+	{
+		union { struct cmsghdr h; char space[CMSG_SPACE(2 * sizeof(int))]; } ctl;
+		struct iovec io = { k->buf + k->len, sizeof(k->buf) - 1 - k->len };
+		struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = &ctl, .msg_controllen = sizeof(ctl) };
+		struct cmsghdr *h;
+
+		r = recvmsg(k->fd, &m, MSG_CMSG_CLOEXEC);
+		h = r >= 0 ? CMSG_FIRSTHDR(&m) : NULL;
+		if (r >= 0 && m.msg_flags & MSG_CTRUNC) {
+			/* more than two descriptors: not our protocol, the client goes; those that came are closed */
+			if (h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
+				for (size_t i = 0; CMSG_LEN((i + 1) * sizeof(int)) <= h->cmsg_len; i++) {
+					int fd;
+
+					memcpy(&fd, (char *)CMSG_DATA(h) + i * sizeof(int), sizeof(fd));
+					close(fd);
+				}
+			r = 0;
+			h = NULL;
+		}
+		if (h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS &&
+		    (h->cmsg_len == CMSG_LEN(sizeof(int)) || h->cmsg_len == CMSG_LEN(2 * sizeof(int)))) {
+			int fd[2] = { -1, -1 };
+
+			memcpy(fd, CMSG_DATA(h), h->cmsg_len - CMSG_LEN(0));
+			passed_close(c);
+			k->passed = fd[0] + 1;
+			k->passed2 = fd[1] + 1;
+		}
+	}
 
 	if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
 		return;			/* poll() comes back */
@@ -603,7 +731,9 @@ static void client_data(int c)
 		*nl = 0;
 		if (n && k->buf[n - 1] == '\r')
 			k->buf[n - 1] = 0;
+		k->more = k->len > n + 1;
 		command(c, k->buf);
+		passed_close(c);	/* not taken: they came with another command */
 		memmove(k->buf, nl + 1, k->len - n - 1);
 		k->len -= n + 1;
 	}
@@ -674,6 +804,9 @@ int main(void)
 	sa.sa_handler = on_usr1;
 	sa.sa_flags = SA_RESTART;
 	sigaction(SIGUSR1, &sa, NULL);
+	static const size_t regions[] = { 252 << 10, 252 << 10, 252 << 10, 252 << 10, 0 };	/* with its table 256 KiB each */
+
+	arena_take("aliplayerd", regions);
 	clients = calloc(MAX_CLIENTS, sizeof(*clients));
 	if (!clients) { fprintf(stderr, "aliplayerd: out of memory\n"); return 1; }
 	for (int i = 0; i < MAX_CLIENTS; i++)
@@ -729,6 +862,7 @@ int main(void)
 					clients[slot].fd = fd;
 					clients[slot].len = 0;
 					clients[slot].skip = 0;
+					clients[slot].passed = clients[slot].passed2 = 0;
 				}
 			}
 		}

@@ -12,6 +12,33 @@ uint64_t pes_ts(const uint8_t *p)
 	       (uint64_t)p[3] << 7 | p[4] >> 1;
 }
 
+/* the start of an audio PES packet with a time stamp (14 bytes are there) */
+static int pes_stamped(const uint8_t *p)
+{
+	return !p[0] && !p[1] && p[2] == 1 && (p[3] == 0xBD || (p[3] & 0xE0) == 0xC0) && (p[6] & 0xC0) == 0x80 &&
+	       (p[7] & 0x80) && p[8] >= 5;
+}
+
+int pes_first(const uint8_t *in, size_t n, uint64_t *pts)
+{
+	for (size_t at = 0; at + 14 <= n; at++)
+		if (pes_stamped(in + at)) {
+			*pts = pes_ts(in + at + 9);
+			return 1;
+		}
+	return 0;
+}
+
+int pes_newest(const uint8_t *in, size_t n, uint64_t *pts)
+{
+	for (size_t at = n < 14 ? 0 : n - 13; at-- > 0;)
+		if (pes_stamped(in + at)) {
+			*pts = pes_ts(in + at + 9);
+			return 1;
+		}
+	return 0;
+}
+
 size_t pes_scan(const uint8_t *in, size_t in_len, uint8_t *es_buf, size_t *es_n, size_t es_sz,
 		     uint64_t *pts, size_t *pts_at, unsigned long *bad_pes, int *full)
 {

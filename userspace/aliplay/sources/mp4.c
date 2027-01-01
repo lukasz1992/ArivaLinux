@@ -18,7 +18,14 @@
    its first byte, which the consumer needs).  PAT + PMT before the first PES, after a seek and every 500 ms.  A PCR
    packet goes in front of a PES whose DTS - 45000 is at least 40 ms after the last PCR.
 
-   Not supported (tsrc_err): fragmented MP4 (moof, mvex), encrypted tracks (encv, enca), HEVC / VP9 / AV1 / MPEG-4 /
+   Fragmented MP4 (mvex, moof / traf / tfhd / tfdt / trun; CMAF, the fMP4 of HLS and DASH) has no tables: the cursor
+   of a track walks the trun entries of its current moof (kept in memory, at most 64 KB) and the next moof is read when
+   it is used up.  The boxes are read in file order, so the input may be a pipe: then each pipe carries one track (the
+   player takes a second descriptor for the sound) and nothing can be sought.  A file may hold both tracks: each has
+   its own read position.  Times start at the earlier of the two first fragments (tfdt); a later init segment (moov) is
+   ignored.
+
+   Not supported (tsrc_err): encrypted tracks (encv, enca), a pipe with both tracks in it, HEVC / VP9 / AV1 / MPEG-4 /
    MPEG-2 video when there is no other usable video track.  Other tracks are ignored with a message on stderr:
    audio codecs other than AAC (esds 0x40), MP3 / MP2 (0x6B / 0x69), AC-3, E-AC-3; other handlers are ignored silently.
    A file that is not MP4 / MOV at all (the first atom is not ftyp, moov, mdat, wide, free or skip) gives NULL with
@@ -30,10 +37,13 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <poll.h>
 #include "pages.h"
+#include "state.h"
 #include "tsmux.h"
 #include "tsrc.h"
 #include "tsutil.h"
+#include "remote.h"
 
 #define WIN		2048u		/* the window of one table */
 #define IO_SZ		4096u		/* the sample data is read in pieces of at most this */
@@ -44,6 +54,7 @@
 #define GROUP_FRAMES	32u
 #define PCR_MIN		3600		/* 40 ms */
 #define PCR_AHEAD	45000		/* the decoder's buffer delay */
+#define MOOF_MAX	65536u		/* a moov or moof box of a fragmented file: at most this */
 #define AUD_MAX		8184u		/* an audio frame: at most this (the ADTS frame_length has 13 bits; the PES length
 					   field of a frame is then never truncated) */
 
@@ -76,6 +87,41 @@ struct cur {
 	uint32_t sc_e, sc_next, sc_spc, sc_left, chunk;	/* stsc entry, first chunk of the next entry, samples per
 							   chunk, samples left in this chunk, chunk (1-based) */
 	uint32_t ss_j;			/* stss: the first entry for a sample number >= n + 1 */
+	const uint8_t *tr_p;		/* fragmented: the next trun entry and the samples left after this one */
+	uint32_t tr_left;
+};
+
+/* a sequential input: a pipe (bytes can only be skipped) or a file (pread) */
+struct input {
+	int fd, pipe;
+	uint64_t pos;			/* a pipe: the bytes taken */
+	const uint8_t *pre;		/* a pipe: its first bytes, read by the caller */
+	size_t pre_len;
+};
+
+/* the fragmented state of a track */
+struct frag {
+	struct input in;
+	uint32_t id;			/* track_ID */
+	uint32_t x_dur, x_size, x_flags;	/* the defaults of trex */
+	uint32_t d_dur, d_size, d_flags;	/* ... of the current traf (tfhd) */
+	uint32_t tr_flags, first_flags;		/* of the current trun */
+	uint64_t next_box;			/* the file offset of the next top level box */
+	uint8_t *moof;				/* the payload of the current moof */
+	size_t moof_cap, moof_len;
+	uint64_t moof_off;
+	size_t moof_at, traf_at, traf_end;	/* parse positions in it */
+	uint64_t base, run_off;			/* tfhd base data offset; where the last trun's data ended */
+	uint64_t next_dts;
+	int eof;
+	uint64_t data_end;			/* of the trafs of this moof so far (the default base of the next) */
+	struct { uint32_t id, size; } trex[4];	/* default sample sizes, the other tracks' too */
+	int timed;				/* next_dts is what a tfdt is expected to say */
+	int signed_cts;				/* a trun of version 1: composition offsets may be negative */
+	int ahead;				/* the header at next_box has been read already (a pipe) */
+	uint32_t ah_type;
+	uint64_t ah_size;
+	unsigned ah_hl;
 };
 
 struct trk {
@@ -95,6 +141,9 @@ struct trk {
 	uint8_t lsz;			/* H.264: NAL length size */
 	struct tbl stts, ctts, stss, stsc, stsz, stco;
 	struct cur c;
+	struct frag *fr;		/* fragmented: not NULL */
+	int64_t delay;			/* ticks the decode times are moved back by: fragmented video with negative composition
+					   offsets (a TS has no PTS before the DTS) */
 	char why[80];			/* why the track is not used */
 };
 
@@ -102,12 +151,18 @@ struct mp4 {
 	struct tsrc pub;		/* first: the tsrc_ops cast */
 	int fd;
 	uint64_t fsize;
+	const uint8_t *mem;		/* the box being parsed is in memory (a fragmented file's moov) */
+	struct input *rd;		/* the input of the PES being written (fragmented); NULL: pread of fd */
+	uint8_t *pre;			/* a copy of the bytes the caller had read from the first pipe */
+	int frag, fd2, probed, moved;	/* fragmented; its second descriptor (-1: none) */
 	struct trk *v, *a;
 	int vtype, atype;
 	struct tsmux mux;
 	struct tspes pes;
 	int st, pes_kind;
 	struct tsclock clk;		/* the PSI / PCR cadence */
+	int opened;			/* the headers have been read: from here on it is samples */
+	int raw;			/* access units as they are, no TS around them (mp4_es_next) */
 	/* video PES in progress */
 	uint64_t v_off, v_end;		/* the sample bytes not read yet */
 	uint32_t nal_left, ps_pos;
@@ -134,11 +189,64 @@ static uint64_t be(const uint8_t *p, unsigned n)
 	return v;
 }
 
+/* n bytes of a pipe into dst (NULL: dropped); -1 at its end, on an error and on a stop */
+static int pipe_get(struct input *in, uint8_t *dst, uint64_t n)
+{
+	uint8_t junk[512];
+
+	while (n) {
+		size_t k = n < 65536 ? (size_t)n : 65536;
+		ssize_t r;
+
+		if (in->pos < in->pre_len) {
+			if (k > in->pre_len - in->pos)
+				k = in->pre_len - (size_t)in->pos;
+			if (dst)
+				memcpy(dst, in->pre + in->pos, k);
+			r = (ssize_t)k;
+		} else {
+			struct pollfd p = { .fd = in->fd, .events = POLLIN };
+
+			if (stop_req)
+				return -1;
+			if (poll(&p, 1, 100) <= 0)
+				continue;
+			if (!dst && k > sizeof junk)
+				k = sizeof junk;
+			r = read(in->fd, dst ? dst : junk, k);
+			if (r < 0 && (errno == EINTR || errno == EAGAIN))
+				continue;
+			if (r <= 0)
+				return -1;
+		}
+		if (dst)
+			dst += r;
+		in->pos += (uint64_t)r;
+		n -= (uint64_t)r;
+	}
+	return 0;
+}
+
+static int input_read(struct input *in, uint64_t off, size_t n, uint8_t *dst)
+{
+	if (!in->pipe)
+		return remote_pread(in->fd, dst, n, (off_t)off, 0) == (ssize_t)n ? 0 : -1;
+	if (off < in->pos || pipe_get(in, NULL, off - in->pos))
+		return -1;
+	return pipe_get(in, dst, n);
+}
+
 static int rd_bytes(const struct mp4 *m, uint64_t off, size_t n, uint8_t *dst)
 {
 	if (off > m->fsize || n > m->fsize - off)
 		return -1;
-	return pread(m->fd, dst, n, (off_t)off) == (ssize_t)n ? 0 : -1;
+	if (m->mem) {
+		memcpy(dst, m->mem + off, n);
+		return 0;
+	}
+	if (m->rd)
+		return input_read(m->rd, off, n, dst);
+	return remote_pread(m->fd, dst, n, (off_t)off, !m->opened) == (ssize_t)n ? 0 : -1;
 }
 
 /* n bytes at off of the box's payload */
@@ -210,7 +318,7 @@ static int rd(const struct mp4 *m, struct tbl *t, uint64_t off, unsigned n, uint
 		return -1;
 	if (off < t->wpos || off + n > t->wpos + t->wlen) {
 		uint64_t left = t->size - off;
-		ssize_t r = pread(m->fd, t->buf, left < WIN ? (size_t)left : WIN, (off_t)(t->base + off));
+		ssize_t r = remote_pread(m->fd, t->buf, left < WIN ? (size_t)left : WIN, (off_t)(t->base + off), 1);
 
 		if (r < (ssize_t)n)
 			return -1;
@@ -406,6 +514,8 @@ static int cur_init(const struct mp4 *m, struct trk *t, uint32_t n, struct cur *
 	if (t->fixed) {
 		sum = (uint64_t)(n - start) * t->fixed;
 	} else {
+		if (n - start > 1000000)	/* no real file has such a chunk */
+			return -1;
 		for (k = (uint32_t)start; k < n; k++) {
 			uint32_t sz;
 
@@ -436,6 +546,25 @@ static int cur_init(const struct mp4 *m, struct trk *t, uint32_t n, struct cur *
 }
 
 /* the cursor on the next sample; at the end (or on a broken table) c->n == count */
+/* the trun entry at c->tr_p into the cursor (size, duration, composition offset, sync); c->off and c->dts are set */
+static void run_entry(const struct frag *f, struct cur *c, int first)
+{
+	const uint8_t *p = c->tr_p;
+	uint32_t flags = f->d_flags;
+
+	c->st_d = f->d_dur;
+	c->size = f->d_size;
+	c->cts = 0;
+	if (f->tr_flags & 0x100) { c->st_d = rd32be(p); p += 4; }
+	if (f->tr_flags & 0x200) { c->size = rd32be(p); p += 4; }
+	if (f->tr_flags & 0x400) { flags = rd32be(p); p += 4; }
+	if (f->tr_flags & 0x800) { c->cts = (int32_t)rd32be(p); p += 4; }
+	if (first && (f->tr_flags & 4))
+		flags = f->first_flags;
+	c->sync = !(flags & 0x10000);		/* sample_is_non_sync_sample */
+	c->tr_p = p;
+}
+
 static void cur_adv(const struct mp4 *m, struct trk *t, struct cur *c)
 {
 	uint64_t off = c->off + c->size;
@@ -443,6 +572,17 @@ static void cur_adv(const struct mp4 *m, struct trk *t, struct cur *c)
 	int32_t ov;
 	uint64_t v;
 
+	if (t->fr) {			/* within the trun only: frag_run() takes the next one */
+		if (!c->tr_left) {
+			c->n = t->count;
+			return;
+		}
+		c->tr_left--;
+		c->dts += c->st_d;
+		c->off = off;
+		run_entry(t->fr, c, 0);
+		return;
+	}
 	if (n1 >= t->count) {
 		c->n = t->count;
 		return;
@@ -554,15 +694,299 @@ static void trk_norm(const struct mp4 *m, struct trk *t)
 
 static int64_t to90(int64_t ticks, uint32_t ts)
 {
-	return ticks * 90000 / (int64_t)ts;
+	return ticks / (int64_t)ts * 90000 + ticks % (int64_t)ts * 90000 / (int64_t)ts;
+}
+
+/* the same for any tick value: no overflow (tfdt may be a wall clock) */
+static int64_t to90_far(uint64_t ticks, uint32_t ts)
+{
+	return (int64_t)(ticks / ts * 90000 + ticks % ts * 90000 / ts);
+}
+
+/* the box at *at of p[0, end): its type, payload and length; *at goes past it.  0: none */
+static int mem_box(const uint8_t *p, size_t *at, size_t end, uint32_t *type, const uint8_t **pl, size_t *len)
+{
+	uint32_t n;
+
+	if (end - *at < 8)
+		return 0;
+	n = rd32be(p + *at);
+	if (n < 8 || n > end - *at)
+		return 0;
+	*type = rd32be(p + *at + 4);
+	*pl = p + *at + 8;
+	*len = n - 8;
+	*at += n;
+	return 1;
+}
+
+/* where the data of a traf that is another track's ends: the next one may start there */
+static uint64_t traf_skip(const uint8_t *p, size_t n, uint64_t base, uint32_t d_size)
+{
+	size_t at = 0, len;
+	const uint8_t *pl;
+	uint32_t type;
+	uint64_t off = base;
+
+	while (mem_box(p, &at, n, &type, &pl, &len)) {
+		uint32_t fl, count, i;
+		size_t o = 8, esz;
+
+		if (type != T('t', 'r', 'u', 'n') || len < 8)
+			continue;
+		fl = rd32be(pl) & 0xffffff;
+		count = rd32be(pl + 4);
+		if (fl & 1) {
+			if (o + 4 > len)
+				break;
+			off = base + (uint64_t)(int64_t)(int32_t)rd32be(pl + o);
+			o += 4;
+		}
+		if (fl & 4)
+			o += 4;
+		esz = 4u * (!!(fl & 0x100) + !!(fl & 0x200) + !!(fl & 0x400) + !!(fl & 0x800));
+		if (o > len || (uint64_t)esz * count > len - o)
+			break;
+		if (!(fl & 0x200))
+			off += (uint64_t)d_size * count;
+		else
+			for (i = 0; i < count; i++)
+				off += rd32be(pl + o + i * esz + ((fl & 0x100) ? 4 : 0));
+	}
+	return off;
+}
+
+/* a traf: tfhd (the track's? its defaults), tfdt; the truns are taken one by one by frag_run() */
+static int traf_head(struct trk *t, const uint8_t *p, size_t n)
+{
+	struct frag *f = t->fr;
+	size_t at = 0, len, o = 8;
+	const uint8_t *pl;
+	uint32_t type, fl, id, size = 0;
+	int ours = 0, k;
+
+	while (mem_box(p, &at, n, &type, &pl, &len)) {
+		if (type == T('t', 'f', 'h', 'd') && len >= 8) {
+			uint64_t base;
+
+			fl = rd32be(pl) & 0xffffff;
+			id = rd32be(pl + 4);
+			for (k = 0; k < 4; k++)
+				if (f->trex[k].id == id)
+					size = f->trex[k].size;
+			/* neither an offset nor "from the moof": where the traf before ended */
+			base = fl & 0x020000 ? f->moof_off : f->data_end;
+			if ((fl & 0x01) && o + 8 <= len) { base = be(pl + o, 8); o += 8; }
+			if (fl & 0x02) o += 4;
+			if (id != f->id) {
+				if ((fl & 0x08) && o + 4 <= len) o += 4;
+				if ((fl & 0x10) && o + 4 <= len) size = rd32be(pl + o);
+				f->data_end = traf_skip(p, n, base, size);
+				return 0;
+			}
+			f->d_dur = f->x_dur;
+			f->d_size = f->x_size;
+			f->d_flags = f->x_flags;
+			f->base = base;
+			if ((fl & 0x08) && o + 4 <= len) { f->d_dur = rd32be(pl + o); o += 4; }
+			if ((fl & 0x10) && o + 4 <= len) { f->d_size = rd32be(pl + o); o += 4; }
+			if ((fl & 0x20) && o + 4 <= len) f->d_flags = rd32be(pl + o);
+			f->run_off = f->base;
+			f->data_end = traf_skip(p, n, base, f->d_size);
+			ours = 1;
+		} else if (type == T('t', 'f', 'd', 't') && ours && len >= 8) {
+			uint64_t dts = pl[0] == 1 && len >= 12 ? be(pl + 4, 8) : be(pl + 4, 4);
+			int64_t jump;
+
+			dts &= (1ULL << 62) - 1;
+			/* the clock starts anew (a live stream after a break, another encoder): the presentation
+			   goes on from where it was */
+			jump = (int64_t)(dts - f->next_dts);
+			if (f->timed && (jump > 5 * (int64_t)t->ts || jump < -(int64_t)t->ts / 2))
+				t->skip += jump;
+			f->next_dts = dts;
+		}
+	}
+	return ours;
+}
+
+/* a trun: the cursor on its first sample.  0: empty or damaged */
+static int trun_start(struct trk *t, const uint8_t *p, size_t n)
+{
+	struct frag *f = t->fr;
+	struct cur *c = &t->c, s;
+	uint32_t count, i;
+	uint64_t off = f->run_off, total = 0, dur = 0;
+	size_t o = 8, esz;
+
+	if (n < 8)
+		return 0;
+	f->tr_flags = rd32be(p) & 0xffffff;
+	if (p[0] == 1)
+		f->signed_cts = 1;
+	count = rd32be(p + 4);
+	if (f->tr_flags & 1) {
+		if (o + 4 > n)
+			return 0;
+		off = f->base + (uint64_t)(int64_t)(int32_t)rd32be(p + o);
+		o += 4;
+	}
+	if (f->tr_flags & 4) {
+		if (o + 4 > n)
+			return 0;
+		f->first_flags = rd32be(p + o);
+		o += 4;
+	}
+	esz = 4u * (!!(f->tr_flags & 0x100) + !!(f->tr_flags & 0x200) + !!(f->tr_flags & 0x400) +
+		    !!(f->tr_flags & 0x800));
+	if (!count || count > (1u << 20) || (uint64_t)esz * count > n - o)
+		return 0;
+	/* a run that names nothing per sample costs no bytes: it is bounded here */
+	if (!esz && (!f->d_size || count > (1u << 16)))
+		return 0;
+	c->n = 0;
+	c->off = off;
+	c->dts = (int64_t)f->next_dts;
+	c->tr_p = p + o;
+	c->tr_left = count - 1;
+	run_entry(f, c, 1);
+	/* where the data and the time of the run end */
+	s = *c;
+	for (i = 0;; i++) {
+		total += s.size;
+		dur += s.st_d;
+		if (i == count - 1)
+			break;
+		run_entry(f, &s, 0);
+	}
+	f->run_off = off + total;
+	f->next_dts += dur;
+	f->timed = 1;
+	return 1;
+}
+
+/* the header of the top level box at off: its type and length (the header included).  -1: none, or damaged */
+static int box_head(struct input *in, uint64_t off, uint32_t *type, uint64_t *size, unsigned *hl)
+{
+	uint8_t h[16];
+
+	if (input_read(in, off, 8, h))
+		return -1;
+	*size = be(h, 4);
+	*type = (uint32_t)be(h + 4, 4);
+	*hl = 8;
+	if (*size == 1) {
+		if (input_read(in, off + 8, 8, h + 8))
+			return -1;
+		*size = be(h + 8, 8);
+		*hl = 16;
+	}
+	return *size < *hl || *size > (1ULL << 62) - off ? -1 : 0;
+}
+
+/* the next trun of the track (the next moof is read when the current one is used up): 1, 0 at the end */
+static int frag_run(struct trk *t)
+{
+	struct frag *f = t->fr;
+
+	while (!f->eof && !stop_req) {
+		const uint8_t *pl;
+		uint32_t type;
+		size_t len, n;
+		uint64_t size;
+		unsigned hl;
+
+		while (f->traf_at < f->traf_end) {
+			size_t at = f->traf_at;
+
+			if (!mem_box(f->moof, &at, f->traf_end, &type, &pl, &len))
+				break;
+			f->traf_at = at;
+			if (type == T('t', 'r', 'u', 'n') && trun_start(t, pl, len))
+				return 1;
+		}
+		f->traf_at = f->traf_end = 0;
+		if (mem_box(f->moof, &f->moof_at, f->moof_len, &type, &pl, &len)) {
+			if (type == T('t', 'r', 'a', 'f') && traf_head(t, pl, len)) {
+				f->traf_at = (size_t)(pl - f->moof);
+				f->traf_end = f->traf_at + len;
+			}
+			continue;
+		}
+		/* the next top level box */
+		f->moof_at = f->moof_len = 0;
+		if (f->ahead) {
+			f->ahead = 0;
+			type = f->ah_type;
+			size = f->ah_size;
+			hl = f->ah_hl;
+		} else {
+			/* (samples spread over more than one mdat: the pipe is past the header expected) */
+			if (f->in.pipe && f->next_box < f->in.pos)
+				f->next_box = f->in.pos;
+			if (box_head(&f->in, f->next_box, &type, &size, &hl))
+				break;
+		}
+		if (type != T('m', 'o', 'o', 'f')) {
+			f->next_box += size;
+			continue;
+		}
+		if (size - hl > MOOF_MAX) {
+			fprintf(stderr, "mp4: a fragment header of %llu bytes is too large\n", (unsigned long long)size);
+			break;
+		}
+		n = (size_t)(size - hl);
+		if (n > f->moof_cap) {
+			pages_free(f->moof, f->moof_cap);
+			f->moof_cap = (n + 4095) & ~(size_t)4095;
+			f->moof = pages_alloc(f->moof_cap);
+			if (!f->moof) {
+				f->moof_cap = 0;
+				break;
+			}
+		}
+		if (input_read(&f->in, f->next_box + hl, n, f->moof))
+			break;
+		f->moof_off = f->data_end = f->next_box;
+		f->moof_len = n;
+		f->next_box += size;
+		/* on past the header of its mdat now: a pipe cannot go back to it after the samples */
+		while (!box_head(&f->in, f->next_box, &type, &size, &hl)) {
+			if (type == T('m', 'o', 'o', 'f')) {	/* its header is taken: kept for the next round */
+				f->ahead = 1;
+				f->ah_type = type;
+				f->ah_size = size;
+				f->ah_hl = hl;
+				break;
+			}
+			f->next_box += size;
+			if (type == T('m', 'd', 'a', 't'))
+				break;
+		}
+	}
+	f->eof = 1;
+	t->c.n = t->count;
+	return 0;
+}
+
+/* the cursor on a sample that is played, over as many truns as it takes */
+static void frag_fill(struct mp4 *m, struct trk *t)
+{
+	m->rd = &t->fr->in;
+	for (;;) {
+		trk_norm(m, t);
+		if (t->c.n < t->count || stop_req || !frag_run(t))
+			return;
+	}
 }
 
 /* the presentation times of a cursor, 90 kHz from the start of the presentation (origin not added) */
 static int64_t dts_rel(const struct trk *t, const struct cur *c)
 {
-	int64_t r = to90(c->dts - t->skip, t->ts) + t->empty90;
+	int64_t r = to90(c->dts - t->delay - t->skip, t->ts) + t->empty90;
 
-	return r < 0 ? 0 : r;
+	/* (with a delay the first ones are before time 0: the origin leaves room) */
+	return r < (t->delay ? -TSRC_ORIGIN / 4 : 0) ? (t->delay ? -TSRC_ORIGIN / 4 : 0) : r;
 }
 
 static int64_t pts_rel(const struct trk *t, const struct cur *c)
@@ -703,6 +1127,16 @@ static int aud_group(const struct mp4 *m, struct trk *t, uint32_t *cnt, uint64_t
 	return k ? 0 : -1;
 }
 
+/* a piece of the unit in progress to out: into TS packets, or (raw) as it is, unless it was read there already */
+static size_t put(struct mp4 *m, uint8_t *out, const uint8_t *p, size_t n)
+{
+	if (!m->raw)
+		return tspes_put(&m->pes, out, p, n);
+	if (p != out)
+		memcpy(out, p, n);
+	return n;
+}
+
 /* the payload of the PES in progress into out (room bytes): the bytes written; *done when the payload is all out.
    Pieces: the parameter sets, the start codes, the NAL data of a video sample; the ADTS headers and the frames of an
    audio PES.  Each piece is at most fit(room). */
@@ -713,7 +1147,7 @@ static ssize_t pes_step(struct mp4 *m, uint8_t *out, size_t room, int *done)
 
 	*done = 0;
 	for (;;) {
-		size_t cap = fit(room - used);
+		size_t cap = m->raw ? room - used : fit(room - used);
 
 		if (m->pes_kind == KIND_VIDEO) {
 			struct trk *t = m->v;
@@ -725,14 +1159,14 @@ static ssize_t pes_step(struct mp4 *m, uint8_t *out, size_t room, int *done)
 					n = cap;
 				if (!n)
 					break;
-				used += tspes_put(&m->pes, out + used, t->ps + m->ps_pos, n);
+				used += put(m, out + used, t->ps + m->ps_pos, n);
 				m->ps_pos += (uint32_t)n;
 				continue;
 			}
 			if (m->sc_pend) {
 				if (cap < 4)
 					break;
-				used += tspes_put(&m->pes, out + used, sc, 4);
+				used += put(m, out + used, sc, 4);
 				m->sc_pend = 0;
 				continue;
 			}
@@ -743,9 +1177,9 @@ static ssize_t pes_step(struct mp4 *m, uint8_t *out, size_t room, int *done)
 					n = cap;
 				if (!n)
 					break;
-				if (rd_bytes(m, m->v_off, n, m->io))
+				if (rd_bytes(m, m->v_off, n, m->raw ? out + used : m->io))
 					return -1;
-				used += tspes_put(&m->pes, out + used, m->io, n);
+				used += put(m, out + used, m->raw ? out + used : m->io, n);
 				m->v_off += n;
 				m->nal_left -= (uint32_t)n;
 				continue;
@@ -783,7 +1217,7 @@ static ssize_t pes_step(struct mp4 *m, uint8_t *out, size_t room, int *done)
 
 					if (n > cap)
 						break;
-					used += tspes_put(&m->pes, out + used, m->a_hdr + m->a_hdr_pos, n);
+					used += put(m, out + used, m->a_hdr + m->a_hdr_pos, n);
 					m->a_hdr_pos = 7;
 					continue;
 				}
@@ -794,9 +1228,9 @@ static ssize_t pes_step(struct mp4 *m, uint8_t *out, size_t room, int *done)
 						n = cap;
 					if (!n)
 						break;
-					if (rd_bytes(m, m->a_off, n, m->io))
+					if (rd_bytes(m, m->a_off, n, m->raw ? out + used : m->io))
 						return -1;
-					used += tspes_put(&m->pes, out + used, m->io, n);
+					used += put(m, out + used, m->raw ? out + used : m->io, n);
 					m->a_off += n;
 					m->a_left -= (uint32_t)n;
 					continue;
@@ -829,6 +1263,12 @@ static ssize_t mp4_read(struct tsrc *s, uint8_t *buf, size_t max)
 	struct mp4 *m = (struct mp4 *)s;
 	size_t used = 0;
 
+	/* fragmented: the player reads the programme first and then asks for the start again, which a pipe cannot
+	   give.  The first read is the PAT and PMT alone: nothing is taken */
+	if (m->frag && !m->probed) {
+		m->probed = 1;
+		return (ssize_t)tsmux_psi(&m->mux, buf, m->vtype, m->atype);
+	}
 	for (;;) {
 		size_t room = max - used;
 
@@ -857,10 +1297,17 @@ static ssize_t mp4_read(struct tsrc *s, uint8_t *buf, size_t max)
 			int kind = -1;
 			int64_t d = 0, cand;
 
-			if (m->v)
-				trk_norm(m, m->v);
-			if (m->a)
-				trk_norm(m, m->a);
+			if (m->frag) {
+				if (m->v)
+					frag_fill(m, m->v);
+				if (m->a)
+					frag_fill(m, m->a);
+			} else {
+				if (m->v)
+					trk_norm(m, m->v);
+				if (m->a)
+					trk_norm(m, m->a);
+			}
 			if (m->v && m->v->c.n < m->v->count) {
 				kind = KIND_VIDEO;
 				d = TSRC_ORIGIN + dts_rel(m->v, &m->v->c);
@@ -902,6 +1349,8 @@ static ssize_t mp4_read(struct tsrc *s, uint8_t *buf, size_t max)
 
 				tspes_begin(&m->pes, &m->mux, TSMUX_VIDEO_PID, 0xe0, pts, pts != dts ? dts : -1, 0);
 				m->pes_kind = KIND_VIDEO;
+				m->rd = t->fr ? &t->fr->in : NULL;
+				m->moved = 1;
 				m->v_off = t->c.off;
 				m->v_end = t->c.off + t->c.size;
 				m->nal_left = 0;
@@ -919,6 +1368,8 @@ static ssize_t mp4_read(struct tsrc *s, uint8_t *buf, size_t max)
 				tspes_begin(&m->pes, &m->mux, TSMUX_AUDIO_PID, 0xc0, TSRC_ORIGIN + pts_rel(t, &t->c), -1,
 					    (uint32_t)total);
 				m->pes_kind = KIND_AUDIO;
+				m->rd = t->fr ? &t->fr->in : NULL;
+				m->moved = 1;
 				m->a_frames = cnt;
 				m->a_active = 0;
 			}
@@ -934,6 +1385,8 @@ static int64_t mp4_seek(struct tsrc *s, int64_t ms)
 	struct cur cv, ca;
 	int64_t want, ret = 0, rel_v = 0;
 
+	if (m->frag)
+		return !ms && !m->moved ? 0 : -1;
 	if (ms < 0)
 		ms = 0;
 	if (s->duration_ms >= 0 && ms > s->duration_ms)
@@ -971,10 +1424,95 @@ static int64_t mp4_seek(struct tsrc *s, int64_t ms)
 	return ret / 90;
 }
 
+static const struct tsrc_ops mp4_ops;
+
+int tsrc_es_next(struct tsrc *s, struct tsrc_es *u)
+{
+	struct mp4 *m;
+	int64_t d = 0;
+	int kind = -1;
+
+	if (!s || s->ops != &mp4_ops || !((struct mp4 *)s)->frag)
+		return -1;
+	m = (struct mp4 *)s;
+	m->raw = 1;
+	if (m->v) {
+		frag_fill(m, m->v);
+		if (m->v->c.n < m->v->count) {
+			kind = KIND_VIDEO;
+			d = TSRC_ORIGIN + dts_rel(m->v, &m->v->c);
+		}
+	}
+	u->ahead = 0;
+	if (m->a) {
+		frag_fill(m, m->a);
+		if (m->a->c.n < m->a->count && (kind < 0 || TSRC_ORIGIN + pts_rel(m->a, &m->a->c) < d)) {
+			if (kind == KIND_VIDEO)
+				u->ahead = d - (int64_t)(TSRC_ORIGIN + pts_rel(m->a, &m->a->c));
+			kind = KIND_AUDIO;
+		}
+	}
+	if (kind < 0)
+		return 0;
+	m->moved = 1;
+	m->pes_kind = kind;
+	if (kind == KIND_VIDEO) {
+		struct trk *t = m->v;
+
+		m->rd = t->fr ? &t->fr->in : NULL;
+		m->v_off = t->c.off;
+		m->v_end = t->c.off + t->c.size;
+		m->nal_left = 0;
+		m->sc_pend = 0;
+		m->ps_pos = t->c.sync ? 0 : t->ps_len;
+		u->video = 1;
+		u->pts = TSRC_ORIGIN + pts_rel(t, &t->c);
+		/* a start code (4 bytes) takes a length's place (lsz bytes); a NAL has a byte at least */
+		{
+			uint64_t most = (uint64_t)t->c.size + (uint64_t)(t->c.size / (t->lsz + 1u)) * (4u - t->lsz) +
+					t->ps_len + 64;
+
+			u->max = most < 1u << 30 ? (size_t)most : 1u << 30;	/* (the ring refuses that much) */
+		}
+	} else {
+		struct trk *t = m->a;
+		uint32_t cnt = 0;
+		uint64_t total = 0;
+
+		if (aud_group(m, t, &cnt, &total))
+			return 0;
+		m->rd = t->fr ? &t->fr->in : NULL;
+		m->a_frames = cnt;
+		m->a_active = 0;
+		u->video = 0;
+		u->pts = TSRC_ORIGIN + pts_rel(t, &t->c);
+		u->max = (size_t)total;
+	}
+	return 1;
+}
+
+ssize_t tsrc_es_read(struct tsrc *s, uint8_t *out)
+{
+	struct mp4 *m = (struct mp4 *)s;
+	size_t room = m->pes_kind == KIND_VIDEO ? (size_t)-1 >> 1 : 1u << 20;
+	int done = 0;
+	ssize_t n = pes_step(m, out, room, &done);
+
+	if (n < 0 || !done)
+		return -1;
+	if (m->pes_kind == KIND_VIDEO)
+		cur_adv(m, m->v, &m->v->c);
+	return n;
+}
+
 static void free_trk(struct trk *t)
 {
 	if (!t)
 		return;
+	if (t->fr) {
+		pages_free(t->fr->moof, t->fr->moof_cap);
+		free(t->fr);
+	}
 	free(t->ps);
 	free(t);
 }
@@ -984,6 +1522,9 @@ static void mp4_close(struct tsrc *s)
 	struct mp4 *m = (struct mp4 *)s;
 
 	close(m->fd);
+	if (m->frag && m->fd2 >= 0)
+		close(m->fd2);
+	free(m->pre);
 	free_trk(m->v);
 	free_trk(m->a);
 	pages_free(m, sizeof *m);
@@ -1468,7 +2009,7 @@ static int parse_trak(struct mp4 *m, const struct box *trak, uint32_t mvts, stru
 		if (r != PT_OK)
 			return r;
 	}
-	if (parse_tables(m, &stbl, t))
+	if (!m->frag && parse_tables(m, &stbl, t))
 		return PT_BAD;
 
 	if (find_box(m, trak->payload, trak->end, T('e', 'd', 't', 's'), &edts) == 1 &&
@@ -1476,6 +2017,15 @@ static int parse_trak(struct mp4 *m, const struct box *trak, uint32_t mvts, stru
 	    read_elst(m, &elst, &edit, &seg, &media))
 		return PT_BAD;
 
+	if (m->frag) {
+		if (edit == 1)
+			t->empty90 = (int64_t)(seg * 90000 / mvts);
+		else if (edit == 2 && media > 0 && media <= (int64_t)MAX_TICKS)
+			t->skip = media;
+		t->count = 1;		/* the cursor: c.n 0 a sample, 1 the trun is used up */
+		t->c.n = 1;
+		return PT_OK;
+	}
 	tot = stts_total(m, t);
 	if (tot < 0)
 		return PT_BAD;
@@ -1501,10 +2051,241 @@ static int parse_trak(struct mp4 *m, const struct box *trak, uint32_t mvts, stru
 	return PT_OK;
 }
 
+/* one input of a fragmented source up to its moov: the tracks it adds (a kind not taken yet).  0, or -1 with
+   tsrc_err */
+static int frag_input(struct mp4 *m, struct input *in, char why[80])
+{
+	struct box b, x;
+	uint8_t *moov = NULL;
+	uint64_t off = 0, size, dur = 0;
+	uint32_t mvts = 0, type;
+	unsigned hl;
+	size_t n = 0;
+	int got = 0, ret = -1;
+
+	for (;;) {
+		if (box_head(in, off, &type, &size, &hl))
+			goto bad;
+		if (type == T('m', 'o', 'o', 'v'))
+			break;
+		off += size;
+	}
+	n = (size_t)(size - hl);
+	if (size - hl > MOOF_MAX || !n || !(moov = pages_alloc(n)) || input_read(in, off + hl, n, moov))
+		goto bad;
+	m->mem = moov;
+	m->fsize = n;
+	if (find_box(m, 0, n, T('m', 'v', 'h', 'd'), &b) != 1 || read_time(m, &b, &mvts, &dur) || !mvts)
+		goto bad;
+	for (uint64_t at = 0; box_at(m, at, n, &b) == 1; at = b.end) {
+		struct trk *t;
+		struct frag *f;
+		uint8_t v[4];
+		int res;
+
+		if (b.type != T('t', 'r', 'a', 'k'))
+			continue;
+		t = calloc(1, sizeof *t);
+		if (!t)
+			goto bad;
+		res = parse_trak(m, &b, mvts, t);
+		if (res == PT_ENC) {
+			free_trk(t);
+			tsrc_err = "encrypted MP4 tracks are not supported";
+			goto out;
+		}
+		if (res != PT_OK || (t->kind == KIND_VIDEO ? m->v != NULL : m->a != NULL)) {
+			if (res == PT_UNSUP && t->kind == KIND_VIDEO && !why[0] && t->why[0])
+				snprintf(why, 80, "%s", t->why);
+			if (res == PT_UNSUP || res == PT_BAD)
+				fprintf(stderr, "mp4: track ignored: %s\n", t->why[0] ? t->why : "bad header");
+			free_trk(t);
+			continue;
+		}
+		f = calloc(1, sizeof *f);
+		t->fr = f;
+		if (!f || find_box(m, b.payload, b.end, T('t', 'k', 'h', 'd'), &x) != 1 || rd_in(m, &x, 0, 1, v) ||
+		    rd_in(m, &x, v[0] == 1 ? 20 : 12, 4, v)) {
+			free_trk(t);
+			goto bad;
+		}
+		f->id = (uint32_t)be(v, 4);
+		if (t->kind == KIND_VIDEO)
+			m->v = t;
+		else
+			m->a = t;
+		got++;
+	}
+	if (in->pipe && got > 1) {
+		tsrc_err = "fragmented MP4 with sound and picture in one stream is not supported";
+		goto out;
+	}
+	if (find_box(m, 0, n, T('m', 'v', 'e', 'x'), &b) == 1) {
+		uint8_t v[24];
+
+		for (uint64_t at = b.payload; box_at(m, at, b.end, &x) == 1; at = x.end) {
+			struct trk *tr[2] = { m->v, m->a };
+
+			if (x.type == T('m', 'e', 'h', 'd') && !rd_in(m, &x, 0, 8, v)) {
+				uint64_t d = be(v + 4, 4);
+
+				if (v[0] == 1)
+					d = rd_in(m, &x, 4, 8, v) ? 0 : be(v, 8);
+				if (d && d < ((uint64_t)1 << 40))
+					m->pub.duration_ms = (int64_t)(d * 1000 / mvts);
+			}
+			if (x.type != T('t', 'r', 'e', 'x') || rd_in(m, &x, 0, 24, v))
+				continue;
+			for (int i = 0; i < 2; i++) {
+				if (!tr[i] || tr[i]->fr->next_box)
+					continue;
+				for (int k = 0; k < 4; k++)
+					if (!tr[i]->fr->trex[k].id) {
+						tr[i]->fr->trex[k].id = (uint32_t)be(v + 4, 4);
+						tr[i]->fr->trex[k].size = (uint32_t)be(v + 16, 4);
+						break;
+					}
+			}
+			for (int i = 0; i < 2; i++)
+				if (tr[i] && tr[i]->fr->next_box == 0 && tr[i]->fr->id == be(v + 4, 4)) {
+					tr[i]->fr->x_dur = (uint32_t)be(v + 12, 4);
+					tr[i]->fr->x_size = (uint32_t)be(v + 16, 4);
+					tr[i]->fr->x_flags = (uint32_t)be(v + 20, 4);
+				}
+		}
+	}
+	/* the tracks of this input go on from here */
+	if (m->v && !m->v->fr->next_box) {
+		m->v->fr->in = *in;
+		m->v->fr->next_box = off + size;
+	}
+	if (m->a && !m->a->fr->next_box) {
+		m->a->fr->in = *in;
+		m->a->fr->next_box = off + size;
+	}
+	ret = 0;
+	goto out;
+bad:
+	tsrc_err = "bad or cut fragmented MP4";
+out:
+	m->mem = NULL;
+	pages_free(moov, n);
+	return ret;
+}
+
+/* a fragmented source: a file (fd2 -1, pipe 0), or one or two pipes.  pre: bytes already read from fd.  The
+   descriptors are the source's when it is returned */
+static struct tsrc *frag_open(int fd, int fd2, int pipe, const uint8_t *pre, size_t pre_len, uint64_t fsize)
+{
+	struct mp4 *m = pages_alloc(sizeof *m);
+	struct input in = { .fd = fd, .pipe = pipe, .pre = pre, .pre_len = pre_len };
+	struct trk *tr[2];
+	int64_t base = INT64_MAX;
+
+	tsrc_err = NULL;
+	if (!m) {
+		tsrc_err = "out of memory";
+		return NULL;
+	}
+	m->frag = 1;
+	m->fd = fd;
+	m->fd2 = fd2;
+	m->pub.duration_ms = -1;
+	if (pre_len) {
+		m->pre = malloc(pre_len);
+		if (!m->pre) {
+			tsrc_err = "out of memory";
+			goto fail;
+		}
+		memcpy(m->pre, pre, pre_len);
+		in.pre = m->pre;
+	}
+	static char vmsg[80];		/* tsrc_err points here after the return */
+
+	vmsg[0] = 0;
+	if (frag_input(m, &in, vmsg))
+		goto fail;
+	if (fd2 >= 0) {
+		struct input in2 = { .fd = fd2, .pipe = 1 };
+
+		if (frag_input(m, &in2, vmsg))
+			goto fail;
+	}
+	if (!m->v && vmsg[0]) {		/* not the sound alone of a picture that cannot be shown */
+		tsrc_err = vmsg;
+		goto fail;
+	}
+	if (!m->v && !m->a) {
+		tsrc_err = "MP4: no supported track";
+		goto fail;
+	}
+	m->fsize = pipe ? INT64_MAX : fsize;
+	tr[0] = m->v;
+	tr[1] = m->a;
+	for (int i = 0; i < 2; i++) {
+		struct trk *t = tr[i];
+		int64_t first;
+
+		if (!t)
+			continue;
+		m->rd = &t->fr->in;
+		if (!frag_run(t)) {
+			tsrc_err = "fragmented MP4 without fragments";
+			goto fail;
+		}
+		if (t->kind == KIND_VIDEO) {	/* the first trun shows how far a picture may be before its decode time */
+			struct cur c = t->c;
+
+			for (;;) {
+				if (-c.cts > t->delay)
+					t->delay = -c.cts;
+				if (!c.tr_left)
+					break;
+				cur_adv(m, t, &c);
+			}
+			/* signed offsets (some are negative then) and a run too short to show how far: 200 ms */
+			if (t->fr->signed_cts && t->c.tr_left < 8 && t->delay < (int64_t)t->ts / 5)
+				t->delay = (int64_t)t->ts / 5;
+			if (to90_far((uint64_t)t->delay, t->ts) > TSRC_ORIGIN / 4)
+				t->delay = (int64_t)t->ts / 4;
+		}
+		first = to90_far((uint64_t)t->c.dts, t->ts) - to90_far((uint64_t)t->skip, t->ts);
+		if (first < base)
+			base = first;
+	}
+	if (base < 0)
+		base = 0;
+	for (int i = 0; i < 2; i++)
+		if (tr[i])
+			tr[i]->skip += base / 90000 * (int64_t)tr[i]->ts + base % 90000 * (int64_t)tr[i]->ts / 90000;
+	m->vtype = m->v ? 0x1b : 0;
+	if (m->a)
+		m->atype = m->a->codec == C_AAC ? 0x0f : m->a->codec == C_MPA ? 0x03 :
+			   m->a->codec == C_AC3 ? 0x81 : 0x87;
+	m->pub.ops = &mp4_ops;
+	m->pub.fd = fd;
+	m->pub.origin = TSRC_ORIGIN;
+	m->pub.name = "fmp4";
+	m->pub.noseek = 1;
+	m->st = ST_IDLE;
+	return &m->pub;
+fail:
+	free_trk(m->v);
+	free_trk(m->a);
+	free(m->pre);
+	pages_free(m, sizeof *m);
+	return NULL;
+}
+
+struct tsrc *tsrc_fmp4_open(int fd, int fd2, const uint8_t *pre, size_t pre_len)
+{
+	return frag_open(fd, fd2, 1, pre, pre_len, 0);
+}
+
 /* the file: the tracks (first usable video and audio), the cursors on their first samples */
 struct tsrc *tsrc_mp4_open(int fd)
 {
-	struct stat st;
+	int64_t fsize;
 	uint8_t h[8];
 	uint32_t sz, ty;
 	struct mp4 *m;
@@ -1517,9 +2298,10 @@ struct tsrc *tsrc_mp4_open(int fd)
 
 	tsrc_err = NULL;
 	vmsg[0] = 0;
-	if (fstat(fd, &st) || st.st_size < 8)
+	fsize = remote_size(fd);
+	if (fsize < 8)
 		return NULL;
-	if (pread(fd, h, 8, 0) != 8)
+	if (remote_pread(fd, h, 8, 0, 1) != 8)
 		return NULL;
 	sz = (uint32_t)be(h, 4);
 	ty = (uint32_t)be(h + 4, 4);
@@ -1535,12 +2317,13 @@ struct tsrc *tsrc_mp4_open(int fd)
 		return NULL;
 	}
 	m->fd = fd;
-	m->fsize = (uint64_t)st.st_size;
+	m->fsize = (uint64_t)fsize;
 
 	for (off = 0; box_at(m, off, m->fsize, &b) == 1; off = b.end) {
 		if (b.type == T('m', 'o', 'o', 'f')) {
-			tsrc_err = "fragmented MP4 is not supported";
-			goto fail;
+			if (!have_moov)
+				break;
+			goto fragmented;
 		}
 		if (b.type == T('m', 'o', 'o', 'v') && !have_moov) {
 			moov = b;
@@ -1551,10 +2334,8 @@ struct tsrc *tsrc_mp4_open(int fd)
 		tsrc_err = "MP4: no moov atom (incomplete file)";
 		goto fail;
 	}
-	if (find_box(m, moov.payload, moov.end, T('m', 'v', 'e', 'x'), &b) == 1) {
-		tsrc_err = "fragmented MP4 is not supported";
-		goto fail;
-	}
+	if (find_box(m, moov.payload, moov.end, T('m', 'v', 'e', 'x'), &b) == 1)
+		goto fragmented;	/* (samples listed in the moov itself, if any, are not played) */
 	if (find_box(m, moov.payload, moov.end, T('m', 'v', 'h', 'd'), &b) != 1 || read_time(m, &b, &mvts, &mvdur) ||
 	    !mvts) {
 		tsrc_err = "MP4: bad mvhd";
@@ -1626,8 +2407,12 @@ struct tsrc *tsrc_mp4_open(int fd)
 	m->pub.origin = TSRC_ORIGIN;
 	m->pub.name = "mp4";
 	m->st = ST_IDLE;
+	m->opened = 1;
 	return &m->pub;
 
+fragmented:
+	pages_free(m, sizeof *m);
+	return frag_open(fd, -1, 0, NULL, 0, (uint64_t)fsize);
 fail:
 	free_trk(m->v);
 	free_trk(m->a);

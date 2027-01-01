@@ -136,6 +136,8 @@ static void ali_machine_restart_real(char *command)
 {
 	/* 0xFFF ticks of the crystal / 256 (~40 ms) to overflow, reset mode: as the
 	 * firmware's own reboot (0xFFFFF000, control 0x67) */
+	/* off the PLL (setup.c): the vendor driver does not reset the chip while the core runs from it */
+	__raw_writel(0, (void __iomem *)0xB800007CUL);
 	writel(0xFFFFF000u, ali_wdt.regs);
 	writel(ALI_WDT_CTRL_RESET | ALI_WDT_CTRL_ENABLE | 3, ali_wdt.regs + 4);
 	while (1)

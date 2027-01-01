@@ -45,6 +45,41 @@
  */
 #define ALI_COUNT_CLOCK		225000000
 
+/*
+ * The vendor firmware takes the core to 648 MHz at its start (FUN_80366270, chip 0x3503D): the PLL, then the
+ * selector at +0x7C (bits 28:26, 7 = the PLL).  Measured on the box 2026-12-29 with the same writes: 648 MHz,
+ * Count = core / 2.  The video engine has its own clock, its speed does not change.
+ */
+#define ALI_SYS_REG(x)		((void __iomem *)(0xB8000000UL + (x)))
+#define ALI_CHIP_C3503D		0x3503D
+#define ALI_COUNT_CLOCK_PLL	324000000
+
+static unsigned int __initdata ali_count_clock = ALI_COUNT_CLOCK;
+
+static void __init ali_wait_ms(unsigned int ms)
+{
+	u32 from = read_c0_count(), ticks = ms * (ALI_COUNT_CLOCK_PLL / 1000);	/* (longer on a slower core) */
+
+	while (read_c0_count() - from < ticks)
+		;
+}
+
+static void __init ali_fast_clock(void)
+{
+	if (__raw_readl(ALI_SYS_REG(0)) >> 12 != ALI_CHIP_C3503D)
+		return;
+	/* off the PLL first: after a reboot the selection outlives the registers' reset */
+	__raw_writel(0, ALI_SYS_REG(0x7C));
+	ali_wait_ms(1);
+	__raw_writel(0x00170000, ALI_SYS_REG(0x390));	/* 27 MHz * (0x17 + 1) */
+	__raw_writel(0x80170000, ALI_SYS_REG(0x390));
+	ali_wait_ms(20);
+	__raw_writel(0x00400700, ALI_SYS_REG(0x74));
+	__raw_writel(0x1E101100, ALI_SYS_REG(0x7C));
+	ali_wait_ms(10);
+	ali_count_clock = ALI_COUNT_CLOCK_PLL;
+}
+
 void __init prom_init(void)
 {
 	unsigned long sr;
@@ -101,7 +136,8 @@ void __init plat_time_init(void)
 	 * (count_hz in the simulator source) -- Linux reads Count directly, so
 	 * it must be told the Count rate itself, not core/2.
 	 */
-	mips_hpt_frequency = ALI_COUNT_CLOCK;
+	ali_fast_clock();
+	mips_hpt_frequency = ali_count_clock;
 }
 
 /*

@@ -1,17 +1,19 @@
-# diskd - the disk daemon, and `disk`, its test client
+# diskd - the disk daemon
 
 `/sbin/diskd` (started by initd, or by hand) manages the SCSI disks of the box (`sd*`: USB sticks and disks; not the flash `mtdblock*`, not `ram`/`loop`): lists them, reports the file
 system of each partition, mounts and unmounts, benchmarks a mounted file system, spins rotating disks down and up,
-and announces devices as they appear and vanish. `/bin/disk` is a thin client of its control socket, like
-`network` for networkd and `aliplay` for aliplayerd. The client knows no command: every check and every limit is in
-the daemon, and other clients use the same socket.
+and announces devices as they appear and vanish. Its control socket is `/run/diskd.sock`:
+one command per line, zero or more `+ ...` data lines, one final `ok ...` or `err ...` line
+(`proto.h` is the authoritative description). The application is its client; no separate command-line
+client is shipped.
 
 Files: `proto.h` (the protocol, the authoritative description), `diskd.c` (socket, clients, events, discovery),
-`probe.c` / `probe.h` (sysfs, superblocks, /proc), `job.c` / `job.h` (the worker thread), `util.c` / `util.h` (the
-formatter, line and directory reading, the errno texts: what diskd uses instead of stdio), `disk.c` (the client),
+`probe.c` / `probe.h` (sysfs, superblocks, /proc), `job.c` / `job.h` (the worker thread), `util.c` / `util.h`
+(line and directory reading, the errno texts), `../common/fmt.c` (the formatter used instead of stdio),
+`../common/mounts.c` (reading /proc/mounts),
 `sock_test.sh` (host test), `Makefile`.
 
-Installed by `scripts/20-userspace.sh`: `diskd` to `/sbin`, `disk` to `/bin`. The configuration file is
+Installed by `scripts/20-userspace.sh`: `diskd` to `/sbin`. The configuration file is
 `/etc/diskd.conf` (rootfs skeleton). initd is not changed: autostart is added by hand (`/etc/initd.conf`:
 `/sbin/diskd`).
 
@@ -81,35 +83,45 @@ event unmount dev=sda1 mountpoint=/mnt/home                        an unmount by
 
 ## Examples
 
+Requests on `/run/diskd.sock` and their replies (the numbers are illustrative):
+
 ```
-$ disk list
+list
 + dev=sda1 disk=sda size_bytes=51200000 fs=ext2 label=home ... mounted=no mountpoint=- ro=0 ...
 ok list 1
-$ disk info sda
+
+info sda
 + dev=sda1 ...
 + dev=sda2 ...
 ok info 2
-$ disk mount sda2
+
+mount sda2
 ok mount dev=sda2 mountpoint=/mnt/journal fs=ext3 ro=1 state_before=dirty
-$ disk readwrite sda2
+
+readwrite sda2
 ok readwrite dev=sda2 mountpoint=/mnt/journal ro=0
-$ disk mount sda1 /mnt/data rw noatime
+
+mount sda1 /mnt/data rw noatime
 ok mount dev=sda1 mountpoint=/mnt/data fs=ext2 ro=0
-$ disk unmount sda1 force
+
+unmount sda1 force
 ok unmount dev=sda1 mountpoint=/mnt/data
-$ disk benchmark sda1
+
+benchmark sda1
 ok write_mibs=23 read_mibs=31 dev=sda1
-$ disk sleep sda1
+
+sleep sda1
 ok sleep dev=sda1 disk=sda
-$ disk sleep sdc
+
+sleep sdc
 err not rotational (sdc is flash)
-$ echo "events" | disk -
+
+events
 ok stream events
 event add dev=sdb1 ...
 ```
 
-(The numbers are illustrative.) `disk` exits 0 when all replies are `ok`, 1 on an `err` reply, 2 on usage, 3 when
-diskd is not running or the connection is lost, 4 when no reply came in 20 s.
+`events` leaves the connection open and sends `event ...` lines as devices appear or vanish.
 
 ## Mounting
 

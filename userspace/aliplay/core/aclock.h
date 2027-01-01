@@ -21,6 +21,8 @@ int64_t pts_diff(uint64_t a, uint64_t b);
 void pcm_silence(int pcm, int64_t ticks, int iec, struct aclock *c);
 void aclock_run(struct aclock *c, int64_t stc);
 void aclock_idle(struct aclock *c, int pcm);
+/* sound was left out up to pts: the clock goes there with it */
+void aclock_jump(struct aclock *c, int pcm, uint64_t pts);
 int aclock_before(struct aclock *c, int pcm, uint64_t pts, unsigned int ticks, int iec);
 void aclock_after(struct aclock *c, int pcm, uint64_t pts, unsigned int ticks);
 

@@ -4,14 +4,13 @@
 # the TS without a single message, ffprobe shows the codecs / size / duration (+-0.1 s), mp4_test check (PCR, PES, ADTS,
 # IDR prefix).  Seek tests (0, 1000, 4321, 9000 and near the end): the returned sync time, the output's first video
 # access unit (IDR with SPS PPS) and the audio start.  Fuzz: damaged copies (ASAN).  Prints one line per test; exit 1
-# on any failure.  Scratch files go to WORKDIR (default /mnt/temp/alisdk/mp4, never /tmp).
+# on any failure.  Scratch files go to WORKDIR (default /var/tmp/alisdk/mp4, never /tmp).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$HERE/../../sources
-WORK=${1:-/mnt/temp/alisdk/mp4}
-P=/mnt/bookworm/opt/media/usr
-L=$P/lib/x86_64-linux-gnu
-export LD_LIBRARY_PATH=$L:$L/pulseaudio
+WORK=${1:-/var/tmp/alisdk/mp4}
+P=${FFMPEG_PREFIX:-/usr}			# the directory with bin/ffmpeg and bin/ffprobe
+[ "$P" = /usr ] || { L=$P/lib/x86_64-linux-gnu; export LD_LIBRARY_PATH=$L:$L/pulseaudio; }
 FF="$P/bin/ffmpeg -hide_banner -loglevel error"
 FP="$P/bin/ffprobe -v error"
 mkdir -p "$WORK/files" || exit 1
@@ -23,9 +22,9 @@ fails=0
 ok() { echo "PASS $1"; pass=$((pass + 1)); }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 
-CFLAGS="-Wall -Wextra -Werror -I$SRC -I$HERE"
-gcc $CFLAGS -O2 -o "$WORK/mp4_test" "$HERE/mp4_test.c" "$SRC/mp4.c" "$SRC/tsmux.c" && ok "build (-Wall -Wextra -Werror)" || bad "build"
-gcc $CFLAGS -g -O1 -fsanitize=address,undefined -o "$WORK/mp4_test_asan" "$HERE/mp4_test.c" "$SRC/mp4.c" "$SRC/tsmux.c" \
+CFLAGS="-Wall -Wextra -Werror -I$SRC -I$SRC/../core -I$HERE"
+gcc $CFLAGS -O2 -o "$WORK/mp4_test" "$HERE/mp4_test.c" "$SRC/mp4.c" "$SRC/tsmux.c" "$SRC/remote.c" "$SRC/../core/state.c" && ok "build (-Wall -Wextra -Werror)" || bad "build"
+gcc $CFLAGS -g -O1 -fsanitize=address,undefined -o "$WORK/mp4_test_asan" "$HERE/mp4_test.c" "$SRC/mp4.c" "$SRC/tsmux.c" "$SRC/remote.c" "$SRC/../core/state.c" \
 	&& ok "build (ASAN, UBSAN)" || bad "build ASAN"
 T=$WORK/mp4_test_asan
 
@@ -155,7 +154,11 @@ if "$T" remux emptyedit.mp4 emptyedit.ts > /dev/null 2>&1 && $FF -v error -i emp
 else
 	bad "emptyedit.mp4: remux or decode"
 fi
-expect_err frag.mp4 "fragmented MP4 is not supported"
+if "$T" remux frag.mp4 frag.ts > /dev/null 2>&1 && $FF -v error -i frag.ts -f null - 2> frag.err && [ ! -s frag.err ]; then
+	ok "frag.mp4 (fragmented, both tracks): remux and decode"
+else
+	bad "frag.mp4: remux or decode"
+fi
 expect_err m4v.mp4 "MPEG-4 / MPEG-2 video is not supported"
 expect_err hevc.mp4 "HEVC video is not supported"
 expect_err pcm.mov "no supported track"

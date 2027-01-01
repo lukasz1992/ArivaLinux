@@ -78,6 +78,7 @@
 #define MAX_PART	16
 #define MAX_JOBS	(2 * MAX_PART)	/* a maincode chunk gives two: rootfs and chunk */
 #define PIECE		0x10000
+#define BLK_SPARE	4096
 
 #ifndef MTD_DEV				/* the host test (userspace/aliupdate/test) puts a file here */
 #define MTD_DEV		"/dev/mtd%d"
@@ -112,18 +113,32 @@ static int del;			/* -d: FILE is deleted when the flash holds it */
 static uint32_t touched;		/* blocks erased or written by this run */
 static uint8_t piece[PIECE], piece2[PIECE];
 
-/* erase-block buffers straight from mmap: exactly the pages (malloc(64 KiB) maps 68 KiB, a 128 KiB block on no-MMU) */
+/* erase-block buffers straight from mmap, asked for one page larger: no-MMU needs them contiguous, and only from
+ * order 5 (above 64 KiB) may the kernel take them from the Movable zone (patch 0017), which keeps its large blocks on
+ * a system that has been running; the extra page goes back to it at once (nr_trim_pages) */
 static uint8_t *blk_get(uint32_t n)
 {
-	void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	void *p = mmap(NULL, n + BLK_SPARE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
 	return p == MAP_FAILED ? NULL : p;
 }
 
-static void blk_put(uint8_t *p, uint32_t n)
+/* The three blocks a write works in, taken once before anything is erased and kept until the program ends: a system whose
+ * rootfs has just been replaced may have no memory left for them, and a half-done update cannot always be run again */
+static uint8_t *bufs[3];
+
+static int take_bufs(const struct job *jobs, int njobs)
 {
-	if (p)
-		munmap(p, n);
+	uint32_t blk = 0;
+	int i;
+
+	for (i = 0; i < njobs; i++)
+		if (jobs[i].p->erase > blk)
+			blk = jobs[i].p->erase;
+	for (i = 0; i < 3; i++)
+		if (!(bufs[i] = blk_get(blk)))
+			return -1;
+	return 0;
 }
 
 static uint32_t be32(const uint8_t *b) { return (uint32_t)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]; }
@@ -780,13 +795,9 @@ static int block_kind(int fd, uint32_t a, uint8_t *buf, uint32_t blk)
 static int move_data(int fd, const char *dev, const struct job *j, uint32_t old, int doit)
 {
 	uint32_t blk = j->p->erase, end = j->at + j->len, to = end, a, n = 0, dummy = 0;
-	uint8_t *buf = blk_get(blk), *cur = blk_get(blk);
+	uint8_t *buf = bufs[1], *cur = bufs[2];
 	int k, r = -1;
 
-	if (!buf || !cur) {
-		warn("aliupdate: out of memory\n");
-		goto out;
-	}
 	for (a = old; a < end; a += blk) {
 		if ((k = block_kind(fd, a, buf, blk)) < 0)
 			goto out;
@@ -811,8 +822,6 @@ static int move_data(int fd, const char *dev, const struct job *j, uint32_t old,
 		say("aliupdate: %s: %u rootfs_data blocks %s behind the longer rootfs\n", dev, n, doit ? "moved" : "to be moved");
 	r = 0;
 out:
-	blk_put(buf, blk);
-	blk_put(cur, blk);
 	return r;
 }
 
@@ -875,13 +884,13 @@ static int write_part(const struct job *j)
 	char dev[64];
 	uint32_t blk = j->p->erase, o, n, a, b, end = 0, changed = 0, crc = 0xFFFFFFFFu;
 	uint32_t cend = j->crc ? 16 + be32(j->hdr + 4) : 0;	/* the CRC covers 16..cend of the job */
-	uint8_t *head = blk_get(blk), *want = blk_get(blk), *cur = blk_get(blk), *buf;
+	uint8_t *head = bufs[0], *want = bufs[1], *cur = bufs[2], *buf;
 	int fd;
 
 	fmt_sn(dev, sizeof(dev), MTD_DEV, j->p->idx);
 	fd = open(dev, O_RDWR | O_CLOEXEC);
-	if (fd < 0 || !head || !want || !cur) {
-		warn("aliupdate: %s: %s\n", dev, fd < 0 ? strerror(errno) : "out of memory");
+	if (fd < 0) {
+		warn("aliupdate: %s: %s\n", dev, strerror(errno));
 		goto fail;
 	}
 	if (j->rfs) {
@@ -910,19 +919,13 @@ static int write_part(const struct job *j)
 	}
 	if (read_full(fd, cur, j->at, blk) || put(fd, dev, j->at, head, cur, blk, &changed))
 		goto fail;
-	say("aliupdate: %s (%s): %u of %u blocks written, verified%s\n", dev, j->p->name, changed,
+	say("aliupdate: %s (%s): %u of %u blocks written, verified%s\n", dev, j->rfs ? "rootfs" : j->p->name, changed,
 	    (j->len + blk - 1) / blk, j->crc ? ", CRC ok" : "");
 	if (j->rfs && clear_data(fd, dev, j, end, cur))
 		goto fail;
-	blk_put(head, blk);
-	blk_put(want, blk);
-	blk_put(cur, blk);
 	close(fd);
 	return 0;
 fail:
-	blk_put(head, blk);
-	blk_put(want, blk);
-	blk_put(cur, blk);
 	if (fd >= 0)
 		close(fd);
 	return -1;
@@ -990,6 +993,7 @@ static void restart(void)
 {
 #ifndef HOST_TEST
 	sync();
+	signal(SIGTERM, SIG_DFL);		/* everything is written: initd may end us now (diskd reads that) */
 	if (kill(1, SIGTERM) == 0)
 		sleep(60);			/* (initd ends this program, too) */
 	sync();
@@ -1027,6 +1031,10 @@ static int update(const char *file, int dry)
 		say("aliupdate: nothing to write\n");
 		return 0;
 	}
+	if (take_bufs(jobs, njobs)) {
+		warn("aliupdate: out of memory, nothing written\n");
+		return 1;
+	}
 	for (i = 0; keep && i < njobs && !r; i++)
 		if (jobs[i].rfs)
 			r = check_move(&jobs[i]);
@@ -1038,6 +1046,11 @@ static int update(const char *file, int dry)
 		say("aliupdate: check only (-c), nothing written\n");
 		return 0;
 	}
+	/* a restart asked for by somebody else, or the reader of our messages going away, must not end this half way */
+	signal(SIGTERM, SIG_IGN);
+	signal(SIGHUP, SIG_IGN);
+	signal(SIGINT, SIG_IGN);
+	signal(SIGPIPE, SIG_IGN);
 	for (i = 0; i < njobs && !r; i++)
 		r = write_part(&jobs[i]);
 	if (r) {

@@ -1,13 +1,18 @@
 /* proto.h: aliplayerd's socket and its line protocol (shared by the daemon and the aliplay client).
-   Requests, one line each:  open PATH [vpid=P] [apid=P] [audio=pcm|raw] | live N [vpid=P] [apid=P] [audio=pcm|raw] | play | pause | stop | seek T | status | info | mute [on|off] | volume [N|+[N]|-[N]] | help
+   Requests, one line each:  open PATH [vpid=P] [apid=P] [audio=pcm|raw] | live N [vpid=P] [apid=P] [audio=pcm|raw] [reserve=MS] | play | pause | stop | seek T | status | info | mute [on|off] | volume [N|+[N]|-[N]] | help
      open:    the file's format is found from its content: MPEG-TS (188, 192 = M2TS, 204 byte packets), MP4 / MOV (H.264 with
-              AAC, AC-3, E-AC-3 or MP3; not fragmented), MPEG-1 / 2 program stream (.mpg, .vob), MP3 and WAV (PCM) - the last two
+              AAC, AC-3, E-AC-3 or MP3; also fragmented, then without seek), MPEG-1 / 2 program stream (.mpg, .vob), MP3 and WAV (PCM) - the last two
               are sound only: give apid=auto and leave vpid out.
               vpid= / apid=: 0 (the default) no such stream, auto the programme's first video / audio stream, or a
               PID (decimal or 0x hex); at least one must be given.  Only a video PID: no sound; only an audio PID:
               no picture.  "ok open PATH vpid=V apid=A"; "play" starts it and answers "ok play vpid=N apid=N" with the PIDs auto came to.  open and live replace the source playing: it is stopped first (a file closes the tuner, live closes the file).
+     open -:  the stream is read from a descriptor sent with the line (SCM_RIGHTS): TS, MPEG audio, AAC (ADTS) or
+              fragmented MP4.  Fragmented MP4 as two streams (DASH, HLS with its own audio rendition): send two
+              descriptors in one message, one track in each, both fed at the same time.
      live:    the stream of tuner 0, tuned by another program; vpid= / apid= as for open (none given: refused).
               The PIDs are looked up in the programmes' PMTs (it gives the stream types).  "play" starts it; no pause.
+              reserve=MS (0..3000, default 0): the stream comes over the network: that much of its sound is collected
+              before the clock starts, and again whenever it ran dry.
      audio=   pcm (the default): the player decodes the sound.  raw: AC-3 (48 kHz) and DTS (core, 48 kHz, 512 / 1024 / 2048
               samples a frame) go to the HDMI receiver as they are, IEC 61937 on the bypass device; DTS is only played this
               way (no decoder), E-AC-3 and the other codecs are decoded as with pcm.  The receiver has to support the format.

@@ -337,7 +337,7 @@ static int huffman(s32 *x, const struct gr_info *g, const u8 *md, u32 *pp, u32 l
         }
     }
     /* count1: quadruples of 0, +-1 up to the end of the granule's bits */
-    while (line < 576 && p <= limit) {
+    while (line + 4 <= 576 && p <= limit) {
         const u8 *cb = g->cnt1b ? mp3_count1b : mp3_count1a;
         int leaf = cb[peek(md, p, 4)], s;
 
@@ -586,6 +586,21 @@ static void synth(int ch, const s32 *S, s16 *o)
     synth32(x, st->v[ch], (unsigned int)vo, st->win, (int64_t)1 << 24, o);
 }
 
+/* the reservoir: this frame's main data after the old tail (the newest MP3_RESV bytes) */
+static void keep(const u8 *mainp, int fm)
+{
+    if (fm >= MP3_RESV) {
+        memcpy(st->res, mainp + fm - MP3_RESV, MP3_RESV);
+        st->res_len = MP3_RESV;
+    } else {
+        int old = st->res_len < MP3_RESV - fm ? st->res_len : MP3_RESV - fm;
+
+        memmove(st->res, st->res + st->res_len - old, (size_t)old);
+        memcpy(st->res + old, mainp, (size_t)fm);
+        st->res_len = old + fm;
+    }
+}
+
 /* ---- the frame ---- */
 int mp3_decode(const u8 *frame, const struct mp3_header *hd, s16 *out)
 {
@@ -620,10 +635,14 @@ int mp3_decode(const u8 *frame, const struct mp3_header *hd, s16 *out)
     memset(sb, 0, sizeof(sb));
     memcpy(sb, frame + off, (size_t)side);
     mdb = side_info(sb, mpeg1, nch, srx, gi, scfsi);
-    if (mdb < 0 || mdb > st->res_len)
-        goto broken;                          /* the reservoir does not hold the start of the main data */
+    if (mdb < 0)
+        goto broken;
     mainp = frame + off + side;
     fm = (int)h.bytes - off - side;
+    if (mdb > st->res_len) {    /* joined in the middle of a stream: silence, but the reservoir has to fill */
+        keep(mainp, fm);
+        return -1;
+    }
     memcpy(st->md, st->res + st->res_len - mdb, (size_t)mdb);
     memcpy(st->md + mdb, mainp, (size_t)fm);
     memset(st->md + mdb + fm, 0, 64);
@@ -682,17 +701,7 @@ int mp3_decode(const u8 *frame, const struct mp3_header *hd, s16 *out)
     if (mono)
         for (n = 0; n < ngr * 576; n++)
             out[2 * n + 1] = out[2 * n];
-    /* the reservoir: this frame's main data after the old tail (the newest MP3_RESV bytes) */
-    if (fm >= MP3_RESV) {
-        memcpy(st->res, mainp + fm - MP3_RESV, MP3_RESV);
-        st->res_len = MP3_RESV;
-    } else {
-        int keep = st->res_len < MP3_RESV - fm ? st->res_len : MP3_RESV - fm;
-
-        memmove(st->res, st->res + st->res_len - keep, (size_t)keep);
-        memcpy(st->res + keep, mainp, (size_t)fm);
-        st->res_len = keep + fm;
-    }
+    keep(mainp, fm);
     return 0;
 
 broken:

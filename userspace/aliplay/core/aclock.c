@@ -22,7 +22,7 @@ void pcm_silence(int pcm, int64_t ticks, int iec, struct aclock *c)
 	if (iec || ticks <= 0)
 		return;			/* an IEC 61937 stream takes no PCM silence; the receiver mutes by itself */
 	c->silence_ms += (unsigned long)(ticks / 90);
-	for (int64_t n = ticks * 48000 / 90000; n > 0; n -= 1024)
+	for (int64_t n = ticks * 48000 / 90000; n > 0 && !stop_req && !video_done; n -= 1024)
 		pcm_write(pcm, zero, n > 1024 ? 1024 : (unsigned int)n);
 }
 
@@ -31,6 +31,14 @@ void aclock_run(struct aclock *c, int64_t stc)
 	disp_set_clock(stc, 0);
 	c->state = 1;
 	c->err_sum = c->err_n = 0;
+}
+
+void aclock_jump(struct aclock *c, int pcm, uint64_t pts)
+{
+	c->end_pts = pts;
+	c->have_end = 1;
+	if (c->sync && c->state == 1)
+		aclock_run(c, (int64_t)((pts - (uint64_t)pcm_delay(pcm)) & 0x1FFFFFFFFULL));
 }
 
 void aclock_idle(struct aclock *c, int pcm)
@@ -114,8 +122,9 @@ int aclock_before(struct aclock *c, int pcm, uint64_t pts, unsigned int ticks, i
 			c->have_end = 1;
 			return 0;
 		}
-		if (d > 0)
-			pcm_silence(pcm, d, iec, c);	/* a gap within a frame: kept as silence */
+		/* a gap within a frame, or a long start of pictures alone; more is a broken stamp */
+		if (d > 0 && d < 30 * 90000)
+			pcm_silence(pcm, d, iec, c);
 		c->end_pts = (uint64_t)clk;
 		c->have_end = 1;
 		return 0;

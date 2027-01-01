@@ -38,6 +38,7 @@ void rec_set_test(const char *src, unsigned rate_kbps);	/* -T FILE, -R KBPS: the
 void rec_set_disk(unsigned kbps);			/* -D KBPS: a slow disk (test builds only) */
 #endif
 
+void rec_reserve(void);
 int rec_start(const struct rec_req *rq, char *err, size_t errlen);
 int rec_running(void);
 int rec_stopping(void);

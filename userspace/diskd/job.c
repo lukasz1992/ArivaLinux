@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -32,7 +33,7 @@
 #define BENCH_BLOCKS	256		/* 256 x 64 KiB = 16 MiB */
 #define BENCH_MIB	16
 #define BENCH_FILE	".diskd-bench"
-#define WORKER_STACK	(64 * 1024)
+#define WORKER_STACK	(32 * 1024)
 
 static volatile int jstate;		/* 0 idle, 1 queued, 2 running, 3 finished (the result is in jb) */
 static struct job jb;
@@ -175,7 +176,7 @@ static int users_of(const char *mp, int sig)
    resolves to (its parent if it does not exist yet), so /mnt/x as a symlink to /etc is refused */
 static int under_mnt(const char *mp, int resolve)
 {
-	char buf[PATH_MAX_D * 2], parent[PATH_MAX_D], *slash;
+	char buf[PATH_MAX], parent[PATH_MAX_D], *slash;	/* realpath() writes up to PATH_MAX */
 	const char *p = mp;
 
 	if (testmode)
@@ -466,7 +467,8 @@ static void do_bench(struct job *j)
 		close(fd);
 
 	/* the write goes through the page cache (as a file copy does); the fsync at the end is in the time */
-	fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	unlink(file);			/* one left behind; never through a link the disk holds under this name */
+	fd = open(file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		munmap(buf, BENCH_BLK);
 		fail(j, "open %s: %s", file, errstr(errno));
@@ -512,7 +514,7 @@ static void do_bench(struct job *j)
 		return;
 	}
 
-	fd = open(file, O_RDONLY | O_CLOEXEC);
+	fd = open(file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
 		unlink(file);
 		munmap(rbuf, BENCH_RBLK);

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host test of diskd (diskd.c, probe.c, job.c, proto.h) and of the disk client, with ASan/UBSan.  diskd runs as an
+# Host test of diskd (diskd.c, probe.c, job.c, proto.h) and its control socket, with ASan/UBSan.  diskd runs as an
 # ordinary user with -R ROOT: a fake /sys/class/block, /sys/block, /dev (superblock images written as plain
 # files), /proc/mounts and /proc/filesystems.  In that test mode mount(2), umount2, SG_IO and netlink are never
 # called: every check runs and then the test mode says what it would have done.  The benchmark runs on a plain
@@ -21,7 +21,29 @@ cd "$H" && make -s clean >/dev/null
 make -s CC="cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -DDISKD_TEST -DDISKD_SOCK=\\\"$SOCK\\\"" \
     2>&1 | tee "$W/build.log"
 [ -s "$W/build.log" ] && { echo "FAIL: build warnings"; exit 1; }
-mv diskd "$W/diskd-host"; mv disk "$W/disk-host"; make -s clean >/dev/null
+mv diskd "$W/diskd-host"; make -s clean >/dev/null
+cat > "$W/alisocket" <<'PY'
+#!/usr/bin/env python3
+import socket, sys
+args = sys.argv[2:]
+if args and ("\n" in "".join(args) or "\r" in "".join(args)):
+    print("alisocket: newline in argument", file=sys.stderr); sys.exit(2)
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(30)
+if not args or args == ["-"]:
+    lines = (l if l.endswith(b"\n") else l + b"\n" for l in sys.stdin.buffer)
+else:
+    lines = [(" ".join(args) + "\n").encode()]
+out = s.makefile("rb"); rc = 0
+for line in lines:
+    s.sendall(line)
+    for r in out:
+        sys.stdout.buffer.write(r); sys.stdout.buffer.flush()
+        if r.startswith(b"err"): rc = 1
+        if r.startswith((b"ok", b"err")) and not r.startswith(b"ok stream"):
+            break
+sys.exit(rc)
+PY
+chmod +x "$W/alisocket"
 cd "$W" || exit 2
 
 # ---- the fake tree -----------------------------------------------------------------------------------------------
@@ -124,7 +146,7 @@ rm -f "$W/stdin.fifo"; mkfifo "$W/stdin.fifo"; exec 9<>"$W/stdin.fifo"
 ./diskd-host -R "$ROOT" -S "$SOCK" > daemon.log 2>&1 <&9 &
 D=$!
 for i in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
-N="timeout 60 ./disk-host"
+N="timeout 60 ./alisocket $SOCK"
 fails=0
 check() {	# name, expected rc, grep pattern for the output ("" = none), command...
     local name=$1 want=$2 pat=$3 out rc; shift 3

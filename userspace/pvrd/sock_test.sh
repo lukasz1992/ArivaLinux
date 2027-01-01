@@ -15,12 +15,34 @@ REF="python3 -I $H/ref.py"
 ASAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
 # test build (ASan): -DPVRD_TEST (the -D option); the socket path is built in (the client too)
 make -s -C "$H" clean
-make -s -C "$H" CC="cc $ASAN -DPVRD_SOCK=\\\"$SOCK\\\"" TESTFLAGS=-DPVRD_TEST > "$W/build.log" 2>&1 || { cat "$W/build.log"; echo "FAIL: build"; exit 1; }
-mv "$H/pvrd" "$W/pvrd-test"; mv "$H/pvr" "$W/pvr-test"; make -s -C "$H" clean
+make -s -C "$H" CC="cc $ASAN -DPVRD_SOCK=\\\"$SOCK\\\"" TESTFLAGS=-DPVRD_TEST ARENA= > "$W/build.log" 2>&1 || { cat "$W/build.log"; echo "FAIL: build"; exit 1; }
+mv "$H/pvrd" "$W/pvrd-test"; make -s -C "$H" clean
+cat > "$W/alisocket" <<'PY'
+#!/usr/bin/env python3
+import socket, sys
+args = sys.argv[2:]
+if args and ("\n" in "".join(args) or "\r" in "".join(args)):
+    print("alisocket: newline in argument", file=sys.stderr); sys.exit(2)
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(30)
+if not args or args == ["-"]:
+    lines = (l if l.endswith(b"\n") else l + b"\n" for l in sys.stdin.buffer)
+else:
+    lines = [(" ".join(args) + "\n").encode()]
+out = s.makefile("rb"); rc = 0
+for line in lines:
+    s.sendall(line)
+    for r in out:
+        sys.stdout.buffer.write(r); sys.stdout.buffer.flush()
+        if r.startswith(b"err"): rc = 1
+        if r.startswith((b"ok", b"err")) and not r.startswith(b"ok stream"):
+            break
+sys.exit(rc)
+PY
+chmod +x "$W/alisocket"
 # production build (no -D, no warnings allowed): dvr0 only, the -T test source is still there
-cc -Wall -Wextra -Werror -O2 -DPVRD_SOCK=\"$SOCK\" -o "$W/pvrd-prod" "$H/pvrd.c" "$H/ctl.c" "$H/rec.c" "$H/ts.c" "$H/fmt.c" || { echo "FAIL: production build"; exit 1; }
+cc -Wall -Wextra -Werror -O2 -DPVRD_SOCK=\"$SOCK\" -I"$H" -I"$H/../common" -o "$W/pvrd-prod" "$H"/{pvrd,rec,ts}.c "$H"/../common/{ctl,fmt}.c "$H/../aliplay/daemon/pfmt.c" || { echo "FAIL: production build"; exit 1; }
 [ -s "$W/build.log" ] && { echo "FAIL: build warnings"; cat "$W/build.log"; exit 1; }
-PV="timeout 60 $W/pvr-test"
+PV="timeout 60 $W/alisocket $SOCK"
 fails=0
 check() {	# name, expected rc, grep pattern for the output ("" = none), command...
 	local name=$1 want=$2 pat=$3 out rc; shift 3
@@ -82,6 +104,9 @@ check "add_pid: not recording"      1 '^err add_pid: not recording' $PV add_pid 
 check "del_pid: not recording"      1 '^err del_pid: not recording' $PV del_pid 0x100
 check "add_pid: usage"              1 '^err add_pid: usage' $PV add_pid
 touch "$W/exists.ts"
+check "record: blanks and UTF-8"   0 '^ok record ' $PV record "\"$W/Okręty wojenne - część 2.ts\"" 0x100
+$PV stop >/dev/null 2>&1
+check "the file with that name"     0 'exists' bash -c "[ -f '$W/Okręty wojenne - część 2.ts' ] && echo exists"
 check "record: existing file"       1 'exists.ts: File exists' $PV record "$W/exists.ts" 0x100
 check "empty line"                  0 '^err empty$' python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"\n  \nhelp\n"); s.settimeout(3); b=b""
 while b.count(b"\n")<3: b+=s.recv(999)
@@ -178,6 +203,13 @@ check "  sec=2 and about 250 kB written" 0 '' bash -c "grep -q 'record_stopped' 
 check "  whole packets" 0 'mod' bash -c "[ \$(( \$(stat -c %s '$W/sec.ts') % 188 )) = 0 ] && echo mod0"
 stopd C
 
+# ---- daemon P: a disk that cannot be written: refused before recording, no file left -----------------------------
+ULIM=0 start P pvrd-test -T "$TS"
+check "record: the first write fails" 1 '^err .*File too large' $PV record "$W/nowrite.ts" 0x100
+check "  no file left" 0 '' bash -c "[ ! -e '$W/nowrite.ts' ]"
+check "  status: idle" 0 '^\+ state=idle$' $PV status
+stopd P
+
 # ---- daemon D: a slow disk (-D 1000 kbit/s): the cache fills, the newest chunks are dropped (limit= counts the
 # packets the reader took in, so out + drops = limit / 188 exactly) -----------------------------------------------
 start D pvrd-test -T "$TS" -D 1000
@@ -188,7 +220,6 @@ check "status: cache capped at 512 kB" 0 '^\+ cache_kb_max=512$' $PV status
 waitev "$W/evd.out" 'record_stopped' 20
 kill $EVD 2>/dev/null; wait $EVD 2>/dev/null
 check "  event: cache level" 0 'event cache level=' cat "$W/evd.out"
-check "  event: disk_slow" 0 'event disk_slow' cat "$W/evd.out"
 check "  event: record_stopped reason=limit" 0 'reason=limit' cat "$W/evd.out"
 check "  out + drops = packets taken in (limit / 188)" 0 '' bash -c "
 	drops=\$(sed -n 's/.*drops=\([0-9]*\).*/\1/p' '$W/evd.out' | tail -1)
@@ -197,6 +228,17 @@ check "  out + drops = packets taken in (limit / 188)" 0 '' bash -c "
 check "  drops show as CC gaps in the file" 0 'cc_gap_events=[1-9]' $REF cc "$W/slow.ts"
 check "  whole packets in the file" 0 "mod0" bash -c "[ \$(( \$(stat -c %s '$W/slow.ts') % 188 )) = 0 ] && echo mod0"
 stopd D
+
+# ---- daemon D2: the same slow disk under a source that comes at its own pace (-R): the warning.  (With the whole
+# input at once the recording is already stopping before the cache has been half full for 2 seconds: no warning.) ----
+start D2 pvrd-test -T "$TS" -R 1600 -D 500
+$PV events > "$W/evd2.out" 2>&1 & EVD=$!
+sleep 0.3
+check "record: slow disk, live source" 0 '^ok record ' $PV record "$W/slow2.ts" 0x100,0x1000 cache=512
+waitev "$W/evd2.out" 'record_stopped' 30
+kill $EVD 2>/dev/null; wait $EVD 2>/dev/null
+check "  event: disk_slow" 0 'event disk_slow write_kbps=' cat "$W/evd2.out"
+stopd D2
 
 # ---- daemon E: the file limit (ulimit -f) makes write() fail: the recording ends by itself with reason=error ----
 ULIM=300 start E pvrd-test -T "$TS" -R 1000
@@ -220,6 +262,7 @@ for i in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
 check "production: no arguments (-S is refused)" 2 'usage' "$W/pvrd-prod" -S "$W/x.sock"
 check "production: record without dvr0" 1 'dvr0: No such file or directory' $PV record "$W/nodvr.ts" 0x100
 check "production: the file was not left behind" 1 '' test -e "$W/nodvr.ts"
+check "production: the options the application sends" 1 'dvr0: No such file or directory' $PV record "$W/nodvr.ts" 0x100 pmt=0x1000 limit=1G
 kill $P 2>/dev/null; wait $P 2>/dev/null
 if grep -qE "AddressSanitizer|runtime error" "$W/P.log"; then echo "FAIL production log"; fails=$((fails + 1)); else echo "ok   production: clean log"; fi
 

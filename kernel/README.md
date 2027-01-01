@@ -72,8 +72,8 @@ scripts/verify-kernel-tree.sh -c backups/old-kernel-patches/patches-kernel -b ba
 DVB devices, initramfs list, Kconfig/Makefile/Platform), `arch/mips/configs/ali_c3503d_defconfig`,
 `arch/mips/include/asm/{mach-ali/,pgtable_no.h,uaccess_no.h}`, `arch/mips/mm/ioremap-nommu.c`, drivers
 (`auxdisplay/fd650.c`, `media/ali-{ve,vpo,sgdma}.c`, `media/dvb-core/ali-dmx.c`, `media/dvb-frontends/ali_{s3505,m3031}.c`,
-`media/rc/ali-ir.c`, `mtd/devices/ali-sflash.c`, `video/fbdev/ali-{gma,hdmi}.c`, `sound/mips/ali-snd.c`), headers
-(`include/linux/platform_data/`, `include/uapi/linux/ali-{ve,vpo}.h`), `scripts/adjust_autoksyms.sh`.
+`media/rc/ali-ir.c`, `mtd/devices/ali-sflash.c`, `video/fbdev/ali-{gma,hdmi}.c` (the 2D engine `ge.c` is in the platform directory), `sound/mips/ali-snd.c`), headers
+(`include/linux/platform_data/`, `include/uapi/linux/ali-{ve,vpo,ge}.h`), `scripts/adjust_autoksyms.sh`.
 
 Common patches (`kernel/patches/`):
 

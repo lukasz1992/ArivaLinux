@@ -1,0 +1,5 @@
+Radio 357|https://stream.rcs.revma.com/ye5kghkgcm0uv
+Radio Nowy Świat|https://stream.rcs.revma.com/ypqt40u0x1zuv
+RMF FM|http://rs201-krk.rmfstream.pl/rmf_fm
+RMF Classic|http://195.150.20.242:8000/rmf_classic
+SomaFM Groove Salad|http://ice1.somafm.com/groovesalad-128-mp3

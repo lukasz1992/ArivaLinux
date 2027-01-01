@@ -6,7 +6,7 @@
  *   reply:     zero or more data lines "+ ...", then exactly one final line "ok ..." or "err ..."
  *   event:     "event ..." (only after "events on"; may come between the lines of a reply)
  * A final line "ok stream ..." means more lines follow on this connection (events) until it is closed: a generic
- * client keeps reading.  Clients need no knowledge of the commands (network.c only relays lines).
+ * client keeps reading.  Clients need no knowledge of the commands: every request is one plain line.
  * Every request gets a final line, in order (a "scan" waits for the scan; later requests of that client wait too).
  * A request line longer than NETD_LINE_MAX: "err line too long", the rest up to '\n' is dropped.  An empty line:
  * "err empty".  A client that does not read its replies (socket buffer full) is disconnected.
@@ -48,5 +48,11 @@
 #endif
 #define NETD_LINE_MAX	256			/* longest request or reply line, with the newline */
 #define NETD_VERSION	"1"			/* protocol version ("version" reply) */
+
+/* ../common/ctl.c */
+#define CTL_LINE_MAX	NETD_LINE_MAX
+#define CTL_MAX		4			/* clients at a time */
+#define CTL_FMT_H	<stdio.h>
+#define CTL_VFMT	vsnprintf		/* (the build makes it pfmt.c's) */
 
 #endif

@@ -2,7 +2,6 @@
 # 95: final set: copies the deliverables of a build into $DIST_DIR (default dist/), apart from the work files in out/
 #   vmlinux.bin, vmlinux, System.map, kernel.config   the kernel
 #   maincode.abs                                       the maincode chunk to flash at 0x130000 (loader shell / a54 tools)
-#   diag/                                              diagnostic tools (USERSPACE_DIAG), not in the image: upload when needed
 #   BUILD-INFO, SHA256SUMS
 . "$(dirname "$0")/lib.sh"; need sha256sum
 K="$OUT_DIR/kernel"
@@ -13,7 +12,6 @@ rm -rf "$DIST_DIR"; mkdir -p "$DIST_DIR"
 cp "$K/vmlinux.bin" "$K/vmlinux" "$K/System.map" "$DIST_DIR/"
 cp "$K/.config" "$DIST_DIR/kernel.config"
 cp "$OUT_DIR/maincode.abs" "$DIST_DIR/"
-[ ! -d "$OUT_DIR/diag" ] || cp -a "$OUT_DIR/diag" "$DIST_DIR/diag"
 {
     echo "ALiLinux SDK build $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "sdk:      $(git -C "$SDK_ROOT" describe --always --dirty 2>/dev/null || echo 'not a git checkout')"

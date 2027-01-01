@@ -303,7 +303,6 @@ unsigned wpa_rsn_akms(const uint8_t *ie, int len, int *mfpc, int *mfpr)
 /* ---- EAPOL-Key ---- */
 #define KI_VER		0x0007
 #define KI_PAIRWISE	0x0008
-#define KI_INSTALL	0x0040
 #define KI_ACK		0x0080
 #define KI_MIC		0x0100
 #define KI_SECURE	0x0200

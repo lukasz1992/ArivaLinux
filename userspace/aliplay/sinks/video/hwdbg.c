@@ -45,13 +45,6 @@ static void dump_range(const char *title, volatile uint32_t *base, uint32_t from
 		printf("hwdbg:   +%03x %08x\n", o, base[o / 4]);
 }
 
-uint32_t hw_vpo_ctrl(void)
-{
-	volatile uint32_t *vou = map_page(0x18006000UL);
-
-	return vou ? vou[0x190 / 4] : 0xffffffffU;
-}
-
 void hw_regs_dump(const char *tag)
 {
 	static const struct regdef vedef[] = {

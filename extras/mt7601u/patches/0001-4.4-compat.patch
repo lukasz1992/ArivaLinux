@@ -1,0 +1,339 @@
+ALiLinux SDK: mt7601u of Linux 7.3.10 (unpacked from the kernel.org tarball) built against the CIP 4.4 kernel (MIPS
+no-MMU).  Adds compat.h, linux/bitfield.h, linux/unaligned.h, the mac80211 API changes and the Makefile of the
+out-of-tree build.
+
+diff -ruN a/compat.h b/compat.h
+--- a/compat.h	1970-01-01 01:00:00.000000000 +0100
++++ b/compat.h	2026-12-27 11:48:00.785208363 +0100
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * compat.h - what upstream mt7601u (Linux 7.3) uses that the ALiLinux SDK kernel (CIP 4.4) does not have.  Included in
++ * front of every source file (Makefile: -include).  Only helpers live here; changes of the mac80211 API (struct
++ * members, callback signatures) are made in the sources themselves.
++ */
++#ifndef _MT7601U_COMPAT_H
++#define _MT7601U_COMPAT_H
++
++#include <linux/kernel.h>
++#include <linux/bug.h>
++#include <linux/slab.h>
++#include <linux/usb.h>
++#include <linux/interrupt.h>
++#include <linux/seq_file.h>
++#include <linux/debugfs.h>
++#include <linux/etherdevice.h>
++#include <net/mac80211.h>
++
++/* compiler attributes (5.4) */
++#ifndef fallthrough
++#define fallthrough	__attribute__((__fallthrough__))
++#endif
++
++/* <linux/bitfield.h> (4.9) */
++#define __bf_shf(x)		(__builtin_ffsll(x) - 1)
++#define FIELD_PREP(_mask, _val)	(((typeof(_mask))(_val) << __bf_shf(_mask)) & (_mask))
++#define FIELD_GET(_mask, _reg)	((typeof(_mask))(((_reg) & (_mask)) >> __bf_shf(_mask)))
++
++/* tasklet_setup() (5.9) */
++#define tasklet_setup(t, cb)	tasklet_init(t, (void (*)(unsigned long))(cb), (unsigned long)(t))
++#define from_tasklet(var, t, field)	container_of(t, typeof(*var), field)
++
++/* skb_put_data() (4.13) */
++static inline void *skb_put_data(struct sk_buff *skb, const void *data, unsigned int len)
++{
++	return memcpy(skb_put(skb, len), data, len);
++}
++
++/* batched RX (5.2 / 4.19): 4.4 hands every frame to the stack by itself */
++#define ieee80211_rx_list(hw, sta, skb, list)	ieee80211_rx(hw, skb)
++#define netif_receive_skb_list(list)		((void)(list))
++
++/* ieee80211_tx_status_skb() (6.x) */
++#define ieee80211_tx_status_skb(hw, skb)	ieee80211_tx_status(hw, skb)
++
++/* firmware_request_cache() (4.18): only matters for suspend/resume, which this box has not */
++#define firmware_request_cache(dev, name)	(0)
++
++/* DEFINE_DEBUGFS_ATTRIBUTE() (4.7) */
++#include <linux/fs.h>
++#define DEFINE_DEBUGFS_ATTRIBUTE(f, get, set, fmt)	DEFINE_SIMPLE_ATTRIBUTE(f, get, set, fmt)
++
++/* DEFINE_SHOW_ATTRIBUTE() (4.16) */
++#define DEFINE_SHOW_ATTRIBUTE(__name)						\
++static int __name##_open(struct inode *inode, struct file *file)		\
++{										\
++	return single_open(file, __name##_show, inode->i_private);		\
++}										\
++static const struct file_operations __name##_fops = {				\
++	.owner = THIS_MODULE,							\
++	.open = __name##_open,							\
++	.read = seq_read,							\
++	.llseek = seq_lseek,							\
++	.release = single_release,						\
++}
++
++/*
++ * <linux/average.h>: DECLARE_EWMA(name, precision, weight_rcp) (4.11); 4.4 has (name, factor, weight) with both
++ * powers of two.  Defines the header guard, so the old one is never pulled in.
++ */
++#define _LINUX_AVERAGE_H
++#include <linux/log2.h>
++#define DECLARE_EWMA(name, _precision, _weight_rcp)			\
++	struct ewma_##name {						\
++		unsigned long internal;					\
++	};								\
++	static inline void ewma_##name##_init(struct ewma_##name *e)	\
++	{								\
++		BUILD_BUG_ON(!__builtin_constant_p(_precision));	\
++		BUILD_BUG_ON(!__builtin_constant_p(_weight_rcp));	\
++		BUILD_BUG_ON((_precision) > 30);			\
++		BUILD_BUG_ON_NOT_POWER_OF_2(_weight_rcp);		\
++		e->internal = 0;					\
++	}								\
++	static inline unsigned long					\
++	ewma_##name##_read(struct ewma_##name *e)			\
++	{								\
++		return e->internal >> (_precision);			\
++	}								\
++	static inline void ewma_##name##_add(struct ewma_##name *e,	\
++					     unsigned long val)		\
++	{								\
++		unsigned long internal = READ_ONCE(e->internal);	\
++		unsigned long weight_rcp = ilog2(_weight_rcp);		\
++		unsigned long precision = _precision;			\
++									\
++		WRITE_ONCE(e->internal, internal ?			\
++			(((internal << weight_rcp) - internal) +	\
++				(val << precision)) >> weight_rcp :	\
++			(val << precision));				\
++	}
++
++#endif
+diff -ruN a/init.c b/init.c
+--- a/init.c	2026-12-27 11:47:05.396228242 +0100
++++ b/init.c	2026-12-27 11:47:50.801835553 +0100
+@@ -612,7 +612,6 @@
+ 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+ 	wiphy->flags |= WIPHY_FLAG_SUPPORTS_TDLS;
+ 
+-	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
+ 
+ 	ret = mt76_init_sband_2g(dev);
+ 	if (ret)
+diff -ruN a/linux/bitfield.h b/linux/bitfield.h
+--- a/linux/bitfield.h	1970-01-01 01:00:00.000000000 +0100
++++ b/linux/bitfield.h	2026-12-27 11:47:50.808949267 +0100
+@@ -0,0 +1 @@
++/* <linux/bitfield.h> (4.9): FIELD_PREP() and FIELD_GET() are in compat.h */
+diff -ruN a/linux/unaligned.h b/linux/unaligned.h
+--- a/linux/unaligned.h	1970-01-01 01:00:00.000000000 +0100
++++ b/linux/unaligned.h	2026-12-27 11:47:50.808949267 +0100
+@@ -0,0 +1,2 @@
++/* <linux/unaligned.h> (6.12) */
++#include <asm/unaligned.h>
+diff -ruN a/mac.c b/mac.c
+--- a/mac.c	2026-12-27 11:47:05.396297272 +0100
++++ b/mac.c	2026-12-27 11:47:50.802039066 +0100
+@@ -385,7 +385,7 @@
+ 		msta = container_of(wcid, struct mt76_sta, wcid);
+ 		sta = container_of(msta, struct ieee80211_sta, drv_priv);
+ 
+-		min_factor = min(min_factor, sta->deflink.ht_cap.ampdu_factor);
++		min_factor = min(min_factor, sta->ht_cap.ampdu_factor);
+ 	}
+ 	rcu_read_unlock();
+ 
+@@ -409,7 +409,7 @@
+ 	case MT_PHY_TYPE_CCK:
+ 		if (idx >= 8) {
+ 			idx -= 8;
+-			status->enc_flags |= RX_ENC_FLAG_SHORTPRE;
++			status->flag |= RX_FLAG_SHORTPRE;
+ 		}
+ 
+ 		if (WARN_ON(idx >= 4))
+@@ -418,10 +418,10 @@
+ 		status->rate_idx = idx;
+ 		return;
+ 	case MT_PHY_TYPE_HT_GF:
+-		status->enc_flags |= RX_ENC_FLAG_HT_GF;
++		status->flag |= RX_FLAG_HT_GF;
+ 		fallthrough;
+ 	case MT_PHY_TYPE_HT:
+-		status->encoding = RX_ENC_HT;
++		status->flag |= RX_FLAG_HT;
+ 		status->rate_idx = idx;
+ 		break;
+ 	default:
+@@ -430,13 +430,13 @@
+ 	}
+ 
+ 	if (rate & MT_RXWI_RATE_SGI)
+-		status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
++		status->flag |= RX_FLAG_SHORT_GI;
+ 
+ 	if (rate & MT_RXWI_RATE_STBC)
+-		status->enc_flags |= 1 << RX_ENC_FLAG_STBC_SHIFT;
++		status->flag |= 1 << RX_FLAG_STBC_SHIFT;
+ 
+ 	if (rate & MT_RXWI_RATE_BW)
+-		status->bw = RATE_INFO_BW_40;
++		status->flag |= RX_FLAG_40MHZ;
+ }
+ 
+ static void
+diff -ruN a/main.c b/main.c
+--- a/main.c	2026-12-27 11:47:05.396330745 +0100
++++ b/main.c	2026-12-27 11:47:50.801391008 +0100
+@@ -28,7 +28,7 @@
+ 	return ret;
+ }
+ 
+-static void mt7601u_stop(struct ieee80211_hw *hw, bool suspend)
++static void mt7601u_stop(struct ieee80211_hw *hw)
+ {
+ 	struct mt7601u_dev *dev = hw->priv;
+ 
+@@ -78,7 +78,7 @@
+ 	dev->wcid_mask[wcid / BITS_PER_LONG] &= ~BIT(wcid % BITS_PER_LONG);
+ }
+ 
+-static int mt7601u_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
++static int mt7601u_config(struct ieee80211_hw *hw, u32 changed)
+ {
+ 	struct mt7601u_dev *dev = hw->priv;
+ 	int ret = 0;
+@@ -132,7 +132,7 @@
+ 
+ static void
+ mt7601u_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+-			 struct ieee80211_bss_conf *info, u64 changed)
++			 struct ieee80211_bss_conf *info, u32 changed)
+ {
+ 	struct mt7601u_dev *dev = hw->priv;
+ 
+@@ -334,8 +334,7 @@
+ 	return mt76_mac_wcid_set_key(dev, msta->wcid.idx, key);
+ }
+ 
+-static int mt7601u_set_rts_threshold(struct ieee80211_hw *hw, int radio_idx,
+-				     u32 value)
++static int mt7601u_set_rts_threshold(struct ieee80211_hw *hw, u32 value)
+ {
+ 	struct mt7601u_dev *dev = hw->priv;
+ 
+@@ -373,7 +372,8 @@
+ 		break;
+ 	case IEEE80211_AMPDU_TX_START:
+ 		msta->agg_ssn[tid] = ssn << 4;
+-		return IEEE80211_AMPDU_TX_START_IMMEDIATE;
++		ieee80211_start_tx_ba_cb_irqsafe(vif, sta->addr, tid);
++		break;
+ 	case IEEE80211_AMPDU_TX_STOP_CONT:
+ 		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
+ 		break;
+@@ -406,12 +406,7 @@
+ }
+ 
+ const struct ieee80211_ops mt7601u_ops = {
+-	.add_chanctx = ieee80211_emulate_add_chanctx,
+-	.remove_chanctx = ieee80211_emulate_remove_chanctx,
+-	.change_chanctx = ieee80211_emulate_change_chanctx,
+-	.switch_vif_chanctx = ieee80211_emulate_switch_vif_chanctx,
+ 	.tx = mt7601u_tx,
+-	.wake_tx_queue = ieee80211_handle_wake_tx_queue,
+ 	.start = mt7601u_start,
+ 	.stop = mt7601u_stop,
+ 	.add_interface = mt7601u_add_interface,
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile	2026-12-27 11:47:05.396347246 +0100
++++ b/Makefile	2026-12-27 11:47:50.810550277 +0100
+@@ -1,4 +1,11 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++#
++# ALiLinux SDK (CIP 4.4, built out of tree: extras/build.sh mt7601u): upstream mt7601u with a minimal 4.4 backport -
++# compat.h (helpers of newer kernels, in front of every file), two headers under linux/ and the mac80211 API changes.
++CONFIG_MT7601U ?= m
++
++ccflags-y += -std=gnu11 -include $(src)/compat.h -I$(src)
++
+ obj-$(CONFIG_MT7601U)	+= mt7601u.o
+ 
+ mt7601u-objs	= \
+diff -ruN a/mt7601u.h b/mt7601u.h
+--- a/mt7601u.h	2026-12-27 11:47:05.396397591 +0100
++++ b/mt7601u.h	2026-12-27 11:47:50.801529077 +0100
+@@ -368,7 +368,7 @@
+ void mt7601u_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,
+ 		struct sk_buff *skb);
+ int mt7601u_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+-		    unsigned int link_id, u16 queue,
++		    u16 queue,
+ 		    const struct ieee80211_tx_queue_params *params);
+ void mt7601u_tx_status(struct mt7601u_dev *dev, struct sk_buff *skb);
+ void mt7601u_tx_stat(struct work_struct *work);
+diff -ruN a/phy.c b/phy.c
+--- a/phy.c	2026-12-27 11:47:05.396415104 +0100
++++ b/phy.c	2026-12-27 11:47:50.801688818 +0100
+@@ -1100,7 +1100,7 @@
+ 	struct ieee80211_vif *vif = container_of(info, struct ieee80211_vif,
+ 						 bss_conf);
+ 
+-	if (!vif->cfg.assoc)
++	if (!vif->bss_conf.assoc)
+ 		cancel_delayed_work_sync(&dev->freq_cal.work);
+ 
+ 	/* Start/stop collecting beacon data */
+@@ -1111,10 +1111,10 @@
+ 	spin_unlock_bh(&dev->con_mon_lock);
+ 
+ 	dev->freq_cal.freq = dev->ee->rf_freq_off;
+-	dev->freq_cal.enabled = vif->cfg.assoc;
++	dev->freq_cal.enabled = vif->bss_conf.assoc;
+ 	dev->freq_cal.adjusting = false;
+ 
+-	if (vif->cfg.assoc)
++	if (vif->bss_conf.assoc)
+ 		ieee80211_queue_delayed_work(dev->hw, &dev->freq_cal.work,
+ 					     MT_FREQ_CAL_INIT_DELAY);
+ }
+diff -ruN a/tx.c b/tx.c
+--- a/tx.c	2026-12-27 11:47:05.396491187 +0100
++++ b/tx.c	2026-12-27 11:47:56.496916150 +0100
+@@ -140,7 +140,7 @@
+ 	u16 rate_ctl;
+ 	u8 nss;
+ 
+-	txwi = skb_push(skb, sizeof(struct mt76_txwi));
++	txwi = (struct mt76_txwi *)skb_push(skb, sizeof(struct mt76_txwi));
+ 	memset(txwi, 0, sizeof(*txwi));
+ 
+ 	if (!wcid->tx_rate_set)
+@@ -163,7 +163,7 @@
+ 	if ((info->flags & IEEE80211_TX_CTL_AMPDU) && sta) {
+ 		u8 ba_size = IEEE80211_MIN_AMPDU_BUF;
+ 
+-		ba_size <<= sta->deflink.ht_cap.ampdu_factor;
++		ba_size <<= sta->ht_cap.ampdu_factor;
+ 		ba_size = min_t(int, 63, ba_size);
+ 		if (info->flags & IEEE80211_TX_CTL_RATE_CTRL_PROBE)
+ 			ba_size = 0;
+@@ -172,7 +172,7 @@
+ 		txwi->flags =
+ 			cpu_to_le16(MT_TXWI_FLAGS_AMPDU |
+ 				    FIELD_PREP(MT_TXWI_FLAGS_MPDU_DENSITY,
+-					       sta->deflink.ht_cap.ampdu_density));
++					       sta->ht_cap.ampdu_density));
+ 		if (info->flags & IEEE80211_TX_CTL_RATE_CTRL_PROBE)
+ 			txwi->flags = 0;
+ 	}
+@@ -258,7 +258,7 @@
+ }
+ 
+ int mt7601u_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+-		    unsigned int link_id, u16 queue,
++		    u16 queue,
+ 		    const struct ieee80211_tx_queue_params *params)
+ {
+ 	struct mt7601u_dev *dev = hw->priv;

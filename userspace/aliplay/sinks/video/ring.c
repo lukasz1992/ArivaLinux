@@ -7,11 +7,13 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ali-ve.h"
 #include "ring.h"
 #include "state.h"
+#include "pages.h"
 
 
 extern uint8_t *es;
@@ -34,6 +36,7 @@ static struct mirror {
 	uint64_t pts;
 	uint32_t sc_end;	/* SC ring index after its start codes */
 } *mir;			/* info.au_count records, allocated by ring_attach() */
+static size_t mir_size;
 
 static uint32_t au_rd, au_next, seg;
 static int seg_fresh = 1;	/* the next AU starts the segment wherever it is */
@@ -61,7 +64,8 @@ int ring_attach(int fd)
 		return -1;
 	}
 	ring_detach();			/* (a ring of before: not mapped twice) */
-	mir = calloc(info.au_count, sizeof(*mir));
+	mir_size = info.au_count * sizeof(*mir);
+	mir = pages_alloc(mir_size);
 	if (!mir) {
 		munmap(base, map);
 		return -ENOMEM;
@@ -100,6 +104,51 @@ uint32_t ring_free(void)
 	return (rd + info.vbv_size - wr - 1) % info.vbv_size;
 }
 
+static int commit(uint32_t off, uint32_t len, uint64_t pts, uint32_t flags)
+{
+	struct ali_ve_au a = { .offset = off, .len = len, .pts = pts, .dts = pts, .flags = flags };
+
+	if (ioctl(ring_fd, ALI_VE_IOCCOMMIT, &a) < 0) {
+		perror("ALI_VE_IOCCOMMIT");
+		return -1;
+	}
+	return 0;
+}
+
+uint8_t *ring_reserve(size_t need, uint32_t *off)
+{
+	uint32_t size = info.vbv_size, guard = 256;
+
+	if (need + guard > size / 2)
+		return NULL;
+	while (!stop_req && !video_done) {
+		uint32_t wr = ctl->vbv_wr, rd = ctl->vbv_rd;
+		uint32_t room = (rd + size - wr - 1) % size;
+		uint32_t recs = (ctl->au_rd + info.au_count - ctl->au_wr - 1) % info.au_count;
+
+		if (wr + need + guard <= size) {
+			if (need <= room && recs) {
+				feed_blocked = 0;
+				*off = wr;
+				return map_base + info.vbv_off + wr;
+			}
+		} else if (size - wr + need <= room && recs >= 2) {	/* it would cross the end: a PAD first */
+			if (commit(wr, size - wr, 0, ALI_VE_AU_PAD))
+				return NULL;
+			continue;
+		}
+		feed_blocked = 1;	/* (the audio clock must not stay held for sound that cannot come: aclock.c) */
+		usleep(5000);
+	}
+	feed_blocked = 0;
+	return NULL;
+}
+
+int ring_publish(uint32_t off, size_t len, uint64_t pts)
+{
+	return commit(off, (uint32_t)len, pts, ALI_VE_AU_PTS);
+}
+
 /* take the published AUs into the window, up to the end of the segment; returns how many */
 static int extend(void)
 {
@@ -128,9 +177,20 @@ static int extend(void)
 			es_len = a.offset;
 			seg_fresh = 0;
 		}
-		if (a.flags & ALI_VE_AU_DISCONT)
-			fprintf(stderr, "ring: discontinuity at %u (dropped PES %u, CC errors %u, overflows %u)\n",
-				a.offset, ctl->dropped_pes, ctl->cc_errors, ctl->overflows);
+		if (a.flags & ALI_VE_AU_DISCONT) {
+			static time_t told;		/* one line a second: they come in dozens, and the log is short */
+			static unsigned int more;
+			struct timespec t;
+
+			clock_gettime(CLOCK_MONOTONIC, &t);
+			more++;
+			if (t.tv_sec != told) {
+				fprintf(stderr, "ring: %u discontinuities (dropped PES %u, CC errors %u, overflows %u)\n",
+					more, ctl->dropped_pes, ctl->cc_errors, ctl->overflows);
+				told = t.tv_sec;
+				more = 0;
+			}
+		}
 		*m = (struct mirror){ a.offset, a.offset + a.len, seg, a.flags, a.pts,
 				      (a.sc_first + a.sc_count) % info.sc_count };
 		es_len = a.offset + a.len;
@@ -142,7 +202,7 @@ static int extend(void)
 
 void ring_detach(void)
 {
-	free(mir);
+	pages_free(mir, mir_size);
 	mir = NULL;
 	if (map_base)
 		munmap(map_base, map_len);

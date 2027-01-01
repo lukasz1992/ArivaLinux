@@ -33,6 +33,7 @@
 
 #include "dvbdev.h"
 #include <linux/platform_data/ali-av.h>
+#include <linux/platform_data/ali-dsc.h>
 #include <linux/platform_data/ali-dvb.h>
 #include <linux/platform_data/ali-sgdma.h>
 #include <linux/platform_data/ali-video-pool.h>
@@ -139,47 +140,11 @@ struct ali_tsg {
 	struct mutex wlock;		/* writers */
 };
 
-/* DSC (descrambler), phys 0x18034000; layout from the vendor reference DSC register block */
-#define DSC_CFG		0x00		/* [19:16] stream id, [28] set at init */
-#define DSC_PID_CTL	0x04		/* [13:8] PID RAM index, [0] write */
-#define DSC_PID_A	0x08
-#define DSC_KEY_CTL	0x10		/* [14:8] key slot, [0] write, [16] even half, [17] odd half, [25:24] 0 = key RAM */
-#define DSC_KEY_ODD	0x14		/* +14, +18 */
-#define DSC_KEY_EVEN	0x1C		/* +1C, +20 */
-#define DSC_PID_C	0x34
-#define DSC_PID_B	0x38
-#define DSC_CONF	0x40
-#define DSC_SEQ		0x50
-#define DSC_AUX_CTL	0x54		/* per-entry state RAM, cleared when an entry is written */
-#define DSC_SRC		0x80
-#define DSC_DST		0x84
-#define DSC_LEN		0x88		/* TS mode: packets, must be even */
-#define DSC_DMA		0x90
-#define DMA_IE		0x3000
-#define DMA_START	BIT(16)
-#define DMA_CSA		0x60000
-#define DMA_TS		BIT(24)
-#define DSC_ST		0x94		/* bit 4 done, bits 0/5 error, W1C; bit 8 busy */
-#define DSC_CMDQ_CFG	0xD8		/* [16] command queue on (left on by the boot loader) */
-#define DSC_PIDS	64
-#define DSC_KEYS	64		/* ca descramblers = key slots */
-#define DSC_PKTS	128		/* packets per DMA */
-#define DSC_STREAM	0		/* stream id = DMX index */
-#define SYS_RESET	0x18000084	/* bit 16: DSC */
-
-struct ali_dsc {
-	void __iomem *regs, *rst;
+/* the CA device and the buffers of the descrambler; the engine itself is drivers/crypto/ali-dsc.c */
+struct ali_ca {
 	struct dvb_device *cadev;
-	struct mutex lock;		/* PID/key RAM and DMA */
-	s16 pid[DSC_PIDS];		/* -1 = free */
-	u8 key[DSC_PIDS];
-	u8 cw[DSC_KEYS][2][8];		/* even, odd: replayed after a reset */
-	DECLARE_BITMAP(cw_set, 2 * DSC_KEYS);	/* bit 2*k + parity */
-	unsigned int npids;
+	struct mutex lock;		/* src and dst */
 	u8 *src, *dst;
-	unsigned long dmas, errors;
-	unsigned int fails;		/* consecutive DMA failures */
-	bool broken;			/* too many: pass packets through scrambled */
 };
 
 /*
@@ -246,7 +211,7 @@ struct ali_dmx {
 	ktime_t pcr_time;
 	bool pcr_valid;
 	struct ali_tsg tsg;
-	struct ali_dsc *dsc;
+	struct ali_ca *dsc;
 	struct vfeed vf;		/* under lock */
 	unsigned long sync_errors, ring_overflows, fifo_overflows, resets;
 	unsigned long ts_cc_errors;		/* every PID the hardware passes on (tracing the input path) */
@@ -967,112 +932,6 @@ static irqreturn_t dmx_irq(int irq, void *arg)
 
 /* --- CSA descrambler (DSC) ---------------------------------------------------- */
 
-/* PID RAM entry n: CSA1/2, 64-bit key from key RAM slot k, TS mode */
-static void dsc_pid_write(struct ali_dsc *c, unsigned int n, int pid, unsigned int k)
-{
-	u32 a = 0, b = 0, cc = 0;
-	const u32 st = DSC_STREAM;
-
-	if (pid >= 0) {
-		a = (k & 0x1F) | (u32)pid << 5 | (st & 7) << 18 | BIT(21) |
-		    ((st >> 3) & 1) << 22 | ((k >> 5) & 1) << 23;
-		b = ((k >> 6) & 3) | BIT(12) | ((st >> 4) & 0xF) << 16 | 0xA << 20;
-		cc = k & 0x7F;
-	}
-	writel((readl(c->regs + DSC_PID_CTL) & 0xC0FF) | n << 8, c->regs + DSC_PID_CTL);
-	writel(a, c->regs + DSC_PID_A);
-	writel(b, c->regs + DSC_PID_B);
-	writel(cc, c->regs + DSC_PID_C);
-	writel(readl(c->regs + DSC_PID_CTL) | 1, c->regs + DSC_PID_CTL);
-	/* clear the entry's state */
-	writel(0, c->regs + 0x58);
-	writel(0, c->regs + 0x5C);
-	writel(0, c->regs + 0x60);
-	writel(0, c->regs + 0x64);
-	writel(0, c->regs + 0x68);
-	writel((readl(c->regs + DSC_PID_CTL) & 0x80FF) | (n & 0x7F) << 8, c->regs + DSC_AUX_CTL);
-	writel(readl(c->regs + DSC_AUX_CTL) | 1, c->regs + DSC_AUX_CTL);
-}
-
-/* key RAM slot k, even (low) or odd (high) half; words big-endian */
-static void dsc_key_write(struct ali_dsc *c, unsigned int k, bool odd, const u8 *cw)
-{
-	u32 v = readl(c->regs + DSC_KEY_CTL) & ~(3U << 24);
-	unsigned int off = odd ? DSC_KEY_ODD : DSC_KEY_EVEN;
-
-	v = odd ? (v | BIT(17)) & ~BIT(16) : (v | BIT(16)) & ~BIT(17);
-	v = (v & ~0x7F00) | (k & 0x7F) << 8;
-	writel(v, c->regs + DSC_KEY_CTL);
-	writel(cw[0] << 24 | cw[1] << 16 | cw[2] << 8 | cw[3], c->regs + off);
-	writel(cw[4] << 24 | cw[5] << 16 | cw[6] << 8 | cw[7], c->regs + off + 4);
-	writel(v | 1, c->regs + DSC_KEY_CTL);
-}
-
-static void dsc_hw_init(struct ali_dsc *c)
-{
-	unsigned long flags;
-	unsigned int n;
-
-	/* SYS_RESET is shared, so no one may interleave the RMW */
-	local_irq_save(flags);
-	writel(readl(c->rst) | BIT(16), c->rst);
-	local_irq_restore(flags);
-	ali_msleep_idle(1);
-	local_irq_save(flags);
-	writel(readl(c->rst) & ~BIT(16), c->rst);
-	local_irq_restore(flags);
-	writel(readl(c->regs + DSC_CMDQ_CFG) & ~BIT(16), c->regs + DSC_CMDQ_CFG);
-	writel(readl(c->regs + DSC_CFG) | BIT(28), c->regs + DSC_CFG);
-	writel(0x3F, c->regs + DSC_ST);
-	for (n = 0; n < DSC_PIDS; n++)
-		dsc_pid_write(c, n, c->pid[n], c->key[n]);
-	for (n = 0; n < 2 * DSC_KEYS; n++)
-		if (test_bit(n, c->cw_set))
-			dsc_key_write(c, n / 2, n & 1, c->cw[n / 2][n & 1]);
-}
-
-/*
- * Descramble n (even, <= DSC_PKTS) packets from c->src into c->dst. Packets
- * on PIDs without an entry are expected to pass unchanged.
- */
-static int dsc_run(struct ali_dsc *c, unsigned int n)
-{
-	unsigned long timeout = jiffies + HZ / 50 + 1;
-	u32 st;
-
-	dma_cache_wback((unsigned long)c->src, n * TS_PACKET);
-	dma_cache_inv((unsigned long)c->dst, n * TS_PACKET);
-	writel((readl(c->regs + DSC_CFG) & ~0x000F0000) | DSC_STREAM << 16, c->regs + DSC_CFG);
-	writel(0, c->regs + DSC_CONF);
-	writel(readl(c->regs + DSC_SEQ) & ~BIT(4), c->regs + DSC_SEQ);
-	writel(DMA_TS | DMA_CSA, c->regs + DSC_DMA);
-	writel(n, c->regs + DSC_LEN);
-	writel(virt_to_phys(c->src) & 0x1FFFFFFC, c->regs + DSC_SRC);
-	writel(virt_to_phys(c->dst) & 0x1FFFFFFC, c->regs + DSC_DST);
-	writel(DMA_TS | DMA_CSA | DMA_START, c->regs + DSC_DMA);
-	/* ~128 packets take microseconds; polling avoids guessing the IRQ line */
-	/* a 128-packet DMA takes microseconds: give up quickly rather than stall the pump */
-	while (!((st = readl(c->regs + DSC_ST)) & 0x31)) {
-		if (time_after(jiffies, timeout))
-			break;
-		cpu_relax();
-	}
-	writel(st & 0x33, c->regs + DSC_ST);
-	c->dmas++;
-	if ((st & 0x21) || !(st & 0x10)) {
-		c->errors++;
-		if (++c->fails >= 3) {
-			/* do not let a dead descrambler stall the pump: CA_RESET / CA_SET_PID retries it */
-			c->broken = true;
-			pr_err_ratelimited("ali-dmx: DSC failing (status %#x), descrambling off\n", st);
-		}
-		dsc_hw_init(c);
-		return -EIO;
-	}
-	c->fails = 0;
-	return 0;
-}
-
 static void null_packet(u8 *p)
 {
 	memset(p, 0xFF, TS_PACKET);
@@ -1085,22 +944,24 @@ static void null_packet(u8 *p)
 /* hand packets to dvb_demux, through DSC when any PID is being descrambled */
 static void deliver(struct ali_dmx *d, const u8 *pkt, unsigned int n)
 {
-	struct ali_dsc *c = d->dsc;
+	struct ali_ca *c = d->dsc;
 
-	if (!c || !READ_ONCE(c->npids) || READ_ONCE(c->broken)) {
+	if (!c || !ali_dsc_csa_active()) {
 		dvb_dmx_swfilter_packets(&d->demux, pkt, n);
 		vfeed_packets(d, pkt, d->ring_phys + (pkt - (const u8 *)d->ring), n);
 		return;
 	}
 	mutex_lock(&c->lock);
 	while (n) {
-		unsigned int k = min(n, (unsigned int)DSC_PKTS), len = k;
+		unsigned int k = min(n, (unsigned int)ALI_DSC_PKTS), len = k;
 
 		memcpy(c->src, pkt, k * TS_PACKET);
 		if (len & 1)
 			null_packet(c->src + len++ * TS_PACKET);
-		if (dsc_run(c, len))
+		if (ali_dsc_csa_run(c->src, c->dst, len)) {
 			memcpy(c->dst, c->src, k * TS_PACKET);	/* still scrambled */
+			dma_cache_wback((unsigned long)c->dst, k * TS_PACKET);	/* SGDMA reads memory */
+		}
 		dvb_dmx_swfilter_packets(&d->demux, c->dst, k);
 		vfeed_packets(d, c->dst, virt_to_phys(c->dst), k);
 		pkt += k * TS_PACKET;
@@ -1109,96 +970,44 @@ static void deliver(struct ali_dmx *d, const u8 *pkt, unsigned int n)
 	mutex_unlock(&c->lock);
 }
 
-static int dsc_find_pid(struct ali_dsc *c, int pid)
-{
-	unsigned int n;
-
-	for (n = 0; n < DSC_PIDS; n++)
-		if (c->pid[n] == pid)
-			return n;
-	return -1;
-}
-
 static int dsc_ioctl(struct file *file, unsigned int cmd, void *arg)
 {
-	struct dvb_device *dvbdev = file->private_data;
-	struct ali_dsc *c = dvbdev->priv;
-	int n, ret = 0;
-
-	mutex_lock(&c->lock);
-	if (cmd == CA_RESET || cmd == CA_SET_PID) {
-		c->broken = false;
-		c->fails = 0;
-	}
+	if (cmd == CA_SET_PID)
+		ali_dsc_csa_retry();
 	switch (cmd) {
 	case CA_RESET:
-		for (n = 0; n < DSC_PIDS; n++)
-			c->pid[n] = -1;
-		c->npids = 0;
-		bitmap_zero(c->cw_set, 2 * DSC_KEYS);
-		dsc_hw_init(c);
-		break;
+		ali_dsc_csa_reset();
+		return 0;
 	case CA_GET_CAP: {
 		struct ca_caps *cap = arg;
 
 		memset(cap, 0, sizeof(*cap));
-		cap->descr_num = DSC_KEYS;
+		cap->descr_num = ALI_DSC_KEYS;
 		cap->descr_type = CA_ECD;
-		break;
+		return 0;
 	}
 	case CA_GET_DESCR_INFO: {
 		struct ca_descr_info *info = arg;
 
-		info->num = DSC_KEYS;
+		info->num = ALI_DSC_KEYS;
 		info->type = CA_ECD;
-		break;
+		return 0;
 	}
 	case CA_SET_DESCR: {
 		struct ca_descr *cd = arg;
 
-		if (cd->index >= DSC_KEYS || cd->parity > 1) {
-			ret = -EINVAL;
-			break;
-		}
-		memcpy(c->cw[cd->index][cd->parity], cd->cw, 8);
-		set_bit(2 * cd->index + cd->parity, c->cw_set);
-		dsc_key_write(c, cd->index, cd->parity, cd->cw);
-		break;
+		return ali_dsc_csa_set_key(cd->index, cd->parity, cd->cw);
 	}
 	case CA_SET_PID: {
 		struct ca_pid *cp = arg;
 
-		if (cp->pid > 0x1FFF || cp->index >= DSC_KEYS) {
-			ret = -EINVAL;
-			break;
-		}
-		n = dsc_find_pid(c, cp->pid);
-		if (cp->index < 0) {		/* remove */
-			if (n >= 0) {
-				c->pid[n] = -1;
-				dsc_pid_write(c, n, -1, 0);
-				c->npids--;
-			}
-			break;
-		}
-		if (n < 0)
-			n = dsc_find_pid(c, -1);
-		if (n < 0) {
-			ret = -ENOSPC;
-			break;
-		}
-		if (c->pid[n] < 0)
-			c->npids++;
-		c->pid[n] = cp->pid;
-		c->key[n] = cp->index;
-		dsc_pid_write(c, n, cp->pid, cp->index);
-		break;
+		if (cp->pid > 0x1FFF)
+			return -EINVAL;
+		return ali_dsc_csa_set_pid(cp->pid, cp->index);
 	}
 	default:
-		ret = -EOPNOTSUPP;
+		return -EOPNOTSUPP;
 	}
-	mutex_unlock(&c->lock);
-	return ret;
 }
 
 static long dsc_fops_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -1223,28 +1032,20 @@ static const struct dvb_device dsc_template = {
 
 static int dsc_probe(struct platform_device *pdev, struct ali_dmx *d)
 {
-	struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dsc");
-	struct ali_dsc *c;
-	unsigned int n;
+	struct ali_ca *c;
 
-	if (!res)
+	if (!ali_dsc_present())
 		return 0;
 	c = devm_kzalloc(&pdev->dev, sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return -ENOMEM;
-	c->regs = devm_ioremap_resource(&pdev->dev, res);
-	if (IS_ERR(c->regs))
-		return PTR_ERR(c->regs);
-	c->rst = devm_ioremap(&pdev->dev, SYS_RESET, 4);
 	/* whole pages: cache-line aligned whatever the devres header size */
-	c->src = (u8 *)devm_get_free_pages(&pdev->dev, GFP_KERNEL, get_order(DSC_PKTS * TS_PACKET));
-	c->dst = (u8 *)devm_get_free_pages(&pdev->dev, GFP_KERNEL, get_order(DSC_PKTS * TS_PACKET));
-	if (!c->rst || !c->src || !c->dst)
+	c->src = (u8 *)devm_get_free_pages(&pdev->dev, GFP_KERNEL, get_order(ALI_DSC_PKTS * TS_PACKET));
+	c->dst = (u8 *)devm_get_free_pages(&pdev->dev, GFP_KERNEL, get_order(ALI_DSC_PKTS * TS_PACKET));
+	if (!c->src || !c->dst)
 		return -ENOMEM;
 	mutex_init(&c->lock);
-	for (n = 0; n < DSC_PIDS; n++)
-		c->pid[n] = -1;
-	dsc_hw_init(c);
+	ali_dsc_csa_reset();
 	d->dsc = c;
 	return dvb_register_device(d->adapter, &c->cadev, &dsc_template, c, DVB_DEVICE_CA);
 }
@@ -1257,11 +1058,6 @@ static void dsc_remove(struct ali_dmx *d)
 
 /* --- TS pump --------------------------------------------------------------- */
 
-/*
- * Pass n packets on, skipping any without the 0x47 sync byte. Returns false
- * when the whole batch is out of sync: the caller resets DMX0, as the
- * firmware's DMX task does on a bad sync byte.
- */
 /* continuity of every PID as the pump sees it: tells input losses (TSG, TSI, DMX DMA) from the consumers' own */
 static void ts_cc_check(struct ali_dmx *d, const u8 *p, unsigned int idx)
 {
@@ -1280,6 +1076,11 @@ static void ts_cc_check(struct ali_dmx *d, const u8 *p, unsigned int idx)
 	d->ts_cc[pid] = 0x10 | cc;
 }
 
+/*
+ * Pass n packets on, skipping any without the 0x47 sync byte. Returns false
+ * when the whole batch is out of sync: the caller resets DMX0, as the
+ * firmware's DMX task does on a bad sync byte.
+ */
 static bool feed_packets(struct ali_dmx *d, const u8 *pkt, unsigned int n)
 {
 	unsigned int i, start = 0, bad = 0;
@@ -1534,6 +1335,7 @@ static int ali_dmx_write(struct dmx_demux *demux, const char __user *buf, size_t
 				t->stall_lost += t->head - t->tail;
 				tsg_stop(t);
 				tsg_init(t);
+				t->fill = 0;	/* ... with the start of a chunk not sent yet */
 				done = 0;	/* what was queued is gone: the writer must know */
 				ret = -EIO;
 			}
@@ -1645,8 +1447,11 @@ static int tsg_probe(struct platform_device *pdev, struct ali_dmx *d)
 /* --- probe ------------------------------------------------------------------ */
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
+	unsigned long dsc_dmas, dsc_errors;
+	unsigned int dsc_pids;
 	struct ali_dmx *d = dev_get_drvdata(dev);
 
+	ali_dsc_csa_stats(&dsc_pids, &dsc_dmas, &dsc_errors);
 	return scnprintf(buf, PAGE_SIZE,
 			 "sync_errors=%lu ring_overflows=%lu fifo_overflows=%lu resets=%lu bypass=%d pcr_pid=%d csa_pids=%u csa_dmas=%lu csa_errors=%lu"
 			 " video_pid=%d video_aus=%lu video_pads=%lu video_moves=%lu video_drops=%lu video_sc_lost=%lu video_dma_errors=%lu"
@@ -1655,13 +1460,34 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 			 d->sync_errors, d->ring_overflows, d->fifo_overflows, d->resets,
 			 !!(readb(d->regs + DMX_CTRL) & CTRL_BYPASS),
 			 d->pcr_flt >= 0 ? d->pcr_pid : -1,
-			 d->dsc ? d->dsc->npids : 0, d->dsc ? d->dsc->dmas : 0,
-			 d->dsc ? d->dsc->errors : 0,
+			 dsc_pids, dsc_dmas,
+			 dsc_errors,
 			 d->vf.feed ? d->vf.pid : -1, d->vf.aus, d->vf.pads, d->vf.moves, d->vf.drops, d->vf.sc_lost,
 			 d->vf.dma_errors, d->tsg.starts, d->tsg.tail, d->tsg.nulls, d->tsg.st_sync,
 			 d->tsg.st_or, d->tsg.stall_lost, d->ts_cc_errors);
 }
 static DEVICE_ATTR_RO(stats);
+
+/* the PIDs somebody asks for now (tools/satfeed asks its server for these) */
+static ssize_t pids_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ali_dmx *d = dev_get_drvdata(dev);
+	ssize_t n = 0;
+	int i;
+
+	mutex_lock(&d->lock);
+	for (i = 0; i < NFILTERS; i++)
+		if (d->flt[i].users)
+			n += scnprintf(buf + n, PAGE_SIZE - n, "%u ", d->flt[i].pid);
+	if (d->vf.feed)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%u ", d->vf.pid);
+	if (d->pcr_flt >= 0)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%u ", d->pcr_pid);
+	mutex_unlock(&d->lock);
+	n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
+	return n;
+}
+static DEVICE_ATTR_RO(pids);
 
 /* interrupt sources and TS input off */
 static void dmx_quiesce(struct ali_dmx *d)
@@ -1774,6 +1600,8 @@ static int dmx_probe(struct platform_device *pdev, struct dvb_adapter *adap)
 	}
 	if (device_create_file(&pdev->dev, &dev_attr_stats))
 		dev_warn(&pdev->dev, "no sysfs stats attribute\n");
+	if (device_create_file(&pdev->dev, &dev_attr_pids))
+		dev_warn(&pdev->dev, "no sysfs pids attribute\n");
 	ret = dsc_probe(pdev, d);
 	if (ret) {
 		dev_warn(&pdev->dev, "CSA descrambler unavailable (%d)\n", ret);
@@ -1812,6 +1640,7 @@ static int ali_dmx_remove(struct platform_device *pdev)
 	struct ali_dmx *d = platform_get_drvdata(pdev);
 
 	device_remove_file(&pdev->dev, &dev_attr_stats);
+	device_remove_file(&pdev->dev, &dev_attr_pids);
 	/* no interrupt may wake the thread once kthread_stop has released it */
 	dmx_quiesce(d);
 	if (d->irq > 0)

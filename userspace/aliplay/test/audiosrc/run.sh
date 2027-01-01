@@ -1,14 +1,13 @@
 #!/bin/bash
 # run.sh [WORKDIR]: host test of sources/mp3_src.c and sources/wav.c (remux to TS, seeking, robustness), with the
-# files made by ffmpeg in WORKDIR (default /mnt/temp/alisdk/audiosrc).  SAN=1: build with address + undefined sanitizers.
+# files made by ffmpeg in WORKDIR (default /var/tmp/alisdk/audiosrc).  SAN=1: build with address + undefined sanitizers.
 # MIPS=1 (default): also cross-compile both files for MIPS and print the sizes.  Exit 0 when every check passed.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ALI=$(cd "$HERE/../.." && pwd)			# userspace/aliplay
-W=${1:-/mnt/temp/alisdk/audiosrc}
-P=/mnt/bookworm/opt/media/usr
-L=$P/lib/x86_64-linux-gnu
-export LD_LIBRARY_PATH=$L:$L/pulseaudio
+W=${1:-/var/tmp/alisdk/audiosrc}
+P=${FFMPEG_PREFIX:-/usr}			# the directory with bin/ffmpeg and bin/ffprobe
+[ "$P" = /usr ] || { L=$P/lib/x86_64-linux-gnu; export LD_LIBRARY_PATH=$L:$L/pulseaudio; }
 FF=$P/bin/ffmpeg
 FP=$P/bin/ffprobe
 mkdir -p "$W" && cd "$W" || exit 1
@@ -268,11 +267,11 @@ if [ $rob_fail = 0 ]; then ok "robustness ($rob_n inputs)" "no crash, no hang, n
 # ---------------------------------------------------------------- MIPS build (the SDK compiler, -Os)
 if [ "${MIPS:-1}" = 1 ]; then
   M=$W/mips; mkdir -p "$M"
-  MC=/mnt/ALiLinux_SDK/out/ferguson-ariva54/bin
+  SDK=$(cd "$ALI/../.." && pwd); MC=$SDK/out/ferguson-ariva54/bin
   PATH=$MC:$PATH mipsel-sdk-cc -Os -Wall -Wextra -c -I"$ALI/sources" "$ALI/sources/mp3_src.c" -o "$M/mp3_src.o" && \
   PATH=$MC:$PATH mipsel-sdk-cc -Os -Wall -Wextra -c -I"$ALI/sources" "$ALI/sources/wav.c" -o "$M/wav.o" && \
   PATH=$MC:$PATH mipsel-sdk-cc -Os -Wall -Wextra -c -I"$ALI/sources" "$ALI/sources/tsmux.c" -o "$M/tsmux.o" && \
-  ok "mips build (mipsel-sdk-cc -Os -Wall -Wextra)" "$(/mnt/ALiLinux_SDK/out/toolchain/bin/mipsel-linux-musl-size "$M/mp3_src.o" "$M/wav.o" "$M/tsmux.o" | tr -s ' ' | tr '\n' ' ')" \
+  ok "mips build (mipsel-sdk-cc -Os -Wall -Wextra)" "$("${MUSL_TC:-$SDK/out/toolchain}/bin/mipsel-linux-musl-size" "$M/mp3_src.o" "$M/wav.o" "$M/tsmux.o" | tr -s ' ' | tr '\n' ' ')" \
   || bad "mips build" "compile failed"
 fi
 

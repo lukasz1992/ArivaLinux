@@ -42,14 +42,13 @@ static struct resource ali_dmx_resources[] = {
 		.end	= 0x1802603F,
 		.flags	= IORESOURCE_MEM,
 	},
-	{
-		.name	= "dsc",		/* CSA descrambler (memory-to-memory DMA) */
-		.start	= 0x18034000,
-		.end	= 0x180340FF,
-		.flags	= IORESOURCE_MEM,
-	},
 	DEFINE_RES_IRQ_NAMED(ALI_INTC_IRQ_BASE + 7, "dmx0"),	/* INTC bit 7: PCR, ring/FIFO overflow */
 	DEFINE_RES_IRQ_NAMED(ALI_INTC_IRQ_BASE + 6, "tsg"),	/* INTC bit 6 */
+};
+
+/* DSC: CSA descrambler, AES and SHA behind one DMA */
+static struct resource ali_dsc_resources[] = {
+	DEFINE_RES_MEM(0x18034000, 0x400),
 };
 
 /* SGDMA1: memory-to-memory DMA, start-code detection (polled; IRQ would be INTC bit 12) */
@@ -73,6 +72,7 @@ static void __init ali_dvb_add(const char *name, const struct resource *res, uns
 
 void __init ali_dvb_devices_init(void)
 {
+	ali_add("ali-dsc", -1, ali_dsc_resources, ARRAY_SIZE(ali_dsc_resources));
 	/* the DMX hangs on the demodulator's DVB adapter: without a demodulator neither is registered */
 	if (ali_board.dvb && ali_board.dvb->demod == ALI_DEMOD_S3505) {
 		ali_dvb_add("ali-s3505", ali_nim_resources, ARRAY_SIZE(ali_nim_resources));

@@ -1,0 +1,15 @@
+mt7601u: do not promise the compiler a 4 byte aligned TXWI (ALi C3503D: misaligned stores damage memory).
+
+--- a/mac.h
++++ b/mac.h
+@@ -121,7 +121,9 @@
+ 	u8 aid;
+ 	u8 txstream;
+ 	__le16 ctl;
+-} __packed __aligned(4);
++/* not __aligned(4): the TXWI sits in front of a frame that can be 2 off, and the ALi C3503D damages memory on a
++ * misaligned store, so the compiler must not assume more than it has */
++} __packed;
+ 
+ #define MT_TXWI_FLAGS_FRAG		BIT(0)
+ #define MT_TXWI_FLAGS_MMPS		BIT(1)

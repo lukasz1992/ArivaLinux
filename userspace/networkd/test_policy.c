@@ -73,12 +73,12 @@ static void test_policy(void)
 	ext_link_up();
 	check("policy: link up resets the fallback and the counter", bss_akm(0, a, &trans) == WPA_AKM_SAE &&
 	      !st.ext_fails[0]);
-	check("policy: an SAE link up marks the network", (st.ext_ok & 1) != 0);
+	check("policy: an SAE link up marks the network", st.c.ap[0].strong != 0);
 	fail_n(EXT_COUNT, 10);
 	fail_n(EXT_LOCAL, 1);
 	check("policy: after SAE worked: no fallback whatever fails", bss_akm(0, a, &trans) == WPA_AKM_SAE);
 	check("policy: after SAE worked: a WPA2-PSK-only BSS is refused", bss_akm(0, a, &psk) == -1);
-	st.ext_ok = 0;
+	st.c.ap[0].strong = 0;
 	memset(st.ext_fails, 0, sizeof(st.ext_fails));
 	fail_n(EXT_LOCAL, 1);
 	check("policy: a local failure (no SAE in the driver) falls back at once", bss_akm(0, a, &trans) == WPA_AKM_PSK);
@@ -98,9 +98,9 @@ static void test_policy(void)
 	st.wpa.akm = 0;
 	check("roam: open link -> open or OWE BSS", roam_ok(&open) && roam_ok(&owe));
 	check("policy: open network prefers OWE over a stronger open BSS", better(1, o, &owe, &open));
-	st.ext_ok = 2;
+	st.c.ap[1].strong = 1;
 	check("policy: after OWE worked: plain open BSS refused", bss_akm(1, o, &open) == -1 && bss_akm(1, o, &owe) == WPA_AKM_OWE);
-	st.ext_ok = 0;
+	st.c.ap[1].strong = 0;
 
 	/* scan labels */
 	check("label: wpa3-transition", !strcmp(bss_sec(&trans), "wpa3-transition"));
@@ -108,6 +108,62 @@ static void test_policy(void)
 	check("label: wpa2-psk", !strcmp(bss_sec(&psk), "wpa2-psk"));
 	check("label: owe", !strcmp(bss_sec(&owe), "owe"));
 	check("label: open", !strcmp(bss_sec(&open), "open"));
+}
+
+/* what "join" takes is never in the file; "wpa3N" is; numbers after "forget" */
+static void test_saved(void)
+{
+	char pass[] = "join me later secret-pass", again[] = "other secret-pass", full[] = "third secret-pass";
+	static char path[] = "/tmp/networkd-policy-XXXXXX";
+	struct ctl_client k = { .fd = -1 };
+	struct cfg c;
+	int fd = mkstemp(path), i;
+
+	close(fd);
+	conf_path = path;
+	memset(&st, 0, sizeof(st));
+	st.c.dhcp = 1;
+	st.ifn = "wlan0";
+	st.wifi = 1;
+	st.held = 1;
+	for (i = 0; i < MAX_AP - 1; i++) {
+		snprintf(st.c.ap[i].ssid, sizeof(st.c.ap[i].ssid), "net%d", i + 1);
+		strcpy(st.c.ap[i].key, "password");
+		st.c.ap[i].enc = ENC_WPA2_AES;
+	}
+	st.c.n_ap = MAX_AP - 1;
+	st.cur = 1;
+	st.ext = 1;
+	ext_link_up();
+	check("saved: wpa3N is written when SAE has worked", !conf_load(&c) && c.ap[1].strong && !c.ap[0].strong);
+	cmd_join(&k, pass);
+	conf_save(&st.c);
+	check("join: used, not saved", st.c.n_ap == MAX_AP && !strcmp(st.c.ap[MAX_AP - 1].ssid, "join me later") &&
+	      !conf_load(&c) && c.n_ap == MAX_AP - 1);
+	cmd_join(&k, again);
+	check("join: a second one takes the first one's place", st.c.n_ap == MAX_AP &&
+	      !strcmp(st.c.ap[MAX_AP - 1].ssid, "other") && !st.c.kept.ssid[0]);
+	st.cur = 1;
+	cmd_forget(&k, "1");
+	check("forget: the marks and the network in use move up", st.cur == 0 && st.c.ap[0].strong && !strcmp(st.c.ap[0].ssid, "net2") &&
+	      st.c.joined == MAX_AP - 1 && !conf_load(&c) && c.n_ap == MAX_AP - 2 && c.ap[0].strong);
+	cmd_forget(&k, "other");
+	check("forget: the joined one", !st.c.joined && st.c.n_ap == MAX_AP - 2);
+	for (i = st.c.n_ap; i < MAX_AP; i++) {
+		st.c.ap[i] = st.c.ap[1];
+		snprintf(st.c.ap[i].ssid, sizeof(st.c.ap[i].ssid), "more%d", i + 1);
+	}
+	st.c.n_ap = MAX_AP;
+	cmd_join(&k, full);
+	conf_save(&st.c);
+	snprintf(full, sizeof(full), "more%d", MAX_AP);
+	check("join: with a full list the last saved one stays in the file", !strcmp(st.c.ap[MAX_AP - 1].ssid, "third") &&
+	      !conf_load(&c) && c.n_ap == MAX_AP && !strcmp(c.ap[MAX_AP - 1].ssid, full));
+	cmd_forget(&k, "third");
+	check("forget: and has its place again", st.c.n_ap == MAX_AP && !strcmp(st.c.ap[MAX_AP - 1].ssid, full) &&
+	      !conf_load(&c) && c.n_ap == MAX_AP);
+	unlink(path);
+	memset(&st, 0, sizeof(st));
 }
 
 /* a CONNECT event whose Association Response IEs are 300+ bytes with the OWE DH element at the end */
@@ -253,6 +309,7 @@ static void test_settings(void)
 int main(void)
 {
 	test_policy();
+	test_saved();
 	test_settings();
 	test_connect_event();
 	printf("%d of %d checks failed\n", fails, tests);

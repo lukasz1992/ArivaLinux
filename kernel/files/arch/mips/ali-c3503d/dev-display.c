@@ -15,6 +15,8 @@
 #include <linux/mutex.h>
 #include <linux/platform_data/ali-display.h>
 #include <linux/platform_device.h>
+#include <linux/sched.h>
+#include <linux/wait.h>
 
 #include <asm/addrspace.h>
 
@@ -24,6 +26,26 @@ static BLOCKING_NOTIFIER_HEAD(ali_display_chain);
 static DEFINE_MUTEX(ali_display_lock);
 /* what the display engine shows before ali-hdmi programs a mode (the vendor base set-up: PAL) */
 static struct ali_display_output ali_display_out = { 720, 576, true };
+
+static DECLARE_WAIT_QUEUE_HEAD(ali_vsync_wait);
+static unsigned int ali_vsyncs;
+
+void ali_display_vsync(void)
+{
+	WRITE_ONCE(ali_vsyncs, ali_vsyncs + 1);
+	wake_up_interruptible(&ali_vsync_wait);
+}
+EXPORT_SYMBOL_GPL(ali_display_vsync);
+
+int ali_display_wait_vsync(unsigned int timeout_ms)
+{
+	unsigned int seen = READ_ONCE(ali_vsyncs);
+	long ret = wait_event_interruptible_timeout(ali_vsync_wait, READ_ONCE(ali_vsyncs) != seen,
+						    msecs_to_jiffies(timeout_ms));
+
+	return ret < 0 ? ret : ret ? 0 : -ETIMEDOUT;
+}
+EXPORT_SYMBOL_GPL(ali_display_wait_vsync);
 
 void ali_display_get_output(struct ali_display_output *out)
 {

@@ -6,7 +6,7 @@
 #include <stddef.h>
 
 /*
- * Formats: %s %c %d %i %u %x %%, with optional '-' (left-aligned) and '0' flags, a width and 'l' (long = int).
+ * Formats: those of aliplay/daemon/pfmt.c.
  * fmt_vsn/fmt_sn: like vsnprintf/snprintf (always terminated; returns the length written).
  */
 int fmt_vsn(char *dst, size_t n, const char *fmt, va_list ap);
@@ -29,4 +29,6 @@ int out_flush(struct out *o);		/* 0, or -1 when a write failed */
 /* "123", "0x1F0000", "0755" (as strtol(s, NULL, 0)); -1 on anything else */
 long parse_num(const char *s);
 
+/* "..." of an SSID (or any bytes) for a reply: d needs 4 * strlen(s) + 3 */
+void ctl_quote(char *d, const char *s);
 #endif

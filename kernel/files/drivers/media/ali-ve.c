@@ -113,7 +113,7 @@ struct ve_dev {
 	unsigned int done_gen;			/* bumped by a flush */
 	struct mutex rlock;			/* one read() at a time */
 	wait_queue_head_t done_wait;
-	unsigned int maf_set, maf_prev, maf_old;	/* VALUE ping-pong set, flag-map indices of earlier frames */
+	unsigned int maf_prev, maf_old;		/* flag-map indices of earlier frames */
 	unsigned int maf_cur;			/* H.264: the flag-map index (slot) of the picture being decoded */
 
 	/* decoder rings: the indices here are authoritative, the control page mirrors them (under ring_lock) */
@@ -276,7 +276,7 @@ static int ve_alloc(struct ve_dev *v, struct ali_ve_alloc *a)
 	memset(ali_pool_virt(ALI_MAF_OFF), 0xFF, ALI_NFRAMES * ALI_MAF_FLAG_SIZE);
 	memset(ali_pool_virt(MAF_VAL(0, 0)), 0, 4 * ALI_MAF_PLANE_SIZE);
 	dma_cache_wback_inv((unsigned long)ali_pool_virt(ALI_MAF_OFF), ALI_MAF_SIZE);
-	v->maf_set = v->maf_prev = v->maf_old = v->maf_cur = 0;
+	v->maf_prev = v->maf_old = v->maf_cur = 0;
 	if (a->frames) {
 		struct ali_ve_frames q = {
 			.codec = ALI_VE_CODEC_MPEG2, .width = a->width, .height = a->height, .frames = a->frames,
@@ -369,10 +369,10 @@ static int ve_mpeg2_run(struct ve_dev *v, const struct ve_pic *p)
 				return -EINVAL;		/* outside the VE_WINDOW the engine would wrap into other memory */
 			ve_write(v, VE_FRAME_TAB(i), (u32)((c >> 9) & 0xFFFF) << 16 | (u32)((y >> 9) & 0xFFFF));
 		}
-		/* [A54] frame picture: pairs 0 and 2 = VALUE set i, pair 1 = the other set (field pictures alternate
+		/* [A54] frame picture: pairs 0 and 2 = VALUE set 0, pair 1 = the other set (field pictures alternate
 		 * the sets per field: to do with the field-picture flag in the decode request) */
 		for (i = 0; i < VE_MAF_SLOTS; i++) {
-			unsigned int set = i == 1 ? 1 - v->maf_set : v->maf_set;
+			unsigned int set = i == 1;
 
 			ve_write(v, VE_MAF_LUMA(i), (u32)ali_pool_phys(MAF_VAL(set, 0)));
 			ve_write(v, VE_MAF_CHROMA(i), (u32)ali_pool_phys(MAF_VAL(set, 1)));
@@ -589,7 +589,9 @@ static int ve_avc_check(const struct ve_dev *ve, const struct ali_ve_avc_write *
 static void ve_avc_prepare(struct ve_dev *v)
 {
 	ali_sys_modify(SYS_RESET, 8, 0, 0x02);
-	ali_usleep_range_idle(50, 100);		/* firmware: delay of 50 us */
+	/* firmware: delay of 50 us.  Busy: without high resolution timers a sleep lasts until the next tick (up to
+	 * 4 ms), before every picture, and 1080p50 has 20 ms for one */
+	udelay(50);
 	ali_sys_modify(SYS_RESET, 8, 0x02, 0);
 	ali_sys_modify(SYS_ENABLE, 8, 0, 0x02);
 	writel(AVC_CONSOLE_MODE, v->console);
@@ -1141,6 +1143,20 @@ static long ve_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (_IOC_TYPE(cmd) != ALI_VE_IOC_MAGIC)
 		return -ENOTTY;
+	/* not under v->lock, which a picture being decoded holds: the producer must not wait for it */
+	if (cmd == ALI_VE_IOCCOMMIT) {
+		struct ali_ve_au au;
+
+		if (READ_ONCE(v->owner) != file)
+			return -EBUSY;
+		if (copy_from_user(&au, (void __user *)arg, sizeof(au)))
+			return -EFAULT;
+		if (!v->vbv || au.offset >= VE_RING_VBV || au.len > VE_RING_VBV - au.offset)
+			return -EINVAL;
+		if (!(au.flags & ALI_VE_AU_PAD))
+			dma_cache_wback_inv((unsigned long)ve_ring_vbv() + au.offset, au.len);
+		return ali_ve_ring_commit(0, &au, NULL, 0, (au.offset + au.len) % VE_RING_VBV);
+	}
 	mutex_lock(&v->lock);
 	/* one decoding client: the first file that changes the decoder's state owns it until it closes */
 	if (ve_cmd_claims(cmd) || cmd == ALI_VE_IOCFREE || cmd == ALI_VE_IOCFLUSH || cmd == ALI_VE_IOCRELEASE) {

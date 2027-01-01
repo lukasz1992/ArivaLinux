@@ -2,7 +2,7 @@
  * ALi C3503D GMA (OSD) layers as framebuffers (Ferguson Ariva 54): fb0 = layer 0 ("F", 0xB8006300),
  * fb1 = layer 1 ("S", 0xB8006380; same register layout, 0x80 further on).
  *
- * Each layer shows an ALI_OSD_WIDTH x ALI_OSD_HEIGHT bitmap (1280x720 ARGB8888 by default, 1920x1080 ARGB1555
+ * Each layer shows an ALI_OSD_WIDTH x ALI_OSD_HEIGHT bitmap (1280x720 ARGB8888 by default, 1920x1080 CLUT8
  * with CONFIG_ALI_OSD_1080) through a window of the display output; the display engine scales it (a 1280x720 OSD:
  * 1:1 at 720p, x1.5 at 1080i/1080p; a 1920x1080 OSD: 1:1 at 1080i/1080p, x0.667 at 720p).  The window follows the
  * output size that drivers/video/fbdev/ali-hdmi.c sets (notifier), unless a fixed one was written to the "window"
@@ -32,8 +32,12 @@
  *   alpha        0..255 global alpha (255 = opaque)
  *   window       "x y w h" in output pixels, or "auto" (the whole output, follows the output mode); one write
  *                changes the whole window at the next frame
- * ARGB8888 is limited to 1280 pixels per line by the vendor driver (default for the 1280x720 OSD); a 1920x1080
- * OSD is ARGB1555.
+ * ARGB8888 is limited to 1280 pixels per line by the vendor driver (default for the 1280x720 OSD).
+ *
+ * 8 bpp (CLUT8, default for 1920x1080): the palette is 256 ARGB8888 words in the framebuffer region behind the
+ * pages (FBIOPUTCMAP, "transp" is the alpha, 0xFFFF opaque; all entries are transparent after boot).  Two pages fit:
+ * yres_virtual is twice the height and FBIOPAN_DISPLAY flips between them at the next frame; FBIO_WAITFORVSYNC waits
+ * for it.  ALI_GE_IOCRUN (uapi/linux/ali-ge.h) fills and copies with the 2D engine.
  */
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -43,6 +47,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_data/ali-display.h>
+#include <linux/platform_data/ali-ge.h>
 #include <linux/platform_data/ali-video-pool.h>
 #include <linux/platform_device.h>
 #include <asm/addrspace.h>
@@ -59,24 +64,33 @@
 #define GMA_CTRL_ON	0x00040001
 #define GMA_CTRL_OFF	0x00040000
 
+#define GMA_PF_MASK	0xF0
+#define GMA_PF_ARGB8888	0x10
+#define GMA_PF_CLUT8	0xC0
+#define GMA_CLUT_UPDATE	0x400		/* load the palette with the head */
+#define GMA_PAL_SIZE	(256 * 4)
+
 #define VPOST_BASE	0x18006100UL
 #define VPOST_LINEBUF	0x2B8		/* 0xB80063B8 */
 
 #define HEAD_SIZE	0x280
 #define HEAD_COPY	0x400		/* second head, same page */
 
-/* ARGB8888 where the vendor driver allows it (up to 1280 pixels per line), else ARGB1555 */
-static unsigned int bpp = ALI_OSD_WIDTH <= 1280 ? 32 : 16;
+/* ARGB8888 where the vendor driver allows it (up to 1280 pixels per line), else CLUT8 */
+static unsigned int bpp = ALI_OSD_WIDTH <= 1280 ? 32 : 8;
 module_param(bpp, uint, 0444);
-MODULE_PARM_DESC(bpp, "bits per pixel: 16 (ARGB1555) or 32 (ARGB8888; default for a 1280-wide OSD)");
+MODULE_PARM_DESC(bpp, "bits per pixel: 8 (CLUT8; default for a 1920-wide OSD), 16 (ARGB1555) or 32 (ARGB8888)");
 
 struct ali_gma {
 	struct fb_info *info;
-	void __iomem *regs, *vpost;
+	void __iomem *regs;
 	void *bitmap, *head;		/* uncached views */
 	phys_addr_t bitmap_phys, head_phys;
 	unsigned int cur;		/* head copy in use (0/1) */
 	u32 pseudo_palette[16];
+	u32 *pal;			/* 8 bpp: the palette, uncached */
+	phys_addr_t pal_phys;
+	unsigned int pages, yoffset;	/* bitmaps in the region, first line shown */
 	int layer;
 	unsigned int alpha;		/* 0..255, 255 = opaque */
 	bool enabled;			/* layer on (= unblanked) */
@@ -95,6 +109,14 @@ static unsigned int gma_pitch(void)
 static int ali_gma_setcolreg(unsigned int regno, unsigned int red, unsigned int green,
 			     unsigned int blue, unsigned int transp, struct fb_info *info)
 {
+	struct ali_gma *g = info->par;
+
+	if (bpp == 8) {
+		if (regno >= 256)
+			return 1;
+		g->pal[regno] = (transp >> 8) << 24 | (red >> 8) << 16 | (green >> 8) << 8 | (blue >> 8);
+		return 0;
+	}
 	if (regno >= 16)
 		return 1;
 	if (bpp == 32)
@@ -108,12 +130,16 @@ static int ali_gma_setcolreg(unsigned int regno, unsigned int red, unsigned int 
 
 static int ali_gma_check_var(struct fb_var_screeninfo *var, struct fb_info *info)
 {
+	struct ali_gma *g = info->par;
+
 	if (var->xres != GMA_WIDTH || var->yres != GMA_HEIGHT || var->bits_per_pixel != bpp)
 		return -EINVAL;
 	/* one fixed mode: whatever else the caller asked for is replaced by it */
 	var->xres_virtual = GMA_WIDTH;
-	var->yres_virtual = GMA_HEIGHT;
-	var->xoffset = var->yoffset = 0;
+	var->yres_virtual = GMA_HEIGHT * g->pages;
+	var->xoffset = 0;
+	if (var->yoffset > GMA_HEIGHT * (g->pages - 1))
+		var->yoffset = 0;
 	var->red = info->var.red;
 	var->green = info->var.green;
 	var->blue = info->var.blue;
@@ -159,15 +185,17 @@ static void ali_gma_update(struct ali_gma *g)
 		coef = ali_gma_coef_smooth;
 	}
 	if (bpp == 32)
-		dw0 = (dw0 & ~0xF0) | 0x10;	/* ARGB8888 */
+		dw0 = (dw0 & ~GMA_PF_MASK) | GMA_PF_ARGB8888;
+	else if (bpp == 8)
+		dw0 = (dw0 & ~GMA_PF_MASK) | GMA_PF_CLUT8 | GMA_CLUT_UPDATE;
 	h[0] = dw0;
-	h[1] = 0;
+	h[1] = bpp == 8 ? g->pal_phys : 0;
 	h[2] = ((g->wx + g->ww - 1) << 16) | g->wx;
 	h[3] = ((g->wy + g->wh - 1) << 16) | g->wy;
 	h[4] = (GMA_HEIGHT << 16) | GMA_WIDTH;
 	h[5] = (gma_pitch() << 16) | 0x0F;
 	h[6] = 0;
-	h[7] = g->bitmap_phys;
+	h[7] = g->bitmap_phys + g->yoffset * gma_pitch();
 	h[8] = 0;
 	h[9] = (dw0 & 0x04) ? (vstep << 16) | hstep : 0;
 	for (i = 0; i < ARRAY_SIZE(ali_gma_coef_smooth); i++) {
@@ -184,6 +212,9 @@ static void ali_gma_update(struct ali_gma *g)
 	writel(g->head_phys + off, g->regs + GMA_HEAD);
 	writel(readl(g->regs + GMA_LOCK) & ~1, g->regs + GMA_LOCK);
 	g->cur ^= 1;
+	/* every time, not only when it changes: on the box the register was found cleared after the boot (the output
+	 * being set up after this driver), and the layer stayed off with "enable" still 1 */
+	ali_gma_set_enable(g, g->enabled);
 }
 
 static void ali_gma_auto_window(struct ali_gma *g)
@@ -293,11 +324,42 @@ static struct attribute *ali_gma_attrs[] = {
 };
 static const struct attribute_group ali_gma_group = { .attrs = ali_gma_attrs };
 
+static int ali_gma_pan_display(struct fb_var_screeninfo *var, struct fb_info *info)
+{
+	struct ali_gma *g = info->par;
+
+	if (var->xoffset || var->yoffset > GMA_HEIGHT * (g->pages - 1))
+		return -EINVAL;
+	mutex_lock(&g->lock);
+	g->yoffset = var->yoffset;
+	ali_gma_update(g);
+	mutex_unlock(&g->lock);
+	return 0;
+}
+
+static int ali_gma_ioctl(struct fb_info *info, unsigned int cmd, unsigned long arg)
+{
+	struct ali_gma *g = info->par;
+	struct ali_ge_dst dst = { g->bitmap_phys, GMA_WIDTH, GMA_HEIGHT * g->pages };
+
+	switch (cmd) {
+	case FBIO_WAITFORVSYNC:
+		return ali_display_wait_vsync(100);
+	case ALI_GE_IOCRUN:
+		if (bpp != 8)
+			return -EINVAL;
+		return ali_ge_run(&dst, (const void __user *)arg);
+	}
+	return -ENOTTY;
+}
+
 static struct fb_ops ali_gma_ops = {
 	.owner		= THIS_MODULE,
 	.fb_blank	= ali_gma_blank,
 	.fb_check_var	= ali_gma_check_var,
 	.fb_setcolreg	= ali_gma_setcolreg,
+	.fb_pan_display	= ali_gma_pan_display,
+	.fb_ioctl	= ali_gma_ioctl,
 	.fb_fillrect	= cfb_fillrect,
 	.fb_copyarea	= cfb_copyarea,
 	.fb_imageblit	= cfb_imageblit,
@@ -314,11 +376,11 @@ static int ali_gma_probe(struct platform_device *pdev)
 	void *bitmap, *head;
 	int ret = -ENOMEM;
 
-	if (bpp != 16 && bpp != 32) {
-		dev_err(&pdev->dev, "bpp must be 16 or 32\n");
+	if (bpp != 8 && bpp != 16 && bpp != 32) {
+		dev_err(&pdev->dev, "bpp must be 8, 16 or 32\n");
 		return -EINVAL;
 	}
-	if (size > ALI_FB_SIZE) {
+	if (size + (bpp == 8 ? GMA_PAL_SIZE : 0) > ALI_FB_SIZE) {	/* the palette lies after the picture */
 		dev_err(&pdev->dev, "%ux%u at %u bpp does not fit the %lu KiB OSD region (CONFIG_ALI_OSD_*)\n",
 			GMA_WIDTH, GMA_HEIGHT, bpp, ALI_FB_SIZE >> 10);
 		return -EINVAL;
@@ -343,9 +405,9 @@ static int ali_gma_probe(struct platform_device *pdev)
 	g = info->par;
 	g->info = info;
 	g->regs = regs;
-	g->vpost = vpost;
 	g->layer = layer;
 	g->alpha = 255;
+	g->pages = bpp == 8 && 2 * size + GMA_PAL_SIZE <= ALI_FB_SIZE ? 2 : 1;
 	g->auto_window = true;
 	mutex_init(&g->lock);
 
@@ -357,34 +419,43 @@ static int ali_gma_probe(struct platform_device *pdev)
 	 * operation matches the physical address): it comes first, so such a line can neither overwrite the zeros
 	 * nor be evicted over what is written later.
 	 */
-	dma_cache_wback_inv((unsigned long)bitmap, size);
+	dma_cache_wback_inv((unsigned long)bitmap, ALI_FB_SIZE);
 	dma_cache_wback_inv((unsigned long)head, ALI_FB_HEAD_SIZE);
-	memset(bitmap, 0, size);
+	memset(bitmap, 0, ALI_FB_SIZE);		/* (with the palette: all transparent) */
 	memset(head, 0, ALI_FB_HEAD_SIZE);
 	g->bitmap_phys = ali_pool_phys(ALI_FB_OFF);
 	g->head_phys = ali_pool_phys(ALI_FB_HEAD_OFF);
+	if (bpp == 8) {
+		g->pal_phys = g->bitmap_phys + g->pages * size;
+		g->pal = (void *)KSEG1ADDR(g->pal_phys);
+	}
 	g->bitmap = (void *)KSEG1ADDR(g->bitmap_phys);		/* uncached views */
 	g->head = (void *)KSEG1ADDR(g->head_phys);
 
 	info->fbops = &ali_gma_ops;
 	info->flags = FBINFO_DEFAULT;
 	info->screen_base = (char __iomem *)g->bitmap;
-	info->screen_size = size;
+	info->screen_size = g->pages * size;
 	info->pseudo_palette = g->pseudo_palette;
 	snprintf(info->fix.id, sizeof(info->fix.id), "ali-gma%d", g->layer);
 	info->fix.type = FB_TYPE_PACKED_PIXELS;
-	info->fix.visual = FB_VISUAL_TRUECOLOR;
+	info->fix.visual = bpp == 8 ? FB_VISUAL_PSEUDOCOLOR : FB_VISUAL_TRUECOLOR;
+	info->fix.ypanstep = g->pages > 1;
 	info->fix.smem_start = g->bitmap_phys;
-	info->fix.smem_len = size;
+	info->fix.smem_len = g->pages * size;
 	info->fix.line_length = gma_pitch();
 	info->var.xres = info->var.xres_virtual = GMA_WIDTH;
-	info->var.yres = info->var.yres_virtual = GMA_HEIGHT;
+	info->var.yres = GMA_HEIGHT;
+	info->var.yres_virtual = GMA_HEIGHT * g->pages;
 	info->var.bits_per_pixel = bpp;
 	if (bpp == 32) {
 		info->var.red = (struct fb_bitfield){ 16, 8, 0 };
 		info->var.green = (struct fb_bitfield){ 8, 8, 0 };
 		info->var.blue = (struct fb_bitfield){ 0, 8, 0 };
 		info->var.transp = (struct fb_bitfield){ 24, 8, 0 };
+	} else if (bpp == 8) {
+		info->var.red.length = info->var.green.length = info->var.blue.length = 8;
+		info->var.transp.length = 8;
 	} else {
 		info->var.red = (struct fb_bitfield){ 10, 5, 0 };
 		info->var.green = (struct fb_bitfield){ 5, 5, 0 };
@@ -413,7 +484,7 @@ static int ali_gma_probe(struct platform_device *pdev)
 	ali_gma_set_alpha(g, 255);
 	if (g->layer == 0) {
 		ali_display_set_layer_order(ALI_LAYER_ORDER_DEFAULT);
-		if (bpp == 16)
+		if (bpp != 32)
 			writel(0x0002000A, vpost + VPOST_LINEBUF);
 	}
 	/* layer 0 shows at once (as the vendor firmware does); layer 1 stays off until unblanked */
@@ -421,7 +492,7 @@ static int ali_gma_probe(struct platform_device *pdev)
 	if (sysfs_create_group(&pdev->dev.kobj, &ali_gma_group))
 		dev_warn(&pdev->dev, "cannot create the attributes\n");
 	dev_info(&pdev->dev, "layer %d: %dx%d %s -> %ux%u window, bitmap %pa, %s\n",
-		 g->layer, GMA_WIDTH, GMA_HEIGHT, bpp == 32 ? "ARGB8888" : "ARGB1555", g->ww, g->wh,
+		 g->layer, GMA_WIDTH, GMA_HEIGHT, bpp == 32 ? "ARGB8888" : bpp == 8 ? "CLUT8" : "ARGB1555", g->ww, g->wh,
 		 &g->bitmap_phys, g->layer ? "off (unblank fb to show)" : "on");
 	return 0;
 unreg:

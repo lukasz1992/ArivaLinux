@@ -13,8 +13,10 @@ extern int disp_sync;		/* queue with ALI_VPO_SYNC and pts (tsplay) */
 extern unsigned int disp_held;	/* slot mask on screen / queued */
 
 /* first picture: configure and enable the layer (codec ALI_VPO_CODEC_*) */
-/* dar_num : dar_den = the picture's display aspect ratio (0: unknown) */
-int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsigned int dar_num, unsigned int dar_den);
+/* crop: the part to show (NULL: the whole picture); dar_num : dar_den = its display aspect ratio (0: unknown) */
+struct disp_crop { uint16_t x, y, w, h; };
+int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsigned int dar_num, unsigned int dar_den,
+	      const struct disp_crop *crop);
 /* hand back the slots the VPO released; wait up to ms for one when ms > 0 */
 void disp_reap(int ms);
 /* take the layer off the screen: every slot comes back; the next disp_open() starts it again */

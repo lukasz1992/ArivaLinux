@@ -58,6 +58,103 @@ def pmt_pcr(p):
     return ((p[sec + 8] & 0x1F) << 8) | p[sec + 9]
 
 
+def pmt_streams(p):
+    s = section(p, 2)
+    if s is None or s[1] < 9:
+        return None
+    sec, n = s
+    end = sec + 3 + n - 4
+    q = sec + 12 + (((p[sec + 10] & 0x0F) << 8) | p[sec + 11])
+    out = []
+    while q + 5 <= end:
+        out.append((p[q], ((p[q + 1] & 0x1F) << 8) | p[q + 2]))
+        q += 5 + (((p[q + 3] & 0x0F) << 8) | p[q + 4])
+    return out
+
+
+def pes_at(p):
+    off = payload(p)
+    if off is None or not p[1] & 0x40 or p[off:off + 3] != b"\0\0\x01":
+        return None
+    return off
+
+
+def pts_of(p):
+    off = pes_at(p)
+    if off is None or off + 14 > 188 or not p[off + 7] & 0x80:
+        return None
+    b = p[off + 9:off + 14]
+    return ((b[0] >> 1) & 7) << 30 | b[1] << 22 | (b[2] >> 1) << 15 | b[3] << 7 | b[4] >> 1
+
+
+def is_key(p, vtype):
+    if not p[1] & 0x40:
+        return False
+    if (p[3] & 0x20) and p[4] and (p[5] & 0x40):
+        return True
+    off = pes_at(p)
+    if off is None or off + 9 > 188:
+        return False
+    for i in range(off + 9 + p[off + 8], 185):
+        if p[i:i + 3] != b"\0\0\x01":
+            continue
+        t = p[i + 3]
+        if vtype == 0x1B:
+            if t & 0x1F in (5, 7):
+                return True
+            if t & 0x1F == 1:
+                return False
+        elif vtype == 0x24:
+            t = (t >> 1) & 0x3F
+            if t in (32, 33) or 16 <= t <= 21:
+                return True
+            if t < 10:
+                return False
+        elif t in (0xB3, 0xB8):
+            return True
+        elif t == 0:
+            return False
+    return False
+
+
+def from_key(packets, pmt_user):
+    """the picture from its first key frame, the other streams of the programme from that time on (no time limit:
+    the test sources are read in far less than the recorder waits)"""
+    pmt, video, vtype, others, keyed, key, opened, everything, out = pmt_user, 0, 0, None, False, None, set(), False, []
+    for p in packets:
+        pid = ((p[1] & 0x1F) << 8) | p[2]
+        if everything:
+            out.append(p)
+            continue
+        if pid == 0 or pid == pmt:
+            if pid == 0 and not pmt and pat(p):
+                pmt = pat(p)[0]
+            elif pid == pmt and others is None and pmt_streams(p) is not None:
+                st = pmt_streams(p)
+                vid = [(t, e) for t, e in st if t in (1, 2, 0x1B, 0x24)]
+                vtype, video = vid[0] if vid else (0, 0)
+                others = {e for _, e in st if e != video}
+                everything = not video
+            out.append(p)
+            continue
+        if not keyed:
+            if video and pid == video and (p[3] & 0xC0 or is_key(p, vtype)):
+                if p[3] & 0xC0:
+                    everything = True
+                else:
+                    keyed, key = True, pts_of(p)
+                out.append(p)
+            continue
+        if pid == video or pid not in others or pid in opened:
+            out.append(p)
+        elif p[1] & 0x40:
+            t = pts_of(p)
+            if t is None or key is None or not (t - key) & (1 << 32):
+                opened.add(pid)
+                out.append(p)
+    return out
+
+
 def expected(data, user, pmt_user=0):
     keep = set(user) | {0}
     if pmt_user:
@@ -87,7 +184,7 @@ def expected(data, user, pmt_user=0):
                 continue
             gate = True
         out.append(p)
-    return out
+    return from_key(out, pmt_user or (pmts[0] if pmts else 0))
 
 
 def cc_gaps(data):

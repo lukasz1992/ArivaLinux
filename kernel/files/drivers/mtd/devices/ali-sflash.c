@@ -203,6 +203,19 @@ static int ali_sf_read(struct mtd_info *mtd, loff_t from, size_t len,
 	return 0;
 }
 
+static bool sf_erased(struct ali_sf *sf, u32 o)
+{
+	u32 i;
+
+	for (i = 0; i < SF_SECTOR; i += 4) {
+		if (readl(sf_addr(sf, o + i)) != 0xFFFFFFFF)
+			return false;
+		if (!(i & 0xFFF))
+			cond_resched();
+	}
+	return true;
+}
+
 static int ali_sf_erase(struct mtd_info *mtd, struct erase_info *instr)
 {
 	struct ali_sf *sf = mtd->priv;
@@ -227,9 +240,8 @@ static int ali_sf_erase(struct mtd_info *mtd, struct erase_info *instr)
 		sf_spi_tx(sf, c, 4);
 		sf_spi_end(sf);
 		ret = sf_wait(sf, 3000);
-		/* a protected sector is skipped silently (WIP drops at once): check that both ends read erased */
-		if (!ret && (readl(sf_addr(sf, o)) != 0xFFFFFFFF ||
-			     readl(sf_addr(sf, o + SF_SECTOR - 4)) != 0xFFFFFFFF))
+		/* a protected sector is skipped silently (WIP drops at once): check that all of it reads erased */
+		if (!ret && !sf_erased(sf, o))
 			ret = -EIO;
 		if (ret) {
 			instr->fail_addr = o;
@@ -238,8 +250,10 @@ static int ali_sf_erase(struct mtd_info *mtd, struct erase_info *instr)
 	}
 	mutex_unlock(&sf->lock);
 
+	/* an error is told by the return value alone: jffs2 frees instr in the callback, and again on an error */
 	instr->state = ret ? MTD_ERASE_FAILED : MTD_ERASE_DONE;
-	mtd_erase_callback(instr);
+	if (!ret)
+		mtd_erase_callback(instr);
 	return ret;
 }
 

@@ -102,6 +102,26 @@ void parse_pat(const uint8_t *s, unsigned int sec_len)
 		}
 }
 
+/* the PMT PIDs of a whole PAT section, added to those known */
+static void pat_pids(struct psi_find *f)
+{
+	const uint8_t *s = f->pat.buf + 8, *end = f->pat.buf + f->pat.len - 4;	/* (the CRC) */
+	int k;
+
+	if (f->pat.len < 3 + 9 || f->pat.buf[0] != 0)
+		return;
+	for (; s + 4 <= end; s += 4) {
+		uint16_t pid = ((s[2] & 0x1f) << 8) | s[3];
+
+		if (!s[0] && !s[1])
+			continue;			/* the NIT */
+		for (k = 0; k < f->n && f->pid[k] != pid; k++)
+			;
+		if (k == f->n && k < (int)(sizeof(f->pid) / sizeof(f->pid[0])))
+			f->pid[f->n++] = pid;
+	}
+}
+
 /* a whole PMT section (s[len], len = 3 + section_length) */
 void parse_pmt(const uint8_t *s, unsigned int sec_len)
 {
@@ -156,6 +176,44 @@ void parse_pmt(const uint8_t *s, unsigned int sec_len)
 		}
 		nstreams++;
 	}
+}
+
+/* The first programme of the PAT.  A recording has the PAT of the whole transponder but one programme only: when the
+ * PMT of another one comes for the third time and the first one's never did, it is that one. */
+int psi_find(struct psi_find *f, const uint8_t *p)
+{
+	uint16_t pid = pid_of(p);
+	int k, first;
+
+	if (pid == 0) {
+		if (psi_feed(&f->pat, p)) {
+			parse_pat(f->pat.buf, f->pat.len);
+			pat_pids(f);
+		}
+		return 0;
+	}
+	if (pmt_pid == 0xffff)
+		return 0;
+	if (pid != pmt_pid && pusi(p)) {
+		for (k = 0; k < f->n && f->pid[k] != pid; k++)
+			;
+		for (first = 0; first < f->n && f->pid[first] != pmt_pid; first++)
+			;
+		if (k < f->n && first < f->n && !f->seen[first] && ++f->seen[k] == 3) {
+			pmt_pid = pid;
+			memset(&f->pmt, 0, sizeof(f->pmt));
+			printf("tsplay: that programme is not in the file: PMT PID 0x%04x\n", pmt_pid);
+		}
+	}
+	if (pid != pmt_pid)
+		return 0;
+	for (k = 0; k < f->n; k++)
+		if (f->pid[k] == pid)
+			f->seen[k] = 3;
+	if (!psi_feed(&f->pmt, p))
+		return 0;
+	parse_pmt(f->pmt.buf, f->pmt.len);
+	return nstreams > 0;
 }
 
 int type_of(uint16_t pid)

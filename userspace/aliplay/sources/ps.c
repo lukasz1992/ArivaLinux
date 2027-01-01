@@ -55,6 +55,7 @@ struct ps {
 	uint64_t fsize;
 	uint64_t wbase;		/* the window: file offset of win[0] */
 	size_t wlen;
+	int err;		/* errno of a read that failed (0: none): the end then is not the file's */
 
 	uint64_t first_pos;	/* the first pack (after zero padding) */
 	uint64_t pos;		/* the walk: where the next packet is looked for */
@@ -106,8 +107,13 @@ static const uint8_t *win_get(struct ps *s, uint64_t off, size_t need, size_t *a
 	if (off >= s->wbase && off - s->wbase < s->wlen)
 		have = s->wlen - (size_t)(off - s->wbase);
 	if (have < need) {
-		ssize_t r = pread(s->base.fd, s->win, PS_WIN, (off_t)off);
+		ssize_t r;
 
+		do
+			r = pread(s->base.fd, s->win, PS_WIN, (off_t)off);
+		while (r < 0 && errno == EINTR);
+		if (r < 0)
+			s->err = errno;
 		s->wbase = off;
 		s->wlen = r > 0 ? (size_t)r : 0;
 		have = s->wlen;
@@ -582,6 +588,10 @@ static ssize_t ps_read(struct tsrc *base, uint8_t *buf, size_t max)
 	}
 	while (!s->done && max - o >= PS_STEP_ROOM)
 		o += step(s, buf + o);
+	if (!o && s->err) {		/* what was read before the error has been given out */
+		errno = s->err;
+		return -1;
+	}
 	return (ssize_t)o;
 }
 
@@ -589,6 +599,7 @@ static void restart_output(struct ps *s)
 {
 	s->cur.active = 0;
 	s->done = 0;
+	s->err = 0;
 	s->pend_psi = 1;
 	s->pend_pcr = 0;		/* (a PCR still pending would be the old position: the first one after the seek is the new) */
 	memset(&s->clk, 0, sizeof s->clk);
@@ -600,7 +611,7 @@ static void restart_output(struct ps *s)
 /* the pack header at p: its SCR relative to the first pack (*rel), 0 if there is none */
 static int pack_rel(struct ps *s, uint64_t p, int64_t *rel)
 {
-	uint8_t h[14];
+	uint8_t h[14] = { 0 };
 	uint64_t raw;
 
 	if (peek(s, p, h, sizeof h) < 12 || !pack_scr(h, sizeof h, &raw))
@@ -701,7 +712,7 @@ static void ps_duration(struct ps *s)
 
 	s->base.duration_ms = -1;
 	for (;;) {
-		uint8_t h[14];
+		uint8_t h[14] = { 0 };
 		uint64_t raw;
 
 		p = find_start(s, p, 0xBA, 0xBA, &id);

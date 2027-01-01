@@ -29,8 +29,8 @@
  *
  * /etc/initd.conf: one daemon per line, "PATH [ARG...]"; empty lines and lines starting with # are ignored; at most
  * MAX_DAEMONS daemons.  Options are "key=value" lines: uart=0|1 (login prompt and console on ttyS0; 0: blind - kernel
- * console off, no output there; default 1), telnetd=0|1 (default 1), startNN=PATH [ARG...] / stopNN=PATH [ARG...]
- * (NN 1..MAX_CMD: a command run once at boot / at shutdown, in number order).  Arguments are split on blanks; "..."
+ * console off, no output there; default 1), telnetd=0|1 (default 1), memlog=0|1|2 (see mem_stage), startNN=PATH [ARG...] / stopNN=PATH
+ * [ARG...] (NN 1..MAX_CMD: a command run once at boot / at shutdown, in number order).  Arguments are split on blanks; "..."
  * keeps blanks, \" and \\ inside it.  No shell: PATH is executed directly (sh -c "..." for shell syntax).  Each
  * daemon's output is logged under its file name, a command's under startNN/stopNN.  The defaults: conf_default.
  * Only init and the listed daemons stay resident; busybox is in RAM only while a session is open (no-MMU: every process
@@ -65,6 +65,7 @@
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <linux/watchdog.h>
+#include "../common/mounts.h"
 #include <mtd/mtd-abi.h>
 #include <dirent.h>
 #include <sys/un.h>
@@ -297,6 +298,7 @@ struct daemon {
 static struct daemon dm[MAX_DAEMONS];
 static int ndm;
 static int telnet_port = 23;			/* 0: no telnet listener (telnetd=0 in the configuration file) */
+static int memlog;				/* 1, 2: see mem_stage() */
 static int uart_on = 1;				/* 0: no login prompt on the UART (uart=0) */
 static char *cmds[2][MAX_CMD + 1];		/* [0] startNN, [1] stopNN: the text after '=' (heap) */
 
@@ -372,14 +374,94 @@ static int conf_option(const char *p)
 		uart_on = on;
 	else if (on >= 0 && k == 7 && !strncmp(p, "telnetd", 7))
 		telnet_port = on ? 23 : 0;
+	else if (k == 6 && !strncmp(p, "memlog", 6) && *v >= '0' && *v <= '2' && !v[1 + strspn(v + 1, " \t")])
+		memlog = *v - '0';
 	else
-		logm("initd.conf: unknown option (uart=0|1, telnetd=0|1, startNN=, stopNN=): ignored");
+		logm("initd.conf: unknown option (uart=0|1, telnetd=0|1, memlog=0|1|2, startNN=, stopNN=): ignored");
 	return 1;
+}
+
+/*
+ * memlog=1: how the kernel's free memory is cut up, in the log after each step of the boot; memlog=2: also what
+ * dropping the page cache (1) and the dentries and inodes too (3) gives there.  To look into a boot, not to stay on.
+ */
+static char mem_first[200];			/* as the kernel handed over */
+
+static size_t mem_look(char *out, size_t size)
+{
+	static char b[600];
+	int fd = open("/proc/buddyinfo", O_RDONLY | O_CLOEXEC);
+	ssize_t n = fd < 0 ? 0 : read(fd, b, sizeof(b) - 1);
+	unsigned long kib = 0, largest = 0;
+	size_t at = 0;
+	char *p = b;
+
+	if (fd >= 0)
+		close(fd);
+	b[n > 0 ? n : 0] = 0;
+	out[0] = 0;
+	while ((p = strstr(p, "zone")) && at + 1 < size) {	/* "Node 0, zone   Normal     25     20 ..." */
+		int len;
+
+		p += 4 + strspn(p + 4, " ");
+		len = (int)strcspn(p, " ");
+		at += (size_t)snprintf(out + at, size - at, "%.*s", len, p);
+		p += len;
+		for (unsigned int order = 0; *p && *p != '\n' && at + 1 < size; order++) {
+			unsigned long c = strtoul(p, &p, 10);
+
+			kib += c * 4 << order;
+			if (c && 4ul << order > largest)
+				largest = 4ul << order;
+			at += (size_t)snprintf(out + at, size - at, " %lu", c);
+			p += strspn(p, " ");
+		}
+		if (at + 1 < size)
+			at += (size_t)snprintf(out + at, size - at, "; ");
+	}
+	if (at + 1 < size)
+		at += (size_t)snprintf(out + at, size - at, "free %lu KiB, largest %lu", kib, largest);
+	return at < size ? at : size - 1;
+}
+
+static void mem_say(const char *stage, const char *what)
+{
+	char m[300];
+	size_t n = (size_t)snprintf(m, sizeof(m), "%s%s: ", stage, what);
+
+	log_line("mem", m, n + mem_look(m + n, sizeof(m) - n));
+}
+
+static void mem_stage(const char *stage)
+{
+	if (!memlog)
+		return;
+	mem_say(stage, "");
+	for (int k = 1; memlog == 2 && k <= 3; k += 2) {
+		int fd = open("/proc/sys/vm/drop_caches", O_WRONLY | O_CLOEXEC);
+
+		if (fd < 0)
+			return;
+		if (write(fd, k == 1 ? "1" : "3", 1) == 1)
+			mem_say(stage, k == 1 ? ", dropped 1" : ", dropped 3");
+		close(fd);
+	}
+}
+
+/* when the daemons have been started: a few looks more */
+static void mem_later(long since)
+{
+	static const struct { int s; const char *name; } at[] = {
+		{ 2, "2 s later" }, { 10, "10 s later" }, { 30, "30 s later" }, { 90, "90 s later" } };
+	static unsigned int next;
+
+	if (memlog && next < sizeof(at) / sizeof(at[0]) && since >= at[next].s * 1000L)
+		mem_stage(at[next++].name);
 }
 
 /* /etc/initd.conf as written when there is none (the schema is in the file) */
 static const char conf_default[] =
-	"# initd: what runs all the time.  Read at boot only (reboot after a change).\n"
+	"# initd: what runs all the time.  Read at boot (reboot after a change; SIGHUP: telnetd= again).\n"
 	"# A missing file is written again with these defaults.\n"
 	"#\n"
 	"# Options (key=value):\n"
@@ -502,11 +584,15 @@ static void daemons_run(long t)
 			continue;
 		if (d->started) {
 			char m[96];
+			size_t n = (size_t)snprintf(m, sizeof(m), "restarting %s (waited %ld ms)", d->tag, d->backoff);
 
-			log_line("init", m, (size_t)snprintf(m, sizeof(m), "restarting %s (waited %ld ms)", d->tag,
-							     d->backoff));
+			log_line("init", m, n < sizeof(m) ? n : sizeof(m) - 1);
 		}
 		d->pid = spawn(d->argv[0], d->argv, -1, 0, d->pipe[1]);
+		if (d->pid < 0)				/* vfork failed (no memory): tried again, with the back-off */
+			d->pid = 0;
+		if (!d->started)
+			mem_stage(d->tag);
 		d->started = t ? t : 1;
 		d->due = 0;
 	}
@@ -653,16 +739,35 @@ static void move_back(int n)				/* the first n moves in reverse order */
  * jffs2 "rootfs_data" on /overlay, overlay on /newroot (lowerdir=/), /proc /sys /dev /overlay moved in, pivot_root:
  * the overlay is /, the squashfs /rom.  1 when the overlay is the root now, 0 when still on the bare squashfs (fail-open:
  * read-only system, a log line says why).  All directories used here exist in the squashfs (rootfs/skeleton). */
+/* jffs2 on /overlay.  0, or the errno of the last of three tries: right after the start a failure may pass */
+static int data_mount(void)
+{
+	int e = 0;
+
+	for (int i = 0; i < 3; i++) {
+		if (!mount("mtd:rootfs_data", "/overlay", "jffs2", 0, NULL))
+			return 0;
+		e = errno;
+		logerr("root: jffs2 mount", e);
+		feed();
+		usleep(200000);
+	}
+	return e;
+}
+
 static int root_switch(void)
 {
-	int dn = -1, jffs2 = 0, nmoved = 0;
+	int dn = -1, jffs2 = 0, nmoved = 0, e = 0;
 	unsigned long dsz, desz;
 	char dir[32];
 
 	if (mtd_find(MTD_LIST, "rootfs_data", &dn, &dsz, &desz))
 		logm("root: no partition \"rootfs_data\": overlay upper on tmpfs");
-	if (dn >= 0 && mount("mtd:rootfs_data", "/overlay", "jffs2", 0, NULL)) {
-		logm("root: jffs2 mount failed: erasing rootfs_data and mounting again");
+	if (dn >= 0 && (e = data_mount()) && e != EIO && e != EINVAL) {
+		/* no memory, busy, no driver...: says nothing about what the partition holds, so the settings stay */
+		logm("root: rootfs_data left as it is: tmpfs for /overlay until the next start");
+	} else if (dn >= 0 && e) {
+		logm("root: rootfs_data holds no jffs2 that can be read: erasing it and mounting again");
 		if (mtd_erase_all(dn))
 			logm("root: erase of rootfs_data failed: tmpfs for /overlay");
 		else if (mount("mtd:rootfs_data", "/overlay", "jffs2", 0, NULL))
@@ -940,9 +1045,10 @@ static void sys_walk(char *path, size_t pl, struct aliases *a, int depth)
 			if (fd >= 0)
 				close(fd);
 			if (r > 0) {
-				size_t k = strcspn(v, "\n"), off = 0;
+				size_t k, off = 0;
 
 				v[r] = 0;
+				k = strcspn(v, "\n");
 				v[k] = 0;
 				while (off < a->len && strcmp(a->buf + off, v))
 					off += strlen(a->buf + off) + 1;
@@ -1011,6 +1117,7 @@ static void sys_start(void)
 	int rooted;
 
 	mount("proc", "/proc", "proc", 0, NULL);
+	mem_look(mem_first, sizeof(mem_first));
 	mount("sysfs", "/sys", "sysfs", 0, NULL);
 	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
@@ -1094,6 +1201,38 @@ static int listen_tcp(int port)
 
 static volatile sig_atomic_t want_cmd;		/* RB_AUTOBOOT, RB_HALT_SYSTEM, RB_POWER_OFF from busybox reboot/halt/poweroff */
 
+static volatile sig_atomic_t want_reload;	/* SIGHUP: telnetd= has been changed (the application's settings) */
+
+static void on_hup(int sig)
+{
+	(void)sig;
+	want_reload = 1;
+}
+
+/* only telnetd=: everything else in the file is for the boot */
+static void reload_telnet(const char *path)
+{
+	char line[256];
+	FILE *f = fopen(path, "re");
+
+	if (!f)
+		return;
+	telnet_port = 23;
+	while (fgets(line, sizeof(line), f)) {
+		const char *p = line + strspn(line, " \t");
+
+		if (strncmp(p, "telnetd", 7))
+			continue;
+		p += 7 + strspn(p + 7, " \t");
+		if (*p != '=')
+			continue;
+		p += 1 + strspn(p + 1, " \t");	/* blanks allowed as at boot */
+		if (*p == '0' || *p == '1')
+			telnet_port = *p == '1' ? 23 : 0;
+	}
+	fclose(f);
+}
+
 static void on_term(int sig)
 {
 	want_cmd = sig == SIGTERM ? RB_AUTOBOOT : sig == SIGUSR1 ? RB_HALT_SYSTEM : RB_POWER_OFF;
@@ -1169,41 +1308,6 @@ static void stop_others(void)
 	wait_gone(pids, n, STOP_MS);
 }
 
-/* /proc/mounts read whole into buf (it is small); its length, 0 if it cannot be read */
-static size_t mounts_read(char *buf, size_t size)
-{
-	int fd = open("/proc/mounts", O_RDONLY | O_CLOEXEC);
-	size_t n = 0;
-	ssize_t r;
-
-	if (fd < 0)
-		return 0;
-	while (n < size - 1 && (r = read(fd, buf + n, size - 1 - n)) > 0)
-		n += (size_t)r;
-	close(fd);
-	buf[n] = 0;
-	return n;
-}
-
-/* field k (0: device, 1: mount point) of the /proc/mounts line at l into out; 0 if it is missing or too long */
-static int mounts_field(const char *l, int k, char *out, size_t size)
-{
-	size_t n;
-
-	while (k-- > 0) {
-		l += strcspn(l, " \n");
-		if (*l != ' ')
-			return 0;
-		l++;
-	}
-	n = strcspn(l, " \n");
-	if (!n || n >= size)
-		return 0;
-	memcpy(out, l, n);
-	out[n] = 0;
-	return 1;
-}
-
 /* what is still mounted under /mnt (diskd was killed, or something mounted by hand): unmounted; if busy made
    read-only (a clean file system), else detached */
 static void umount_mnt(void)
@@ -1276,7 +1380,7 @@ static void reap(void)
 int main(int argc, char **argv)
 {
 	int port, use_uart, ufd, lfd, ntel, sfd, kfd;
-	long next_feed = 0;
+	long next_feed = 0, began = 0;
 	char *login[] = { "/bin/login", NULL };
 	char *telnetd[] = { "telnetd", "-i", NULL };
 	const char *telnetd_path = "/bin/busybox";
@@ -1294,6 +1398,8 @@ int main(int argc, char **argv)
 		struct sigaction sa = { .sa_handler = on_chld };
 
 		sigaction(SIGCHLD, &sa, NULL);
+		sa.sa_handler = on_hup;
+		sigaction(SIGHUP, &sa, NULL);
 		sa.sa_handler = on_term;			/* busybox reboot: SIGTERM, halt: SIGUSR1, poweroff: SIGUSR2 */
 		sigaction(SIGTERM, &sa, NULL);
 		sigaction(SIGUSR1, &sa, NULL);
@@ -1311,13 +1417,18 @@ int main(int argc, char **argv)
 	if (!test) {
 		if (!uart_on)
 			blind();
+		if (memlog)
+			log_line("mem", mem_first, strlen(mem_first));	/* (before the root switch) */
+		mem_stage("root and configuration");
 		modules_start();			/* the kernel modules, then sysctl.conf and startNN=, before the daemons */
+		mem_stage("modules");
 		sysctl_load(SYSCTL_FILE, "/proc/sys");
 	} else if (getenv("INITD_SYSCTL")) {
 		sysctl_load(getenv("INITD_SYSCTL"), getenv("INITD_SYSCTL_DIR") ? getenv("INITD_SYSCTL_DIR") : "/proc/sys");
 	}
 	if (!test || getenv("INITD_CONF"))
 		run_cmds(0);
+	mem_stage("start commands");
 	port = telnet_port;
 	if (test && getenv("INITD_TELNET_PORT"))
 		port = atoi(getenv("INITD_TELNET_PORT"));
@@ -1339,7 +1450,21 @@ int main(int argc, char **argv)
 		if (want_cmd)
 			shutdown_now(want_cmd);
 		reap();
+		if (want_reload) {				/* open sessions stay; only new ones are affected */
+			want_reload = 0;
+			reload_telnet(getenv("INITD_CONF") ? getenv("INITD_CONF") : CONF_FILE);
+			port = telnet_port;
+			if (test && port && getenv("INITD_TELNET_PORT"))
+				port = atoi(getenv("INITD_TELNET_PORT"));
+			if (!port && lfd >= 0) {
+				close(lfd);
+				lfd = -1;
+			}
+		}
 		daemons_run(t);					/* (re)start whatever is not running */
+		if (!began)
+			began = t;
+		mem_later(t - began);
 		if (lfd < 0 && port)
 			lfd = listen_tcp(port);			/* retried until the network stack is up */
 		for (ntel = 0; ntel < MAX_TELNET && pid_tel[ntel]; ntel++)
@@ -1387,6 +1512,8 @@ int main(int argc, char **argv)
 						if (tio_have)		/* canonical mode and echo back for login and the shell */
 							tcsetattr(io, TCSANOW, &tio_sane);
 						pid_login = spawn(login[0], login, io, 1, -1);
+						if (pid_login < 0)
+							pid_login = 0;
 						close(io);
 					}
 				}
@@ -1402,6 +1529,8 @@ int main(int argc, char **argv)
 
 			if (c >= 0) {
 				pid_tel[ntel] = spawn(telnetd_path, telnetd, c, 0, -1);
+				if (pid_tel[ntel] < 0)
+					pid_tel[ntel] = 0;
 				close(c);
 			}
 		}

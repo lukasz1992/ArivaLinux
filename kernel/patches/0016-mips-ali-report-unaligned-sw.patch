@@ -1,0 +1,84 @@
+MIPS: ALi C3503D: report every place that does a misaligned store (it corrupts the word it starts in).
+
+--- a/arch/mips/kernel/unaligned.c	2026-12-27 11:11:02.633147627 +0100
++++ b/arch/mips/kernel/unaligned.c	2026-12-27 11:16:52.435551269 +0100
+@@ -80,6 +80,8 @@
+ #include <linux/sched.h>
+ #include <linux/debugfs.h>
+ #include <linux/perf_event.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
+ 
+ #include <asm/asm.h>
+ #include <asm/branch.h>
+@@ -880,6 +882,49 @@
+ #define StoreWE(addr, value, res)	_StoreW(addr, value, res, user)
+ #define StoreDW(addr, value, res)	_StoreDW(addr, value, res)
+ 
++#ifdef CONFIG_MIPS_ALI_C3503D
++/*
++ * On the ALi C3503D a misaligned store also damages the aligned word it starts in, if that word is in the data
++ * cache, before it traps; the emulation below then stores the value in the right place.  sw: the 1-3 bytes before
++ * the target get the low bytes of the value.  sh at an odd address: the other bytes of that word become 0.
++ * Say where, once for every instruction, so that the code can be fixed.
++ */
++static void ali_report_store(struct pt_regs *regs, const void *addr, const char *op)
++{
++	static unsigned long seen[64];
++	static unsigned int n;
++	unsigned long pc = exception_epc(regs), ra = regs->regs[31], flags, off = 0;
++	const char *where = current->comm;
++	struct module *mod;
++	unsigned int i;
++
++	local_irq_save(flags);
++	for (i = 0; i < n && seen[i] != pc; i++)
++		;
++	if (i < n || n == ARRAY_SIZE(seen)) {
++		local_irq_restore(flags);
++		return;
++	}
++	seen[n++] = pc;
++	local_irq_restore(flags);
++
++	preempt_disable();
++	mod = __module_address(pc);
++	if (mod) {
++		where = mod->name;
++		off = pc - (unsigned long)mod->module_core;
++	} else if (core_kernel_text(pc)) {
++		where = "vmlinux";
++		off = pc;
++	} else if (current->mm) {
++		off = pc - current->mm->start_code;
++	}
++	pr_err("unaligned %s to %p corrupts memory next to it: %s+0x%lx (pc %08lx ra %08lx, task %s)\n",
++	       op, addr, where, off, pc, ra, current->comm);
++	preempt_enable();
++}
++#endif
++
+ static void emulate_load_store_insn(struct pt_regs *regs,
+ 	void __user *addr, unsigned int __user *pc)
+ {
+@@ -1128,6 +1173,10 @@
+ 		if (!access_ok(VERIFY_WRITE, addr, 2))
+ 			goto sigbus;
+ 
++#ifdef CONFIG_MIPS_ALI_C3503D
++		if ((unsigned long)addr & 1)
++			ali_report_store(regs, (__force void *)addr, "sh");
++#endif
+ 		compute_return_epc(regs);
+ 		value = regs->regs[insn.i_format.rt];
+ 
+@@ -1148,6 +1197,9 @@
+ 		if (!access_ok(VERIFY_WRITE, addr, 4))
+ 			goto sigbus;
+ 
++#ifdef CONFIG_MIPS_ALI_C3503D
++		ali_report_store(regs, (__force void *)addr, "sw");	/* before the epc moves on */
++#endif
+ 		compute_return_epc(regs);
+ 		value = regs->regs[insn.i_format.rt];
+ 

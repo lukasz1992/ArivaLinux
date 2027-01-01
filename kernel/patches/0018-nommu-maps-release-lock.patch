@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] nommu: /proc/PID/maps: release mmap_sem at the end
+
+Reading the whole file left the process's mmap_sem held for reading (and
+a reference on its mm): m_stop() releases them only for a non-NULL
+position. The next mmap or munmap of that process then hung for ever.
+
+---
+--- a/fs/proc/task_nommu.c	2026-12-28 18:07:02.430086759 +0100
++++ b/fs/proc/task_nommu.c	2026-12-28 18:07:02.442017132 +0100
+@@ -250,8 +250,15 @@
+ static void *m_next(struct seq_file *m, void *_p, loff_t *pos)
+ {
+-	struct rb_node *p = _p;
++	struct rb_node *p = _p, *next = p ? rb_next(p) : NULL;
+ 
+ 	(*pos)++;
+-	return p ? rb_next(p) : NULL;
++	/* at the end m_stop() gets NULL and releases nothing: do it here */
++	if (p && !next) {
++		struct proc_maps_private *priv = m->private;
++
++		up_read(&priv->mm->mmap_sem);
++		mmput(priv->mm);
++	}
++	return next;
+ }
+ 

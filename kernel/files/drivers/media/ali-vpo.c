@@ -79,7 +79,7 @@
 #define VP_C_TOP	0x16C
 #define VP_C_BOT	0x170
 #define VP_CROP	0x174
-#define VP_MB		0x178		/* [7:0] width in MB, [14:8] end MB row, [24:16] stride/32, [31:25] end MB column */
+#define VP_MB		0x178		/* [7:0] width in MB, [14:8] end MB row, [24:16] stride (vpo_stride), [31:25] end MB column */
 #define VP_CROP_END	0x17C
 #define VP_WIN_X	0x180
 #define VP_WIN_Y	0x184
@@ -781,7 +781,7 @@ static int vpo_build(struct vpo *v, struct vpo_geo *g)
 {
 	const struct ali_vpo_config *c = &v->cfg;
 	int ow = v->out.width, oh = v->out.height, dx, dy, dw, dh, vx0, vy0, vx1, vy1;
-	unsigned int cx, cy, cw, ch, x0, y0, x1, y1, i;
+	unsigned int cx, cy, cw, ch, pw, ph, x0, y0, x1, y1, i;
 	bool prog = !v->out.interlaced;
 	u32 hy, hc, vfr, sx, sy, key[6];
 	const s16 *csc;
@@ -789,10 +789,13 @@ static int vpo_build(struct vpo *v, struct vpo_geo *g)
 
 	if (!c->width || !c->height || !ow || !oh)
 		return -EINVAL;
-	cw = v->crop_on ? v->crop_w : c->width;
-	ch = v->crop_on ? v->crop_h : c->height;
-	cx = v->crop_on ? v->crop_x & ~1 : 0;
-	cy = v->crop_on ? v->crop_y & ~1 : 0;
+	/* the picture proper: H.264 codes 1080 lines as 1088, the last 8 are not meant to be seen */
+	pw = c->crop_w ? c->crop_w : c->width;
+	ph = c->crop_w ? c->crop_h : c->height;
+	cw = v->crop_on ? v->crop_w : pw;
+	ch = v->crop_on ? v->crop_h : ph;
+	cx = (v->crop_on ? v->crop_x : c->crop_x) & ~1;
+	cy = (v->crop_on ? v->crop_y : c->crop_y) & ~1;
 	cw &= ~1;
 	ch &= ~3;			/* even lines in each field */
 	dw = v->win_auto ? ow : (int)v->win_w & ~1;
@@ -802,7 +805,7 @@ static int vpo_build(struct vpo *v, struct vpo_geo *g)
 	if (c->dar != ALI_VPO_DAR_UNKNOWN && v->aspect != ALI_VPO_ASPECT_STRETCH) {
 		/* the shown part is ka / la wide to high (display, square pixels in the picture's DAR) */
 		u64 num = dar_num[c->dar], den = dar_den[c->dar];
-		u64 ka = (u64)cw * num * c->height, la = (u64)ch * den * c->width;
+		u64 ka = (u64)cw * num * ph, la = (u64)ch * den * pw;
 		unsigned int q;
 
 		if (v->aspect == ALI_VPO_ASPECT_LETTERBOX) {
@@ -825,12 +828,12 @@ static int vpo_build(struct vpo *v, struct vpo_geo *g)
 		} else {
 			/* pan-scan: the window stays, the crop (centred) gets its aspect */
 			if (ka * dh > la * dw) {
-				if (aspect_div(la * dw, (u64)dh * num * c->height, &q))
+				if (aspect_div(la * dw, (u64)dh * num * ph, &q))
 					return -EINVAL;
 				cx = (cx + (cw - q) / 2) & ~1;
 				cw = q & ~1;
 			} else {
-				if (aspect_div(ka * dh, den * c->width * dw, &q))
+				if (aspect_div(ka * dh, den * pw * dw, &q))
 					return -EINVAL;
 				cy = (cy + (ch - q) / 2) & ~1;
 				ch = q & ~3;
@@ -963,6 +966,8 @@ static int vpo_apply_config(struct vpo *v)
 /* the same; a fixed window that does not suit the stream or output falls back to auto (v->mlock held) */
 static int vpo_apply_fit(struct vpo *v)
 {
+	struct ali_vpo_config cfg = v->cfg;
+	bool win_auto = v->win_auto, crop_on = v->crop_on;
 	int ret = vpo_apply_config(v);
 
 	if (ret && !v->win_auto) {
@@ -978,6 +983,15 @@ static int vpo_apply_fit(struct vpo *v)
 		if (!ret)
 			dev_warn(v->dev, "crop %u %u %u %u does not fit a %ux%u picture: off\n", v->crop_x, v->crop_y,
 				 v->crop_w, v->crop_h, v->cfg.width, v->cfg.height);
+	}
+	if (ret && v->cfg.crop_w) {		/* a strange one in the stream: rather all of the picture than none */
+		v->cfg.crop_x = v->cfg.crop_y = v->cfg.crop_w = v->cfg.crop_h = 0;
+		ret = vpo_apply_config(v);
+	}
+	if (ret) {				/* refused: the user's window and crop are not to blame */
+		v->cfg = cfg;
+		v->win_auto = win_auto;
+		v->crop_on = crop_on;
 	}
 	return ret;
 }
@@ -1178,6 +1192,13 @@ static void vpo_field(struct vpo *v, bool top, u64 now)
 			v->qlen--;
 			v->have_cur = true;
 			v->left = v->cur.fields;
+			/*
+			 * a progressive picture on a progressive output is timed by its pts alone: held for its two
+			 * fields it would limit the output to half its rate (29.97 pictures on 50 Hz lost 5 a second)
+			 */
+			if (v->cur.flags & ALI_VPO_SYNC && v->cur.flags & ALI_VPO_PROGRESSIVE && v->stc_ok &&
+			    !v->out.interlaced)
+				v->left = 1;
 			v->shown = 0;
 			flip = true;
 			if ((v->cur.flags & ALI_VPO_SYNC) && v->clk.source == ALI_VPO_CLOCK_FREE && !v->clk_run) {
@@ -1223,11 +1244,12 @@ static void vpo_field(struct vpo *v, bool top, u64 now)
 	{
 		/* bob: the next output frame shows field "shown" of the picture, first field first;
 		 * MAF: the field the deinterlacer keeps, alternating per output frame as for bob (chosen on the TV against
-		 * always the first field, 2026-12-16).  A picture kept past its fields (a pause, a stall) stays on its
-		 * first field: alternating the two fields of a still picture makes moving parts flicker */
+		 * always the first field, 2026-12-16).  A picture kept past its fields (a pause, a stall, two in
+		 * five of 50 fields on 60 Hz) stays on its last field: alternating the two fields of a still picture
+		 * makes moving parts flicker, and the first one again would be a step back in time */
 		bool bff = !!(v->cur.flags & ALI_VPO_BFF);
-		bool still = v->shown >= v->cur.fields;
-		bool bot = mode == 1 || mode == 2 ? ((still ? 0 : v->shown & 1) ^ bff) : false;
+		unsigned int field = min_t(u32, v->shown, v->cur.fields - 1) & 1;
+		bool bot = mode == 1 || mode == 2 ? field ^ bff : false;
 		const u32 *ph = g->var[gv].ph[mode == 1 ? bot : 0];
 
 		vp_wr(v, VP_YV_PH_T, ph[0]);
@@ -1258,6 +1280,7 @@ static irqreturn_t vpo_irq(int irq, void *data)
 	st &= en;
 	if (!(st & (ISR_LM1 | ISR_LM2)))
 		return IRQ_HANDLED;
+	ali_display_vsync();
 	spin_lock_irqsave(&v->lock, flags);
 	/* both line matches: a field was missed; the parity guess below may be off once */
 	missed = (st & (ISR_LM1 | ISR_LM2)) == (ISR_LM1 | ISR_LM2);
@@ -1394,8 +1417,11 @@ static long vpo_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (c.codec > ALI_VPO_CODEC_H264 || c.colorspace > ALI_VPO_CS_BT601_525 ||
 		    c.dar > ALI_VPO_DAR_221_1)
 			return -EINVAL;
-		/* the window, alpha, layer order, crop, background, aspect and deinterlacer are the sysfs attributes' */
-		c.crop_x = c.crop_y = c.crop_w = c.crop_h = 0;
+		if (c.crop_w && (!c.crop_h || c.crop_x + c.crop_w > c.width || c.crop_y + c.crop_h > c.height))
+			return -EINVAL;
+		if (!c.crop_w)
+			c.crop_x = c.crop_y = c.crop_h = 0;
+		/* the window, alpha, layer order, background, aspect and deinterlacer are the sysfs attributes' */
 		c.background = 0;
 		c.aspect = 0;
 		c.deint = 0;

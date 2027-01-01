@@ -9,8 +9,12 @@
 
 struct play_opts {
 	uint16_t vpid, apid;		/* 0: no such stream, PLAY_PID_AUTO, or a PID (1..0x1ffe); at least one of them */
+	uint16_t pmt;			/* live: where the programme is described; 0: look for it */
 	int live;			/* the tuner's stream instead of a file */
 	int adapter;			/* live: N of /dev/dvb/adapterN (0..) */
+	int reserve;			/* live from the network: ms of the stream to have before it runs (0: a dish) */
+	int stream;			/* not a file: 1 + the descriptor the stream is read from ("open -"); 0: none */
+	int stream2;			/* 1 + the descriptor of the sound of a fragmented MP4 stream in two pipes; 0: none */
 	int raw;			/* audio=raw: AC-3 and DTS go to the HDMI receiver as they are (IEC 61937), not decoded */
 };
 

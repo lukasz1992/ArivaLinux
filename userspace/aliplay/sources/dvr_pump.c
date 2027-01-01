@@ -1,6 +1,7 @@
 /* dvr_pump.c: the dvr0 pump, the feeder thread of tsplay (FILE -> dvr0 -> TSG -> TSI -> DMX0), paced by the
    free space of the VBV ring.  Moved from tsplay.c; the only change is the stop request, checked in the loop. */
 #define _GNU_SOURCE
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -13,8 +14,10 @@
 #include "ts.h"
 #include "ring.h"
 #include "dvr_pump.h"
+#include "disp.h"
+#include "pages.h"
 
-#define FEED_CHUNK	(512 * TS)	/* bytes per read and dvr0 write: big reads keep a USB stick at its speed */
+#define FEED_CHUNK	(348 * TS)	/* bytes per read and dvr0 write: big reads keep a USB stick at its speed */
 #define CACHE_DROP	(512u << 10)	/* drop the file's page cache this often (file bytes read) */
 #define FEED_ROOM	(768u << 10)	/* write only while the VBV ring has this much free: the TSG queue and the DMX
 					   ring hold up to ~150 KB more that is on its way */
@@ -75,9 +78,14 @@ int write_all(int fd, const uint8_t *p, size_t n)
 #define PACE_PIECE	9000u		/* 100 ms in 90 kHz ticks */
 #define PACE_LEAD_NS	300000000ULL
 #define PCR_MASK	0x1FFFFFFFFULL
+/* a file in the network: its bytes may be late and the picture then waits, so the wall clock says nothing about how
+ * much is on its way.  Fed is what lies less than this after the picture shown (the audio buffer of the demux takes it) */
+#define NET_LEAD	(90000 * 3 / 2)
 
 struct pace {
 	int have;
+	int net;		/* a file in the network: NET_LEAD */
+	int live;		/* a network stream: after a stall the clock starts again, so that the lead builds up again */
 	uint64_t pcr0, last, t0;	/* first PCR (after a jump: the one after it), the previous cut's PCR, wall time of pcr0 */
 };
 
@@ -130,7 +138,26 @@ int pace_wait(struct pace *s, uint64_t pcr)
 		s->t0 = now;
 	}
 	s->last = pcr;
+	if (s->net && disp_clock() >= 0) {
+		int64_t seen = -1, clk;
+
+		/* (the clock stands while the sound is gathered: should it need more than this, it gets it) */
+		for (now = mono_ns(); !video_done && !stop_req; usleep(5000)) {
+			clk = disp_clock();
+			if (clk < 0 || (int64_t)(((pcr + 45000 - (uint64_t)clk) & PCR_MASK) << 31) >> 31 < NET_LEAD)
+				break;
+			if (clk != seen || pause_req)
+				now = mono_ns();
+			else if (mono_ns() - now > 1000000000ULL)
+				break;
+			seen = clk;
+		}
+		s->t0 = mono_ns() - ((pcr - s->pcr0) & PCR_MASK) * 100000ULL / 9ULL;
+		return video_done || stop_req ? -1 : 0;
+	}
 	d = ((pcr - s->pcr0) & PCR_MASK) * 100000ULL / 9ULL;	/* ticks -> ns */
+	if (s->live && now - s->t0 > d + 500000000ULL)		/* half a second late: the data did not come */
+		s->t0 = now - d;
 	while (!video_done && !stop_req && now - s->t0 + PACE_LEAD_NS < d) {
 		usleep(5000);
 		now = mono_ns();
@@ -159,14 +186,41 @@ int feed_paced(struct feeder *f, struct pace *s, const uint8_t *buf, ssize_t n)
 	return from < n ? write_all(f->dvr, buf + from, (size_t)(n - from)) : 0;
 }
 
+/* The end of a file that is still being written (a recording being watched) is not its end: wait for more, a
+ * second and a half so that the feeder stays that far behind the writer, and pace as a live stream from then on.
+ * 1: read again; 0: nothing was written for GROW_S seconds (or a stop): that was the end. */
+#define GROW_S		5
+#define GROW_WAIT_MS	1500
+
+static int file_grows(struct feeder *f, struct pace *pace)
+{
+	struct stat sb;
+	long age;
+
+	if (!f->src->ops->update || fstat(f->src->fd, &sb) || !S_ISREG(sb.st_mode))
+		return 0;
+	age = (long)(time(NULL) - sb.st_mtime);
+	if (age > GROW_S || age < -GROW_S)
+		return 0;
+	for (int ms = 0; ms < GROW_WAIT_MS; ms += 100) {
+		if (stop_req || video_done)
+			return 0;
+		usleep(100000);
+	}
+	f->src->ops->update(f->src);
+	src_dur_ms = f->src->duration_ms;
+	pace->live = 1;
+	return 1;
+}
+
 void *feeder_main(void *arg)
 {
 	struct feeder *f = arg;
-	uint8_t *buf = malloc(FEED_CHUNK);	/* (not static: the program has to be loaded in one piece on a no-MMU kernel) */
+	uint8_t *buf = pages_alloc(FEED_CHUNK);	/* (from the pool: core/pool.c) */
 	unsigned int cc = 0;
 	unsigned long long total = 0;
 	size_t unread_cache = 0;	/* file bytes read since the page cache was last dropped */
-	struct pace pace = { 0 };
+	struct pace pace = { .net = f->src->net, .live = f->src->net || !strcmp(f->src->name, "stream") };
 	ssize_t n, r = 0;
 	unsigned int nread = 0;
 	int pcr_warned = 0;
@@ -178,8 +232,11 @@ void *feeder_main(void *arg)
 		ring_input_done = 1;
 		return NULL;
 	}
-	while (!stop_req && (r = f->src->ops->read(f->src, buf, FEED_CHUNK)) > 0) {
+	while (!stop_req && ((r = f->src->ops->read(f->src, buf, FEED_CHUNK)) > 0 || (!r && file_grows(f, &pace)))) {
 		size_t whole = (size_t)r;		/* (the source gives whole packets) */
+
+		if (!r)
+			continue;
 
 		if ((++nread & 31) == 0 && f->src->ops->update) {	/* a recording in progress grows: its duration too */
 			f->src->ops->update(f->src);
@@ -248,6 +305,6 @@ void *feeder_main(void *arg)
 	printf("tsplay: %llu bytes fed, input done\n", total);
 	close(f->dvr);			/* flushes the TSG; the demux waits for the pump to pass the last packets */
 	ring_input_done = 1;
-	free(buf);
+	pages_free(buf, FEED_CHUNK);
 	return NULL;
 }

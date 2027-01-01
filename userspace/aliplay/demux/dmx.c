@@ -9,6 +9,7 @@
 #include <linux/dvb/dmx.h>
 #include <poll.h>
 #include "dmx.h"
+#include "state.h"
 
 int dmx_live, dmx_adapter;
 
@@ -71,8 +72,11 @@ int sct_read(uint16_t pid, uint8_t tid, uint8_t *buf, size_t size, int ms)
 	if (ioctl(fd, DMX_SET_FILTER, &f) == 0) {
 		p.fd = fd;
 		p.events = POLLIN;
-		if (poll(&p, 1, ms) == 1)
-			n = (int)read(fd, buf, size);
+		for (; ms > 0 && !stop_req; ms -= 50)	/* in pieces: a stop does not wait for a table that is not coming */
+			if (poll(&p, 1, ms < 50 ? ms : 50) == 1) {
+				n = (int)read(fd, buf, size);
+				break;
+			}
 	} else {
 		fprintf(stderr, "tsplay: section filter on PID 0x%04x: %s\n", pid, strerror(errno));
 	}

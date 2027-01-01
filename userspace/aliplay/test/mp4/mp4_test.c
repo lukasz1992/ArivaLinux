@@ -1,12 +1,14 @@
 /* mp4_test.c: host test of sources/mp4.c (run.sh drives it).
      mp4_test remux IN.mp4 OUT.ts          all of the source's output into OUT.ts
      mp4_test seek IN.mp4 MS OUT.ts        seek to MS, then the output for 2 s of media (PCR) into OUT.ts
+     mp4_test pipes OUT.ts IN [IN2]       fragmented MP4 through one or two pipes (a child process writes each)
      mp4_test check FILE.ts                TS checks: PSI first, PCR (monotonic, >= 40 ms apart), PES (DTS monotonic,
                                            IDR PES start with SPS PPS, ADTS frames add up to the PES payload)
      mp4_test fuzz IN.mp4 N SEED DIR       N damaged copies (cut, bytes flipped in the head / the tail) in DIR: open,
                                            read to the end, a few seeks; must not crash or hang */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,16 +52,66 @@ static int open_src(const char *path, struct tsrc **out)
 	return 0;
 }
 
+static int drain(struct tsrc *s, const char *out_path);
+
+/* a pipe fed with the file by a child, in pieces of odd sizes */
+static int feed_pipe(const char *path)
+{
+	int p[2];
+	pid_t pid;
+
+	if (pipe(p)) {
+		perror("pipe");
+		exit(1);
+	}
+	pid = fork();
+	if (!pid) {
+		static uint8_t buf[5000];
+		int fd = open(path, O_RDONLY);
+		unsigned k = 1;
+		ssize_t n;
+
+		close(p[0]);
+		while ((n = read(fd, buf, k = (k * 7919 + 13) % sizeof buf + 1)) > 0)
+			if (write(p[1], buf, (size_t)n) != n)
+				break;
+		_exit(0);
+	}
+	close(p[1]);
+	return p[0];
+}
+
+static int cmd_pipes(const char *out_path, const char *in, const char *in2)
+{
+	int a = feed_pipe(in), b = in2 ? feed_pipe(in2) : -1;
+	struct tsrc *s;
+
+	signal(SIGPIPE, SIG_IGN);
+	tsrc_err = NULL;
+	s = tsrc_fmp4_open(a, b, NULL, 0);
+	if (!s) {
+		printf("NULL: %s\n", tsrc_err ? tsrc_err : "?");
+		return 2;
+	}
+	return drain(s, out_path);
+}
+
 static int cmd_remux(const char *in, const char *out_path)
 {
-	static uint8_t buf[BUFSZ];
 	struct tsrc *s;
-	FILE *f;
-	long long total = 0;
 	int r = open_src(in, &s);
 
 	if (r)
 		return r > 0 ? 2 : 1;
+	return drain(s, out_path);
+}
+
+static int drain(struct tsrc *s, const char *out_path)
+{
+	static uint8_t buf[BUFSZ];
+	FILE *f;
+	long long total = 0;
+
 	printf("name=%s duration_ms=%lld origin=%llu\n", s->name, (long long)s->duration_ms,
 	       (unsigned long long)s->origin);
 	f = fopen(out_path, "wb");
@@ -560,6 +612,8 @@ static int cmd_fuzz(const char *in, long iters, unsigned seed, const char *dir)
 
 int main(int argc, char **argv)
 {
+	if ((argc == 4 || argc == 5) && !strcmp(argv[1], "pipes"))
+		return cmd_pipes(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
 	if (argc >= 4 && !strcmp(argv[1], "remux"))
 		return cmd_remux(argv[2], argv[3]);
 	if (argc >= 5 && !strcmp(argv[1], "seek"))

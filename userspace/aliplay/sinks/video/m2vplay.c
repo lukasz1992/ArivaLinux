@@ -27,6 +27,7 @@
 
 
 int avc_play(int fd);
+size_t avc_keep(size_t keep);
 int avc_refill(size_t *at, size_t *pic_at, size_t *pic_end, int pending);
 
 uint8_t *es;			/* the stream window (the VBV ring, ring.c): both MPEG-2 and H.264 read from it */
@@ -270,6 +271,7 @@ static struct shown held_anchor = { -1, 0, 0, 0, 0 };
 static struct shown cur_frame = { -1, 0, 0, 0, 0 };
 /* the anchors' slots (older, newer) and a first field's slot whose second field is still to come (decode_picture) */
 static int prev = -1, cur = -1, pend_slot = -1;
+
 static unsigned int pend_struct;	/* structure of that first field */
 static unsigned int pend_temporal;	/* its temporal_reference */
 
@@ -317,6 +319,35 @@ static int m2v_alloc(int fd)
 	return 0;
 }
 
+/* pts sync: a B picture whose time has passed is not decoded (nothing predicts from it: the engine catches up) */
+static unsigned int late_skips;
+static int late_field = -1;	/* temporal_reference of a skipped first field: its second field goes too */
+
+static int b_late(void)
+{
+	int64_t clk;
+
+	if (!disp_on || !disp_sync || pic.type != 3) {
+		late_field = -1;
+		return 0;
+	}
+	if (late_field >= 0 && pic.structure != 3 && (int)pic.temporal == late_field) {
+		late_field = -1;
+		return 1;
+	}
+	late_field = -1;
+	if (pend_slot >= 0 && pic.structure != 3 && pend_temporal == pic.temporal)
+		return 0;		/* the second field of a decoded first one */
+	if (!pic_has_pts || (clk = disp_clock()) < 0)
+		return 0;
+	/* a little late the display still shows it: skipping pays from a whole frame behind */
+	if ((int64_t)(((pic_pts - (uint64_t)clk) & 0x1FFFFFFFFULL) << 31) >> 31 >= -(int64_t)disp_frame_ticks)
+		return 0;
+	late_field = pic.structure != 3 ? (int)pic.temporal : -1;
+	late_skips++;
+	return 1;
+}
+
 /* the picture is decoded where it lies in the VBV ring; one at a time, so read() returns this one */
 static int engine_run(int fd, struct ali_ve_picture *p, size_t slices)
 {
@@ -336,7 +367,7 @@ static int engine_run(int fd, struct ali_ve_picture *p, size_t slices)
 	 * start code after the picture (the next one's, already in the ring) still ends the decoding there. */
 	sb.vbv_offset = (uint32_t)slices;
 	sb.vbv_len = p->len + 2048;
-	if (sb.vbv_offset + sb.vbv_len + 4 > g_vbv)
+	if (sb.vbv_offset + 4 < g_vbv && sb.vbv_offset + sb.vbv_len + 4 > g_vbv)
 		sb.vbv_len = g_vbv - 4 - sb.vbv_offset;
 	sb.header = p->header;
 	sb.mbw = p->mbw;
@@ -368,7 +399,7 @@ static void decode_picture(int fd, struct ali_ve_picture *p, size_t slices, size
 		return;				/* (reported; tried again with the next picture) */
 	}
 	if (disp_on)
-		disp_open(seq.w, seq.h, ALI_VPO_CODEC_MPEG2, seq_dar_num(), seq_dar_den());	/* (a new size in the stream: the layer follows) */
+		disp_open(seq.w, seq.h, ALI_VPO_CODEC_MPEG2, seq_dar_num(), seq_dar_den(), NULL);	/* (a new size in the stream: the layer follows) */
 	p->len = (unsigned int)(endpos - slices);
 	if (p->len > g_vbv - 4096) {
 		fprintf(stderr, "m2vplay: picture %u is %u bytes, over the %u byte VBV: truncated\n", *n, p->len, g_vbv - 4096);
@@ -380,6 +411,8 @@ static void decode_picture(int fd, struct ali_ve_picture *p, size_t slices, size
 	mbh = (lines + 15) >> 4;
 	p->mbw = (uint16_t)mbw;
 	p->mbh = (uint16_t)mbh;
+	if (b_late())
+		return;
 	{
 		/* two anchors (I/P) and the picture being decoded; with a display also the pictures on screen and queued
 		 * there (disp_held).  A new anchor takes a free slot and the older anchor is dropped as a reference; P
@@ -484,7 +517,7 @@ static void es_refill(size_t *at, size_t *slices, int pending)
 int avc_refill(size_t *at, size_t *pic_at, size_t *pic_end, int pending)
 {
 	(void)pic_end;
-	ring_release(pending ? *pic_at : *at);
+	ring_release(avc_keep(pending ? *pic_at : *at));
 	return 0;
 }
 
@@ -541,6 +574,14 @@ static void m2v_info(void)
 		v.profile = "422";
 		v.level = pl == 0x82 ? "high" : "main";
 	}
+	if (v.fps_num && v.fps_den) {	/* known before the first picture: the television may change over now */
+		FILE *o = fopen("/tmp/video.fps", "w");
+
+		if (o) {
+			fprintf(o, "%u\n", (unsigned)((uint64_t)v.fps_num * 100 / v.fps_den));
+			fclose(o);
+		}
+	}
 	info_video(&v);
 }
 
@@ -586,7 +627,8 @@ int m2v_play(int fd)
 	memset(&p, 0, sizeof(p));
 	m2v_reset();
 	g_vbv = g_nframes = g_fw = g_fh = 0;
-	prev = cur = pend_slot = -1;
+	prev = cur = pend_slot = late_field = -1;
+	late_skips = 0;
 	pend_struct = 0;
 	held_anchor.slot = cur_frame.slot = -1;
 	pic_has_pts = 0;
@@ -638,6 +680,9 @@ int m2v_play(int fd)
 		held_anchor.slot = -1;
 		disp_drain();
 	}
-	printf("m2vplay: %u pictures\n", n);
+	printf("m2vplay: %u pictures", n);
+	if (late_skips)
+		printf(", %u late B pictures skipped", late_skips);
+	printf("\n");
 	return 0;
 }

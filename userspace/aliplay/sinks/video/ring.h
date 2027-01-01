@@ -34,6 +34,10 @@ int ring_pts_au(size_t off, uint64_t *pts, uint64_t *id);
 /* free bytes of the VBV ring (for the feeder's pacing) */
 uint32_t ring_free(void);
 uint32_t ring_size(void);
+/* the producer's side, without the demux: room for up to need bytes in one piece (waits; NULL on a stop), then what was
+   written there as one access unit */
+uint8_t *ring_reserve(size_t need, uint32_t *off);
+int ring_publish(uint32_t off, size_t len, uint64_t pts);
 /* the ring's record counts (ALI_VE_IOCRING): AU records, SC records */
 void ring_records(uint32_t *au, uint32_t *sc);
 

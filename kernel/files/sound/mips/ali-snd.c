@@ -15,8 +15,10 @@
  *       comes as 6144-frame bursts (4 periods) and is not taken; Pc 0x0B is DTS type I.
  *   The ring holds up to FILL_AHEAD periods; only periods the application has written go in, topped up from the
  *   interrupt and from .ack (each write).  When the ring is down to the frame playing and the next period is
- *   still not written, a silent frame goes in for it (not the stale buffer contents) and that period is skipped;
- *   ALSA reports the underrun once hw_ptr passes appl_ptr.
+ *   still not written, a silent frame goes in (not the stale buffer contents).  It takes no period from the
+ *   buffer and does not move hw_ptr: the late data plays after it, so a writer that is behind gets its queue
+ *   back.  (Skipping the period instead left a live stream with a short queue on silence for good, with bits of
+ *   sound in between: its writes always came after their period had been given up.)
  *   controls: "PCM Playback Volume" 0..100 (the firmware's curve onto the engine's volume, +0x90 b23..16; it acts
  *       on PCM only and is inactive while the bypass device runs), "PCM Playback Switch" (off = the HDMI
  *       transmitter sends zeros instead of the audio: the audio-only mute, both modes).
@@ -92,7 +94,9 @@ struct ali_snd {
 	void *i2s, *spo, *ddp;
 	phys_addr_t i2s_phys, spo_phys, ddp_phys;
 	unsigned int frame_units, i2s_units, spo_units, spo_wr;
-	unsigned int played, filled;		/* periods played (interrupts) / written into the ring */
+	unsigned int played, filled;		/* ring frames played (ali_ring_done) / written into the ring */
+	unsigned int done, data;		/* of them, periods of the buffer: hw_ptr / the next to take */
+	bool has_data[RING_FRAMES];		/* the ring slot holds a period, not silence */
 	bool running;				/* between trigger START and STOP */
 	snd_pcm_uframes_t fill_pos;		/* buffer position of period "filled" (mod boundary) */
 	unsigned long silent;			/* periods played as silence: not written in time */
@@ -148,9 +152,13 @@ static bool ali_period_ready(struct ali_snd *s, struct snd_pcm_runtime *rt)
 	return ahead >= rt->period_size || (ahead > 0 && rt->status->state == SNDRV_PCM_STATE_DRAINING);
 }
 
-static void ali_next_period(struct ali_snd *s, struct snd_pcm_runtime *rt)
+static void ali_next_period(struct ali_snd *s, struct snd_pcm_runtime *rt, bool data)
 {
+	s->has_data[s->filled % RING_FRAMES] = data;
 	s->filled++;
+	if (!data)
+		return;
+	s->data++;
 	s->fill_pos += rt->period_size;
 	if (s->fill_pos >= rt->boundary)
 		s->fill_pos -= rt->boundary;
@@ -158,7 +166,7 @@ static void ali_next_period(struct ali_snd *s, struct snd_pcm_runtime *rt)
 
 static void ali_fill_pcm(struct ali_snd *s, struct snd_pcm_runtime *rt, bool ready)
 {
-	unsigned int slot = s->filled % RING_FRAMES, period = s->filled % rt->periods, i;
+	unsigned int slot = s->filled % RING_FRAMES, period = s->data % rt->periods, i;
 	u32 *dst = s->i2s + slot * s->frame_units * UNIT;
 	void *src = rt->dma_area + frames_to_bytes(rt, period * rt->period_size);
 	snd_pcm_uframes_t n = 0;
@@ -177,7 +185,7 @@ static void ali_fill_pcm(struct ali_snd *s, struct snd_pcm_runtime *rt, bool rea
 		memcpy(dst, src, 8 * n);
 	}
 	memset(dst + 2 * n, 0, 8 * (rt->period_size - n));	/* silence after the data (all of it when not ready) */
-	ali_next_period(s, rt);
+	ali_next_period(s, rt, ready);
 	wr16(s, I2S_LAST, (s->filled % RING_FRAMES) * s->frame_units);
 }
 
@@ -193,7 +201,7 @@ static void ali_spo_put(struct ali_snd *s, void *ring, const void *data, unsigne
 /* one bypass period: a silent I2S frame (the clock) and, if the period holds an AC-3 burst, its payload */
 static void ali_fill_bs(struct ali_snd *s, struct snd_pcm_runtime *rt, bool ready)
 {
-	unsigned int slot = s->filled % RING_FRAMES, period = s->filled % rt->periods;
+	unsigned int slot = s->filled % RING_FRAMES, period = s->data % rt->periods;
 	const u16 *w = (const u16 *)(rt->dma_area + frames_to_bytes(rt, period * rt->period_size));
 	u32 *i2s = s->i2s + slot * s->frame_units * UNIT;
 	u8 *frame = s->bsframe;
@@ -202,7 +210,7 @@ static void ali_fill_bs(struct ali_snd *s, struct snd_pcm_runtime *rt, bool read
 
 	memset(i2s, 0, 2 * UNIT);
 	i2s[0] = s->frame_units;
-	ali_next_period(s, rt);
+	ali_next_period(s, rt, ready);
 	wr16(s, I2S_LAST, (s->filled % RING_FRAMES) * s->frame_units);
 	if (!ready)
 		return;				/* no burst: the receiver hears a pause */
@@ -311,11 +319,42 @@ static void ali_hw_stop(struct ali_snd *s)
 	writeb(0x07, s->regs + SND_INT_RS);
 }
 
+/*
+ * Where the engine reads, against frame "played": -1 .. 2 frames on (the ring is told apart that far: played is at most
+ * half a frame early), *off units into that frame.
+ */
+static int ali_ring_at(struct ali_snd *s, unsigned int *off)
+{
+	unsigned int cur = readw(s->regs + I2S_CUR) % s->i2s_units, on = (cur / s->frame_units - s->played) % RING_FRAMES;
+
+	*off = cur % s->frame_units;
+	if (on == RING_FRAMES - 1 && !(*off < 2 && s->filled - s->played == on))	/* (or it has read all there is) */
+		return -1;
+	return on;
+}
+
+/*
+ * The ring frames the engine has finished (to the nearest half), by its own read index.  Counting the sample-count
+ * interrupts instead loses a frame for good whenever two of them come as one (interrupts off for longer than a
+ * period): the ring was then topped up later and later, until the engine ran dry for a moment after every frame (the
+ * sound 0.1 % slow) and played two frames, 43 ms, ahead of the position told to ALSA.
+ */
+static unsigned int ali_ring_done(struct ali_snd *s)
+{
+	unsigned int off;
+	int on = ali_ring_at(s, &off);
+
+	if (on < 0)
+		return 0;
+	return min((unsigned int)on + (off >= s->frame_units / 2), s->filled - s->played);
+}
+
 static irqreturn_t ali_snd_irq(int irq, void *data)
 {
 	struct ali_snd *s = data;
 	struct snd_pcm_substream *sub = NULL;
 	u8 st = readb(s->regs + SND_INT_ST1), ur = readb(s->regs + SND_INT_UR), rs = readb(s->regs + SND_INT_RS);
+	unsigned int n;
 
 	if (!(st | ur | rs))
 		return IRQ_NONE;
@@ -325,11 +364,17 @@ static irqreturn_t ali_snd_irq(int irq, void *data)
 	spin_lock(&s->lock);
 	if (ur && s->sub)
 		s->hw_underruns++;
-	if ((st & 1) && s->sub) {
-		s->played++;
-		if (s->running)
-			ali_top_up(s, s->sub->runtime, true);
-		sub = s->sub;
+	if (s->sub && s->running) {
+		for (n = ali_ring_done(s); n; n--) {
+			/* a silent frame: hw_ptr stays, and ALSA is not told of a period (with a standing pointer it
+			   would take the call for a lost buffer) */
+			if (s->has_data[s->played % RING_FRAMES]) {
+				s->done++;
+				sub = s->sub;
+			}
+			s->played++;
+		}
+		ali_top_up(s, s->sub->runtime, true);
 	}
 	spin_unlock(&s->lock);
 	if (sub)
@@ -417,7 +462,7 @@ static int ali_pcm_close(struct snd_pcm_substream *sub)
 	s->sub = NULL;
 	spin_unlock_irqrestore(&s->lock, flags);
 	if (s->silent || s->bad_bursts || s->hw_underruns)
-		dev_info(s->dev, "%s: %lu periods played as silence (not written in time), %u bursts not AC-3 "
+		dev_info(s->dev, "%s: %lu silent periods (data not written in time), %u bursts not AC-3 "
 			 "or of a bad length, %lu engine underruns\n", s->kind == DEV_BS ? "bypass" : "pcm", s->silent,
 			 s->bad_bursts, s->hw_underruns);
 	s->silent = s->hw_underruns = 0;
@@ -454,6 +499,7 @@ static int ali_pcm_prepare(struct snd_pcm_substream *sub)
 	s->i2s_units = RING_FRAMES * s->frame_units;
 	s->spo_wr = 0;
 	s->played = s->filled = 0;
+	s->done = s->data = 0;
 	s->fill_pos = 0;
 	s->running = false;
 	memset(s->i2s, 0, s->i2s_units * UNIT);
@@ -502,8 +548,21 @@ static snd_pcm_uframes_t ali_pcm_pointer(struct snd_pcm_substream *sub)
 {
 	struct ali_snd *s = snd_pcm_substream_chip(sub);
 	struct snd_pcm_runtime *rt = sub->runtime;
+	unsigned int off;
+	int on;
 
-	return (s->played % rt->periods) * rt->period_size;
+	/* what of the frame playing is out already: SNDRV_PCM_IOCTL_DELAY is to the sample, not to the period */
+	rt->delay = 0;
+	if (s->running && s->filled != s->played) {
+		on = ali_ring_at(s, &off);
+		off = off < 2 ? 0 : (off - 2) * 2;
+		if (on < 0)
+			rt->delay = rt->period_size - off;
+		else if (s->has_data[s->played % RING_FRAMES])
+			rt->delay = -(snd_pcm_sframes_t)min_t(unsigned int, on * rt->period_size + off,
+							      (s->filled - s->played) * rt->period_size);
+	}
+	return (s->done % rt->periods) * rt->period_size;
 }
 
 static struct snd_pcm_ops ali_pcm_ops = {

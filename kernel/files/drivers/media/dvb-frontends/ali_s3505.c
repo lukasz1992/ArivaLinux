@@ -540,7 +540,23 @@ static int tune_tuner(struct s3505_state *s, u32 freq_khz, u32 sym, int *delfreq
 	return 0;
 }
 
-/* channel_change */
+/*
+ * Testing without a dish (tools/satfeed): test_feed=1 reports lock whatever the antenna does, test_tuned tells
+ * what was asked for, and the program gets that transport stream elsewhere and writes it to dvr0.
+ */
+static bool test_feed;
+module_param(test_feed, bool, 0644);
+static unsigned int tune_seq, tune_khz, tune_ksym, tune_s2, tune_18v, tune_tone;
+
+static int test_tuned_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u %u %u %u %u %u\n", tune_seq, tune_khz, tune_ksym, tune_s2, tune_18v, tune_tone);
+}
+static const struct kernel_param_ops test_tuned_ops = { .get = test_tuned_get };
+module_param_cb(test_tuned, &test_tuned_ops, NULL, 0444);
+
+#define TEST_LOCK	(FE_HAS_SIGNAL | FE_HAS_CARRIER | FE_HAS_VITERBI | FE_HAS_SYNC | FE_HAS_LOCK)
+
 static int s3505_set_frontend(struct dvb_frontend *fe)
 {
 	struct s3505_state *s = fe->demodulator_priv;
@@ -550,6 +566,10 @@ static int s3505_set_frontend(struct dvb_frontend *fe)
 
 	if (!p->frequency || !sym)
 		return -EINVAL;
+	tune_khz = p->frequency;
+	tune_ksym = sym;
+	tune_s2 = p->delivery_system == SYS_DVBS2;
+	tune_seq++;
 	/* a new channel: the error counts and the BER of the last one do not carry over */
 	s->ucb = s->ucb_last = 0;
 	s->ber = 0;
@@ -730,6 +750,10 @@ static int s3505_read_status(struct dvb_frontend *fe, enum fe_status *status)
 	u8 st = rd(s, R04_STATUS) & 0x3F;
 
 	*status = 0;
+	if (test_feed) {
+		*status = TEST_LOCK;
+		return 0;
+	}
 	if (st)
 		*status |= FE_HAS_SIGNAL;
 	if (st == LOCKED) {
@@ -800,6 +824,7 @@ static int s3505_set_voltage(struct dvb_frontend *fe, enum fe_sec_voltage v)
 	struct s3505_state *s = fe->demodulator_priv;
 
 	rmw(s, R7C_DISEQC, 0xBF, v == SEC_VOLTAGE_18 ? 0x40 : 0);
+	tune_18v = v == SEC_VOLTAGE_18;
 	return 0;
 }
 
@@ -809,6 +834,7 @@ static int s3505_set_tone(struct dvb_frontend *fe, enum fe_sec_tone_mode t)
 	struct s3505_state *s = fe->demodulator_priv;
 
 	rmw(s, R7C_DISEQC, 0xF8, t == SEC_TONE_ON ? 1 : 0);
+	tune_tone = t == SEC_TONE_ON;
 	return 0;
 }
 

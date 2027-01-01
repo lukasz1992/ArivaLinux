@@ -10,5 +10,8 @@
 size_t pes_scan(const uint8_t *in, size_t in_len, uint8_t *es_buf, size_t *es_n, size_t es_sz,
 		uint64_t *pts, size_t *pts_at, unsigned long *bad_pes, int *full);
 uint64_t pes_ts(const uint8_t *p);
+/* the first / the last time stamp in in[n]; 0: there is none */
+int pes_first(const uint8_t *in, size_t n, uint64_t *pts);
+int pes_newest(const uint8_t *in, size_t n, uint64_t *pts);
 
 #endif

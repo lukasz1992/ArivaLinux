@@ -1,121 +1,14 @@
 /* out: formatted output without stdio (see out.h) */
 #include <string.h>
 #include <unistd.h>
+#include "../aliplay/daemon/pfmt.h"
 #include "out.h"
-
-struct sink {
-	char *p;
-	size_t n, len;		/* room (without the terminator), length so far */
-};
-
-static void put(struct sink *s, char c)
-{
-	if (s->len < s->n)
-		s->p[s->len] = c;
-	s->len++;
-}
-
-/* unsigned 32-bit to text in width (pad ' ' or '0'; left: left-aligned), optional minus sign */
-static void num(struct sink *s, unsigned int v, unsigned int base, int neg, unsigned int width, char pad, int left)
-{
-	char t[12];
-	unsigned int i = 0, len;
-
-	do {
-		unsigned int d = v % base;
-
-		t[i++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
-		v /= base;
-	} while (v);
-	if (left) {
-		len = i + (neg ? 1u : 0u);
-		if (neg)
-			put(s, '-');
-		while (i)
-			put(s, t[--i]);
-		for (; width > len; width--)
-			put(s, ' ');
-		return;
-	}
-	if (neg && pad == '0')
-		put(s, '-');
-	for (; width > i + (neg ? 1u : 0u); width--)
-		put(s, pad);
-	if (neg && pad != '0')
-		put(s, '-');
-	while (i)
-		put(s, t[--i]);
-}
 
 int fmt_vsn(char *dst, size_t n, const char *fmt, va_list ap)
 {
-	struct sink s = { dst, n ? n - 1 : 0, 0 };
+	int l = pf_vsnprintf(dst, n, fmt, ap);
 
-	for (; *fmt; fmt++) {
-		unsigned int width = 0;
-		char pad = ' ';
-		int left = 0;
-
-		if (*fmt != '%') {
-			put(&s, *fmt);
-			continue;
-		}
-		fmt++;
-		for (;; fmt++) {
-			if (*fmt == '-')
-				left = 1;
-			else if (*fmt == '0')
-				pad = '0';
-			else
-				break;
-		}
-		while (*fmt >= '0' && *fmt <= '9')
-			width = width * 10 + (unsigned int)(*fmt++ - '0');
-		while (*fmt == 'l')
-			fmt++;
-		switch (*fmt) {
-		case 'd':
-		case 'i': {
-			int v = va_arg(ap, int);
-
-			num(&s, v < 0 ? 0u - (unsigned int)v : (unsigned int)v, 10, v < 0, width, pad, left);
-			break;
-		}
-		case 'u':
-			num(&s, va_arg(ap, unsigned int), 10, 0, width, pad, left);
-			break;
-		case 'x':
-			num(&s, va_arg(ap, unsigned int), 16, 0, width, pad, left);
-			break;
-		case 'c':
-			put(&s, (char)va_arg(ap, int));
-			break;
-		case 's': {
-			const char *t = va_arg(ap, const char *);
-			size_t l = strlen(t ? t : "(null)");
-
-			for (; !left && width > l; width--)
-				put(&s, ' ');
-			for (t = t ? t : "(null)"; *t; t++)
-				put(&s, *t);
-			for (; left && width > l; width--)
-				put(&s, ' ');
-			break;
-		}
-		case '%':
-			put(&s, '%');
-			break;
-		case 0:
-			fmt--;
-			break;
-		default:		/* unknown: shown as is */
-			put(&s, '%');
-			put(&s, *fmt);
-		}
-	}
-	if (n)
-		dst[s.len < s.n ? s.len : s.n] = 0;
-	return (int)(s.len < s.n ? s.len : s.n);
+	return l < (int)n ? l : n ? (int)n - 1 : 0;
 }
 
 int fmt_sn(char *dst, size_t n, const char *fmt, ...)
@@ -224,4 +117,27 @@ long parse_num(const char *s)
 		v = v * base + d;
 	}
 	return (long)v;
+}
+
+void ctl_quote(char *d, const char *s)
+{
+	static const char hex[] = "0123456789abcdef";
+	const unsigned char *u = (const unsigned char *)s;
+
+	*d++ = '"';
+	for (; *u; u++) {
+		if (*u == '"' || *u == '\\') {
+			*d++ = '\\';
+			*d++ = (char)*u;
+		} else if (*u >= 0x20 && *u < 0x7F) {
+			*d++ = (char)*u;
+		} else {
+			*d++ = '\\';
+			*d++ = 'x';
+			*d++ = hex[*u >> 4];
+			*d++ = hex[*u & 15];
+		}
+	}
+	*d++ = '"';
+	*d = 0;
 }

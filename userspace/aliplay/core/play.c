@@ -19,6 +19,7 @@
 #include "ts.h"
 #include "dmx.h"
 #include "dvr_pump.h"
+#include "es_feed.h"
 #include "tsrc.h"
 #include "audio.h"
 #include "play.h"
@@ -29,6 +30,7 @@
 #include "vmem.h"
 #include "audio_dec.h"
 #include "info.h"
+#include "remote.h"
 
 
 /* m2vplay (built as a library) */
@@ -73,8 +75,10 @@ static int start_thread(pthread_t *t, void *(*fn)(void *), void *arg, size_t sta
 
 static int64_t paused_clk = -1;	/* no sound steering the clock: where play_pause() held it */
 static volatile int src_seekable;	/* a file (not the tuner) is playing */
+static volatile int src_timed;		/* a film that comes as a stream: it has a position all the same */
 static volatile int64_t seek_to_ms;	/* the target of the seek in progress */
 static volatile int64_t seek_base_ms;	/* where the source (re)started: the position until the clock runs */
+static volatile int64_t seek_shown = -1;	/* a seek under way: its target is the position until the new clock runs */
 #define MASK33	0x1FFFFFFFFULL
 
 void play_reset(void)
@@ -83,10 +87,11 @@ void play_reset(void)
 	pause_req = 0;
 	seek_req = 0;
 	user_stop = 0;
-	src_seekable = 0;
+	src_seekable = src_timed = 0;
 	src_dur_ms = -1;
 	play_vpid = play_apid = -1;
 	seek_base_ms = 0;
+	seek_shown = -1;
 	audio_clock_pts = -1;
 	paused_clk = -1;
 	disp_audio_master = 0;		/* (set again once the new source's audio thread runs) */
@@ -121,13 +126,15 @@ int play_seek(int64_t ms)
 {
 	int64_t d = src_dur_ms;
 
-	if (!src_seekable || stop_req || user_stop)
+	/* (one more seek while the pipeline still stops for the last: the newer target is taken) */
+	if (!src_seekable || (stop_req && !seek_req) || user_stop)
 		return -1;
 	if (ms < 0)
 		ms = 0;
 	if (d > 0 && ms > d)
 		ms = d;
 	seek_to_ms = ms;
+	seek_shown = ms;
 	seek_req = 1;
 	stop_req = 1;			/* the threads end; play_run() begins again with seek_to_ms */
 	play_pause(0);			/* (a seek goes on playing) */
@@ -139,8 +146,13 @@ int64_t play_pos_ms(void)
 {
 	int64_t c = disp_clock(), d;
 
-	if (!src_seekable)
+	if (!src_seekable && !src_timed)
 		return -1;
+	if (seek_shown >= 0) {
+		if (seek_req || (c < 0 && audio_clock_pts < 0))	/* (sound alone has only the latter) */
+			return seek_shown;
+		seek_shown = -1;
+	}
 	if (c < 0)
 		c = audio_clock_pts;
 	if (c < 0)
@@ -179,10 +191,10 @@ static int pick_audio_type(uint8_t t)
 
 /* sound only (vpid=0): no decoder, no picture; the feeder paces the file by its PCR and the sound plays as it comes
    (no video clock to follow).  src NULL: the tuner's stream, until stopped.  Closes src. */
-static int audio_only(struct tsrc *src, uint16_t apid)
+static int audio_only(struct tsrc *src, uint16_t apid, int reserve)
 {
 	struct feeder fd_feed;
-	struct audio au = { .dmx = -1, .type = type_of(apid) };
+	struct audio au = { .dmx = -1, .type = type_of(apid), .reserve = src ? 0 : reserve, .live = !src };
 	pthread_t feed_th, audio_th;
 	int have_audio = 0, rc = 1;
 	const uint16_t keep[] = { 0, pmt_pid, pcr_pid, apid };
@@ -234,7 +246,7 @@ out:
 /* PSI of the tuner's stream: the PAT, then the PMT of each programme until one holds the PIDs asked for (auto: the
    first programme with a stream of that kind; a PID must be in the PMT, it gives the stream type).  0: found, with
    streams[], pmt_pid and pcr_pid set; buf: the PMT section, for the audio language */
-static int live_psi(uint16_t vpid, uint16_t apid, uint8_t *buf, size_t size, int *pmt_len)
+static int live_psi(uint16_t pmt, uint16_t vpid, uint16_t apid, uint8_t *buf, size_t size, int *pmt_len)
 {
 	uint8_t pat[1024];
 	int n = -1, len;
@@ -248,8 +260,10 @@ static int live_psi(uint16_t vpid, uint16_t apid, uint8_t *buf, size_t size, int
 	len = ((pat[1] & 0x0f) << 8 | pat[2]) + 3;
 	if (len > n)
 		return -1;
-	for (int i = 8; i + 4 <= len - 4 && !stop_req; i += 4) {
-		uint16_t prog = (uint16_t)(pat[i] << 8 | pat[i + 1]), pid = (uint16_t)((pat[i + 2] & 0x1f) << 8 | pat[i + 3]);
+	/* the PMT the caller names first: each one that does not come costs 1.5 s, and a network stream may hold only that */
+	for (int i = pmt ? 4 : 8; i + 4 <= len - 4 && !stop_req; i += 4) {
+		uint16_t prog = i < 8 ? 1 : (uint16_t)(pat[i] << 8 | pat[i + 1]);
+		uint16_t pid = i < 8 ? pmt : (uint16_t)((pat[i + 2] & 0x1f) << 8 | pat[i + 3]);
 		int m;
 
 		if (!prog)
@@ -267,7 +281,7 @@ static int live_psi(uint16_t vpid, uint16_t apid, uint8_t *buf, size_t size, int
 			continue;			/* not this programme */
 		pmt_pid = pid;
 		*pmt_len = m;
-		printf("tsplay: live: program %u, PMT PID 0x%04x\n", prog, pid);
+		printf("tsplay: live: program %u, PMT PID 0x%04x\n", buf[3] << 8 | buf[4], pid);
 		return 0;
 	}
 	fprintf(stderr, "tsplay: live: no programme with these PIDs\n");
@@ -276,9 +290,11 @@ static int live_psi(uint16_t vpid, uint16_t apid, uint8_t *buf, size_t size, int
 
 static int play_body(const char *file, const struct play_opts *o, int64_t start_ms)
 {
+	struct es_feed es_feed = { NULL, -1 };
+	int direct = 0, feeding = 0;
 	uint16_t vpid = o->vpid, apid = o->apid;
 	struct feeder fd_feed;
-	struct audio au = { .dmx = -1 };
+	struct audio au = { .dmx = -1, .reserve = o->live ? o->reserve : 0, .live = o->live };
 	pthread_t feed_th, audio_th;
 	struct stat sb;
 	struct tsrc *src = NULL;
@@ -309,7 +325,7 @@ static int play_body(const char *file, const struct play_opts *o, int64_t start_
 			play_err = "out of memory";
 			return 1;
 		}
-		if (live_psi(vpid, apid, pmt->buf, sizeof(pmt->buf), &pmt_len)) {
+		if (live_psi(o->pmt, vpid, apid, pmt->buf, sizeof(pmt->buf), &pmt_len)) {
 			free(pmt);
 			if (stop_req)
 				return 0;
@@ -320,28 +336,52 @@ static int play_body(const char *file, const struct play_opts *o, int64_t start_
 		free(pmt);
 		goto psi_done;
 	}
-	ts = open(file, O_RDONLY | O_NOFOLLOW);
-	if (ts < 0) { perror(file); return 1; }
-	if (fstat(ts, &sb) < 0 || !S_ISREG(sb.st_mode)) {
-		fprintf(stderr, "tsplay: %s: not a file\n", file);
-		close(ts);
-		return 1;
-	}
+	if (o->stream) {
+		ts = dup(o->stream - 1);
+		if (ts < 0) {
+			src = NULL;
+		} else if (o->stream2) {
+			int au_fd = dup(o->stream2 - 1);
 
-	src = tsrc_open(ts);		/* (the format: TS 188 / 192 / 204, MP4, PS, MP3, WAV; the file is the source's now) */
+			src = au_fd < 0 ? NULL : tsrc_fmp4_open(ts, au_fd, NULL, 0);
+			if (!src && au_fd >= 0)
+				close(au_fd);
+		} else if (remote_is(ts)) {	/* a file all the same, only somewhere else */
+			remote_use(ts);
+			tsrc_err = NULL;
+			src = tsrc_mp4_open(ts);
+			if (src)
+				src->net = 1;
+		} else {
+			src = tsrc_stream_open(ts);
+		}
+	} else {
+		ts = open(file, O_RDONLY | O_NOFOLLOW);
+		if (ts < 0) { perror(file); return 1; }
+		if (fstat(ts, &sb) < 0 || !S_ISREG(sb.st_mode)) {
+			fprintf(stderr, "tsplay: %s: not a file\n", file);
+			close(ts);
+			return 1;
+		}
+		src = tsrc_open(ts);		/* (the format: TS 188 / 192 / 204, MP4, PS, MP3, WAV; the file is the source's now) */
+	}
 	if (!src) {
+		if (stop_req) {			/* a stop while the stream's first bytes were awaited */
+			close(ts);
+			return 0;
+		}
 		fprintf(stderr, "tsplay: %s: %s\n", file, tsrc_err ? tsrc_err : "unknown file format");
 		play_err = tsrc_err ? tsrc_err : "unknown file format";
 		close(ts);
 		return 1;
 	}
 	{
-		struct psi *pat = calloc(2, sizeof(*pat)), *pmt = pat + 1;
+		struct psi_find *find = calloc(1, sizeof(*find));
 		uint8_t *blk = malloc(64 * TS);
 		size_t bi = 0, bn = 0;
 
-		if (!pat || !blk) {
-			free(pat);
+		if (!find || !blk) {
+			free(find);
 			free(blk);
 			play_err = "out of memory";
 			src_close(src);
@@ -361,16 +401,12 @@ static int play_body(const char *file, const struct play_opts *o, int64_t start_
 			pkt = blk + bi;
 			bi += TS;
 			if (pkt[0] != 0x47) continue;
-			if (pid_of(pkt) == 0 && psi_feed(pat, pkt)) parse_pat(pat->buf, pat->len);
-			if (pmt_pid != 0xffff && pid_of(pkt) == pmt_pid && psi_feed(pmt, pkt)) {
-				parse_pmt(pmt->buf, pmt->len);
-				if (nstreams)
-					break;
-			}
+			if (psi_find(find, pkt))
+				break;
 		}
 		if (nstreams)		/* the audio PID picked below: its language, for "event info audio" */
-			info_pmt_lang(pmt->buf, pmt->len, apid == PLAY_PID_AUTO ? pick(1) : apid, au.lang);
-		free(pat);
+			info_pmt_lang(find->pmt.buf, find->pmt.len, apid == PLAY_PID_AUTO ? pick(1) : apid, au.lang);
+		free(find);
 		free(blk);
 	}
 	if (!nstreams) {
@@ -432,10 +468,11 @@ psi_done:
 			at = 0;
 		}
 		seek_base_ms = at;
-		src_seekable = 1;
+		src_seekable = (!o->stream || src->net) && !src->noseek;
+		src_timed = o->stream2 != 0;
 	}
 	if (!vpid)
-		return audio_only(src, apid);
+		return audio_only(src, apid, o->reserve);
 
 	/* from here every way out goes through `out`: the threads are stopped and joined, the devices closed */
 	/* decoder: the stream buffer first (ALLOC detaches a ring), then the ring; the decoder takes the frame stores when
@@ -454,12 +491,21 @@ psi_done:
 		}
 	}
 
-	/* dvr0 for writing switches DMX0's input to the TS generator (live: the demod's stays) */
-	if (!o->live && (fd_feed.dvr = open_dvr()) < 0) { perror("dvr0"); goto out; }
-	vdmx = pes_filter(vpid, 1);
-	if (vdmx < 0) goto out;
+	/* a stream of two fragmented MP4 pipes: no TS in between (/tmp/ts-path: as before, to compare) */
+	direct = o->stream2 && vtype == 0x1b && (!apid || type_of(apid) == 0x0f) && access("/tmp/ts-path", F_OK);
+	printf("tsplay: %s\n", direct ? "fMP4 straight to the decoders" : "through the demux");
+	if (!direct) {
+		/* dvr0 for writing switches DMX0's input to the TS generator (live: the demod's stays) */
+		if (!o->live && (fd_feed.dvr = open_dvr()) < 0) { perror("dvr0"); goto out; }
+		vdmx = pes_filter(vpid, 1);
+		if (vdmx < 0) goto out;
+	}
 	if (apid) {
-		au.dmx = pes_filter(apid, 0);
+		int p[2] = { -1, -1 };
+
+		if (direct && !pipe2(p, O_CLOEXEC | O_NONBLOCK))
+			es_feed.audio = p[1];
+		au.dmx = direct ? p[0] : pes_filter(apid, 0);
 		au.type = type_of(apid);
 		au.sync = 1;
 		if (au.dmx >= 0 && pick_audio_type(au.type)) {
@@ -482,10 +528,13 @@ psi_done:
 				fd_feed.keep[keep[i] >> 3] |= (uint8_t)(1 << (keep[i] & 7));
 	}
 	fd_feed.h264 = vtype == 0x1b;
-	if (!o->live && start_thread(&feed_th, feeder_main, &fd_feed, FEED_STACK)) {
+	es_feed.src = src;
+	if (!o->live && start_thread(&feed_th, direct ? es_feeder_main : feeder_main,
+				     direct ? (void *)&es_feed : (void *)&fd_feed, FEED_STACK)) {
 		perror("tsplay: feeder thread");
 		goto out;
 	}
+	feeding = direct;
 	/* the feeder owns dvr0 now (it closes it) */
 
 	disp_on = 1;
@@ -505,6 +554,8 @@ out:
 	video_done = 1;			/* the audio thread ends when its input runs dry */
 	if (have_audio)
 		pthread_join(audio_th, NULL);
+	if (!feeding && es_feed.audio >= 0)
+		close(es_feed.audio);
 	if (au.dmx >= 0)
 		close(au.dmx);
 	if (fd_feed.dvr >= 0)
@@ -546,6 +597,7 @@ int play_run(const char *file, const struct play_opts *o)
 		if (!seek_req || user_stop)
 			break;
 		start = seek_to_ms;
+		audio_clock_pts = -1;
 		seek_req = 0;
 		stop_req = 0;
 		if (user_stop)		/* (play_stop() between the test above and the clear: its stop_req is gone, user_stop is not) */
@@ -553,6 +605,7 @@ int play_run(const char *file, const struct play_opts *o)
 		play_err = NULL;
 		video_done = 0;
 	}
+	remote_use(-1);
 	disp_close();			/* (a seek that ended in an error left the layer on) */
 	if (!rc && play_err)
 		rc = 1;			/* ended early on an error (a read error, say): not "played to its end" */

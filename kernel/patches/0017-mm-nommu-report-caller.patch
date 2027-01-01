@@ -1,0 +1,49 @@
+mm/nommu: say who asked when a mapping cannot be allocated.
+
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -1130,4 +1130,38 @@
+ }
+ 
++#ifdef CONFIG_MIPS
++/*
++ * Who asked for the block that there is not: the place of the system call, ra, and what on the user's stack looks
++ * like a return address (it follows a call instruction), all as offsets from the start of the program's text, for
++ * addr2line on the program before it was stripped.  Old frames leave some on the stack that are not on the way here.
++ */
++static void report_caller(void)
++{
++	struct pt_regs *regs = current_pt_regs();
++	unsigned long text = current->mm->start_code, end = current->mm->end_code;
++	unsigned long sp = regs->regs[29] & ~3UL, v;
++	u32 insn;
++	int i, n = 0;
++
++	if (!current->mm->start_code)
++		return;
++	pr_err("alloc: at +%lx ra +%lx, stack:", regs->cp0_epc - text, regs->regs[31] - text);
++	for (i = 0; i < 2048 && n < 16; i++, sp += 4) {
++		if (get_user(v, (unsigned long __user *)sp))
++			break;
++		if (v < text + 8 || v >= end || (v & 3) || get_user(insn, (u32 __user *)(v - 8)))
++			continue;
++		/* jal, jalr, bal */
++		if (insn >> 26 != 3 && (insn & 0xfc00003f) != 9 && insn >> 16 != 0x0411)
++			continue;
++		pr_cont(" +%lx", v - text);
++		n++;
++	}
++	pr_cont("\n");
++}
++#else
++static inline void report_caller(void) { }
++#endif
++
+ /*
+  * set up a private mapping or an anonymous shared mapping
+@@ -1228,4 +1262,5 @@
+ 	pr_err("Allocation of length %lu from process %d (%s) failed\n",
+ 	       len, current->pid, current->comm);
++	report_caller();
+ 	show_free_areas(0);
+ 	return -ENOMEM;

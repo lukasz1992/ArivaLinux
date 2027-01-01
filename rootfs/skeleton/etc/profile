@@ -2,3 +2,5 @@
 # The shell history goes to tmpfs: /root is in the overlay, every write there wears the jffs2 flash.
 # (busybox hush reads HISTFILE after this file, when it sets up line editing)
 export HISTFILE=/tmp/.hush_history
+# a coloured prompt: who@host in green, the directory in blue (\[ \] keep the line editor's idea of the width)
+export PS1='\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '

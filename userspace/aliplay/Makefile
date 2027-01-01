@@ -17,23 +17,28 @@ comma := ,
 LDFLAGS ?= -s $(if $(LTO),$(LTO) -Wl$(comma)--gc-sections)
 LDLIBS = -lpthread
 PFMT = -include daemon/pfmt.h	# printf & co. of every object: integer-only (daemon/pfmt.h)
-INC = -Idecoders -Idemux -Isources -Isinks/video -Isinks/audio -Icore -Idaemon
+# the drivers' interface (ali-ve.h, ali-vpo.h) is the kernel's own copy
+UAPI = ../../kernel/files/include/uapi/linux
+INC = -I$(UAPI) -Idecoders -Idemux -Isources -Isinks/video -Isinks/audio -Icore -Idaemon
 
 DEC = decoders/mp2.c decoders/mp2_tab.c decoders/synth32.c decoders/ac3.c decoders/ac3_tab.c decoders/aac.c decoders/aac_sbr.c decoders/aac_ps.c decoders/aac_tab.c \
       decoders/mp3.c decoders/mp3_tab.c decoders/audio_dec.c
 DEMUX = demux/ts.c demux/dmx.c demux/pes.c
-SRC = sources/dvr_pump.c sources/tsmux.c sources/tsrc.c sources/tsrc_ts.c sources/mp4.c sources/ps.c sources/mp3_src.c \
-      sources/wav.c
+SRC = sources/dvr_pump.c sources/es_feed.c sources/remote.c sources/tsmux.c sources/tsrc.c sources/tsrc_ts.c sources/mp4.c sources/ps.c sources/mp3_src.c \
+      sources/wav.c sources/stream.c
 VIDEO = sinks/video/avc.c sinks/video/avc_dpb.c sinks/video/disp.c sinks/video/ring.c sinks/video/vmem.c sinks/video/hwdbg.c \
         sinks/video/m2vplay.c
 AUDIO = sinks/audio/alsa.c
-CORE = core/state.c core/aclock.c core/audio.c core/play.c core/info.c
+CORE = core/state.c core/aclock.c core/pace.c core/audio.c core/play.c core/info.c
 PLAYER = $(DEC) $(DEMUX) $(SRC) $(VIDEO) $(AUDIO) $(CORE)
 
 REST = $(filter-out $(DEC),$(PLAYER)) daemon/aliplayerd.c daemon/pfmt.c
 OBJ_DEC = $(patsubst %.c,build/%.o,$(DEC))
 OBJ_REST = $(patsubst %.c,build/%.o,$(REST))
 OBJ_CLIENT = build/daemon/aliplay.o
+# the daemon's own malloc and mmap (common/arena.h): without LTO, the definitions must stay as they are
+OBJ_ARENA = build/arena.o build/arena_malloc.o
+WRAP = -Wl,--wrap=__mmap,--wrap=__munmap,--wrap=__unmapself
 DEPS = $(OBJ_DEC:.o=.d) $(OBJ_REST:.o=.d) $(OBJ_CLIENT:.o=.d)
 
 all: aliplayerd aliplay
@@ -50,8 +55,12 @@ build/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(WARN) $(OPT_REST) $(PFMT) $(INC) -MMD -MP -c -o $@ $<
 
-aliplayerd: $(OBJ_DEC) $(OBJ_REST)
-	$(CC) $(LDFLAGS) -o $@ $(OBJ_DEC) $(OBJ_REST) $(LDLIBS)
+$(OBJ_ARENA): build/%.o: ../common/%.c ../common/arena.h
+	@mkdir -p $(dir $@)
+	$(CC) $(WARN) -Os -ffunction-sections -c -o $@ $<
+
+aliplayerd: $(OBJ_DEC) $(OBJ_REST) $(OBJ_ARENA)
+	$(CC) $(LDFLAGS) $(WRAP) -o $@ $(OBJ_DEC) $(OBJ_REST) $(OBJ_ARENA) $(LDLIBS)
 
 aliplay: $(OBJ_CLIENT) build/daemon/pfmt.o
 	$(CC) $(LDFLAGS) -o $@ $(OBJ_CLIENT) build/daemon/pfmt.o

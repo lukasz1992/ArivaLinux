@@ -1,14 +1,13 @@
 #!/bin/sh
 # run.sh: builds the host test of decoders/mp3.c and runs it on a set of encoded files; the references are ffmpeg's
 # decoding (the same bitstreams).  Prints PASS/FAIL per file (SNR >= 75 dB), then the fuzz and timing runs.
-# The files and the build go to $MP3_WORK (default /mnt/temp/alisdk/mp3/work), never /tmp.
+# The files and the build go to $MP3_WORK (default /var/tmp/alisdk/mp3/work), never /tmp.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 DEC=$(cd "$HERE/../../decoders" && pwd)
-WORK=${MP3_WORK:-/mnt/temp/alisdk/mp3/work}
-P=/mnt/bookworm/opt/media/usr
-L=$P/lib/x86_64-linux-gnu
-export LD_LIBRARY_PATH=$L:$L/pulseaudio
+WORK=${MP3_WORK:-/var/tmp/alisdk/mp3/work}
+P=${FFMPEG_PREFIX:-/usr}			# the directory with bin/ffmpeg and bin/ffprobe
+[ "$P" = /usr ] || { L=$P/lib/x86_64-linux-gnu; export LD_LIBRARY_PATH=$L:$L/pulseaudio; }
 FF=$P/bin/ffmpeg
 FFOPT="-hide_banner -loglevel error"
 mkdir -p "$WORK/set" || exit 2

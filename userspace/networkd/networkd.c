@@ -11,7 +11,7 @@
  *     (optional MFP), own supplicant (wpa.c), GTK rekey, reconnect after a disconnect;
  *   - address: own DHCP client (dhcp.c) or the static settings; ioctl (netcfg.c), resolv.conf.
  * WEP, TKIP and WPA1 are not supported (such saved networks are skipped).
- *   - control: the UNIX socket /run/networkd.sock (ctl.c, protocol in proto.h; client: network.c) in the same
+ *   - control: the UNIX socket /run/networkd.sock (../common/ctl.c, protocol in proto.h) in the same
  *     poll() loop, no threads: status, scan, saved networks, connect/disconnect, DHCP/static, interface
  *     choice, adding and forgetting networks, reload, events.  Changes are written to networkd.conf (only when the
  *     text changes; the flash settings are never written).  The snapshot file /run/networkd.status stays as it was.
@@ -61,8 +61,14 @@
 #define ENC_WPA2_AES	6
 #define ENC_WPA2_MIXED	8			/* WPA2PSK_TKIPAES: we use CCMP */
 
-struct ap { char ssid[33]; uint32_t enc; char key[137]; uint8_t pmk[32]; };	/* enc: ENC_NONE (no key) or ENC_WPA2_AES (a
-									   key): the method is chosen per AP when connecting */
+struct ap {
+	char ssid[33];
+	uint32_t enc;				/* ENC_NONE (no key) or ENC_WPA2_AES (a key): the method is chosen per AP when connecting */
+	char key[137];
+	uint8_t pmk[32];
+	uint8_t strong;				/* SAE / OWE worked here once, or its AP sent a Transition Disable KDE: never
+						 * WPA2-PSK / open again (wpa3N= in networkd.conf; "add" clears it) */
+};
 struct cfg {
 	unsigned n;				/* imported: the flash record size; 0 from networkd.conf */
 	char iface[8];				/* "": auto; "eth0" or "wlanN": only that one */
@@ -72,6 +78,8 @@ struct cfg {
 	char name[33];
 	int n_ap;
 	struct ap ap[MAX_AP];
+	int joined;				/* "join": the number of the network that is never saved, 0: none */
+	struct ap kept;				/* the saved one whose place it has taken (ssid "": none) */
 };
 
 static int show;
@@ -369,6 +377,14 @@ static int conf_line(char *l, int no, struct cfg *c, struct confst *cs)
 			goto bad;
 		a.enc = a.key[0] ? ENC_WPA2_AES : ENC_NONE;
 		ap_put(c, cs, nr, &a, no, k);
+	} else if (!strncmp(k, "wpa3", 4) && k[4] >= '1' && k[4] <= '9' && strspn(k + 4, "0123456789") == strlen(k + 4)) {
+		int nr = atoi(k + 4);
+
+		if (strcmp(v, "yes") && strcmp(v, "no"))
+			goto bad;
+		for (int i = 0; i < c->n_ap; i++)
+			if (cs->nr[i] == nr)
+				c->ap[i].strong = v[0] == 'y';
 	} else {
 		warn("networkd: %s:%d: unknown key %s: ignored\n", conf_path, no, k);
 		return -1;
@@ -453,7 +469,7 @@ static int conf_save(const struct cfg *c)
 	static char t[8192];
 	char a[4][16], q[4 * 136 + 3], tmp[128];
 	size_t n = 0;
-	int fd, i;
+	int fd, i, nr = 0;
 
 	nc_ipstr(c->ip, a[0]); nc_ipstr(c->mask, a[1]); nc_ipstr(c->gw, a[2]); nc_ipstr(c->dns[0], a[3]);
 	n = addf(t, n, sizeof(t),
@@ -471,7 +487,9 @@ static int conf_save(const struct cfg *c)
 		"# wifiN=SSID [KEY]       saved Wi-Fi networks, tried in the order of N (at most %d).  With a KEY (passphrase,\n"
 		"#                        8..63 characters) the strongest the AP offers: WPA3-SAE, WPA2-PSK with MFP,\n"
 		"#                        WPA2-PSK; without: OWE, open.  A value with blanks in \"...\" (\\\" and \\\\ inside;\n"
-		"#                        \\xHH for a byte outside 0x20..0x7E); without quotes it ends at the first blank.\n",
+		"#                        \\xHH for a byte outside 0x20..0x7E); without quotes it ends at the first blank.\n"
+		"# wpa3N=yes              written once WPA3-SAE / OWE has worked with network N: WPA2-PSK / open are refused\n"
+		"#                        there from then on (delete the line, or add the network again, if the AP has lost it)\n",
 		MAX_AP);
 	n = addf(t, n, sizeof(t), "name=%s\niface=%s\n%s\naddress=%s\nip=%s\nmask=%s\ngw=%s\ndns=%s", c->name,
 		 c->iface[0] ? c->iface : "auto",
@@ -483,13 +501,17 @@ static int conf_save(const struct cfg *c)
 	}
 	n = addf(t, n, sizeof(t), "\n");
 	for (i = 0; i < c->n_ap; i++) {
-		ctl_quote(q, c->ap[i].ssid);
-		n = addf(t, n, sizeof(t), "wifi%d=%s", i + 1, q);
-		if (c->ap[i].key[0]) {
-			ctl_quote(q, c->ap[i].key);
+		const struct ap *a = i + 1 == c->joined ? &c->kept : &c->ap[i];
+
+		if (!a->ssid[0])
+			continue;		/* joined for this run only */
+		ctl_quote(q, a->ssid);
+		n = addf(t, n, sizeof(t), "wifi%d=%s", ++nr, q);
+		if (a->key[0]) {
+			ctl_quote(q, a->key);
 			n = addf(t, n, sizeof(t), " %s", q);
 		}
-		n = addf(t, n, sizeof(t), "\n");
+		n = addf(t, n, sizeof(t), a->strong ? "\nwpa3%d=yes\n" : "\n", nr);
 	}
 	if (n >= sizeof(t))
 		return -1;
@@ -563,8 +585,7 @@ static struct {
 	time_t ctl_retry, scan_until;	/* control socket retry; end of the wait for a "scan" */
 #ifdef WPA_EXT_AKM
 	unsigned no_ext;		/* saved networks whose SAE / OWE attempts failed: WPA2-PSK / open for them until the link is up */
-	unsigned ext_ok;		/* saved networks seen with a working SAE / OWE or a Transition Disable KDE: never WPA2-PSK /
-					 * open again (until networkd restarts) */
+	int strong_new;			/* an ap.strong was set: networkd.conf is written when the link is up */
 	uint8_t ext_fails[MAX_AP];	/* consecutive SAE / OWE failures that count toward the fallback */
 	int ext;			/* the attempt in progress is SAE or OWE (a failure may fall back) */
 #endif
@@ -739,7 +760,7 @@ static void dhcp_event(int ev)
  * handshake (an offline dictionary attack on the password) or an unencrypted link. */
 static int bss_akm(int i, const struct ap *a, const struct bss *b)
 {
-	int ext = !(st.no_ext & 1u << i), only = !!(st.ext_ok & 1u << i);
+	int ext = !(st.no_ext & 1u << i), only = a->strong;
 	int psk = b->rsn_ok && b->akm;		/* a WPA2-PSK fallback exists (open: no privacy bit) */
 
 	if (only || (a->enc == ENC_NONE ? b->privacy : !psk))
@@ -794,7 +815,7 @@ static void ext_fail(int how)
 	if (!st.ext)
 		return;
 	st.ext = 0;
-	if (how == EXT_NOCOUNT || (st.ext_ok & 1u << i))
+	if (how == EXT_NOCOUNT || st.c.ap[i].strong)
 		return;
 	if (how == EXT_COUNT && ++st.ext_fails[i] < EXT_TRIES) {
 		say("wifi: WPA3/OWE attempt failed (%d of %d)\n", st.ext_fails[i], EXT_TRIES);
@@ -807,7 +828,8 @@ static void ext_fail(int how)
 /* SAE / OWE worked for the current network (or its AP sent Transition Disable): no fallback from now on */
 static void ext_good(void)
 {
-	st.ext_ok |= 1u << st.cur;
+	if (!st.c.ap[st.cur].strong)
+		st.c.ap[st.cur].strong = st.strong_new = 1;
 }
 
 /* the link is up */
@@ -818,6 +840,9 @@ static void ext_link_up(void)
 	st.no_ext = 0;				/* SAE / OWE are tried again at the next connect */
 	memset(st.ext_fails, 0, sizeof(st.ext_fails));
 	st.ext = 0;
+	if (st.strong_new)
+		conf_save(&st.c);
+	st.strong_new = 0;
 }
 #endif
 
@@ -1814,11 +1839,11 @@ static void cmd_connect(struct ctl_client *k, const char *arg)
 		return;
 	}
 	if (*arg) {
-		if (v >= 1 && v <= st.c.n_ap)
-			i = (int)v - 1;
-		for (int j = 0; i < 0 && j < st.c.n_ap; j++)
+		for (int j = 0; i < 0 && j < st.c.n_ap; j++)	/* a name first: it may be all digits */
 			if (!strcmp(st.c.ap[j].ssid, arg))
 				i = j;
+		if (i < 0 && v >= 1 && v <= st.c.n_ap)
+			i = (int)v - 1;
 		if (i < 0) {
 			ctl_end(k, "err connect: no such saved network (see list)");
 			return;
@@ -1839,7 +1864,7 @@ static void cmd_connect(struct ctl_client *k, const char *arg)
 }
 
 /* "join SSID PASSPHRASE": a WPA2 / WPA3 network for this run only (RAM: nothing is stored, the passphrase is never printed).
- * It takes a free saved slot or replaces the last one (a restart of networkd brings the stored ones back) and connects to
+ * It takes a free slot or the last one's place (which comes back with "forget" or a restart of networkd) and connects to
  * it; SAE is used when the AP offers it (bss_akm).  The passphrase is the last word: an SSID may hold spaces, it may not. */
 static void cmd_join(struct ctl_client *k, char *arg)
 {
@@ -1860,7 +1885,16 @@ static void cmd_join(struct ctl_client *k, char *arg)
 		ctl_end(k, "err join: SSID 1..32 characters, passphrase 8..63");
 		return;
 	}
-	i = st.c.n_ap < MAX_AP ? st.c.n_ap++ : MAX_AP - 1;
+	if (st.c.joined) {			/* the place of the one joined before */
+		i = st.c.joined - 1;
+	} else if (st.c.n_ap < MAX_AP) {
+		i = st.c.n_ap++;
+		memset(&st.c.kept, 0, sizeof(st.c.kept));
+	} else {
+		i = MAX_AP - 1;
+		st.c.kept = st.c.ap[i];
+	}
+	st.c.joined = i + 1;
 	a = &st.c.ap[i];
 	memset(a, 0, sizeof(*a));
 	memcpy(a->ssid, arg, strlen(arg));		/* (the lengths are checked above; a was cleared) */
@@ -1869,7 +1903,6 @@ static void cmd_join(struct ctl_client *k, char *arg)
 	wpa_pmk(a->key, (const uint8_t *)a->ssid, strlen(a->ssid), a->pmk);	/* (the PBKDF2: about a second) */
 #ifdef WPA_EXT_AKM
 	st.no_ext &= ~(1u << i);
-	st.ext_ok &= ~(1u << i);
 	st.ext_fails[i] = 0;
 #endif
 	say("control: join network %d (RAM only)\n", i + 1);
@@ -1935,13 +1968,15 @@ static void cmd_add(struct ctl_client *k, char *arg)
 	}
 	for (i = 0; i < st.c.n_ap && strcmp(st.c.ap[i].ssid, a.ssid); i++)
 		;
-	if (i == MAX_AP) {
+	if (i == MAX_AP || (i + 1 == st.c.joined && st.c.kept.ssid[0])) {
 		ctl_end(k, "err add: %d networks saved already (forget one)", MAX_AP);
 		return;
 	}
 	if (st.pmk_ok)
 		pmk_one(&a);			/* else the first Wi-Fi attach computes them all */
 	st.c.ap[i] = a;
+	if (i + 1 == st.c.joined)
+		st.c.joined = 0;		/* saved from now on */
 	if (i == st.c.n_ap)
 		st.c.n_ap++;
 	conf_save(&st.c);
@@ -1959,9 +1994,23 @@ static void cmd_forget(struct ctl_client *k, const char *arg)
 		ctl_end(k, "err forget: no such saved network (see list)");
 		return;
 	}
-	memmove(&st.c.ap[i], &st.c.ap[i + 1], sizeof(st.c.ap[0]) * (size_t)(st.c.n_ap - i - 1));
-	st.c.n_ap--;
-	memset(&st.c.ap[st.c.n_ap], 0, sizeof(st.c.ap[0]));
+	if (i + 1 == st.c.joined && st.c.kept.ssid[0]) {	/* the saved one has its place again */
+		st.c.ap[i] = st.c.kept;
+		st.c.joined = 0;
+		memset(&st.c.kept, 0, sizeof(st.c.kept));
+	} else {
+		memmove(&st.c.ap[i], &st.c.ap[i + 1], sizeof(st.c.ap[0]) * (size_t)(st.c.n_ap - i - 1));
+		st.c.n_ap--;
+		memset(&st.c.ap[st.c.n_ap], 0, sizeof(st.c.ap[0]));
+		if (st.c.joined)
+			st.c.joined = i + 1 == st.c.joined ? 0 : st.c.joined - (i + 1 < st.c.joined);
+		if (st.cur > i)
+			st.cur--;		/* the network in use has moved up */
+	}
+#ifdef WPA_EXT_AKM
+	st.no_ext = 0;				/* (they went by number) */
+	memset(st.ext_fails, 0, sizeof(st.ext_fails));
+#endif
 	st.pref = -1;
 	conf_save(&st.c);
 	say("control: forget network %d\n", i + 1);
@@ -2195,6 +2244,7 @@ int main(int argc, char **argv)
 		int n = 0, to = 1000, nfix, acc = 0;
 
 		if (st.ctl < 0 && mono() >= st.ctl_retry) {	/* not fatal: the network comes up without it */
+			mkdir("/run", 0755);
 			if ((st.ctl = ctl_open(sock)) < 0) {
 				warn("networkd: control socket %s: %s (retry in 10 s)\n", sock, strerror(errno));
 				st.ctl_retry = mono() + 10;

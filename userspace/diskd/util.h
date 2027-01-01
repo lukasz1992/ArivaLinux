@@ -7,10 +7,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 
-/* the formatter: %s %c %d %u %llu %%; output cut to n (NUL-terminated when n > 0); returns the full length */
-int vfmt(char *b, size_t n, const char *f, va_list ap);
-int fmt(char *b, size_t n, const char *f, ...);
-void say(const char *f, ...);			/* stderr: the text and a newline */
+#include "fmt.h"		/* ../common: vfmt(), fmt(), say() */
 
 /* strerror() of the errnos diskd meets; "errno N" for the others (one static buffer: not reentrant) */
 const char *errstr(int e);

@@ -1,0 +1,37 @@
+ALi C3503D: align the frame before the TX descriptor is filled (WPA handshake timeout otherwise).
+
+--- a/core.c	2026-12-27 11:01:09.427393018 +0100
++++ b/core.c	2026-12-27 11:01:09.437174587 +0100
+@@ -5479,6 +5479,23 @@
+ 	int ret;
+ 	bool ampdu_enable, sgi = false, short_preamble = false, bmc = false;
+ 
++	/*
++	 * The frame (26 byte QoS header) can start 2 bytes off a 4 byte boundary.  The descriptor pushed in front
++	 * of it is filled with 32 bit stores, and on the ALi C3503D a misaligned store damages the memory next to
++	 * it (the chip then drops the frame: WPA 4-way handshake timeout).  Move the frame down before anything is
++	 * written.
++	 */
++	if (IS_ENABLED(CONFIG_MIPS_ALI_C3503D) && ((unsigned long)skb->data & 3)) {
++		unsigned int shift = (unsigned long)skb->data & 3, len = skb->len;
++
++		if (skb_headroom(skb) < tx_desc_size + shift)
++			goto error;
++		memmove(skb->data - shift, skb->data, len);
++		skb_push(skb, shift);
++		skb_trim(skb, len);
++		hdr = (struct ieee80211_hdr *)skb->data;
++	}
++
+ 	if (skb_headroom(skb) < tx_desc_size) {
+ 		dev_warn(dev,
+ 			 "%s: Not enough headroom (%i) for tx descriptor\n",
+@@ -7964,7 +7981,7 @@
+ 	SET_IEEE80211_DEV(priv->hw, &interface->dev);
+ 	SET_IEEE80211_PERM_ADDR(hw, priv->mac_addr);
+ 
+-	hw->extra_tx_headroom = priv->fops->tx_desc_size;
++	hw->extra_tx_headroom = priv->fops->tx_desc_size + 4;	/* + 4: room to align the frame */
+ 	ieee80211_hw_set(hw, SIGNAL_DBM);
+ 
+ 	/*

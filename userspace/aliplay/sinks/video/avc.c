@@ -16,6 +16,7 @@
 #include "ali-vpo.h"
 #include "disp.h"
 #include "ring.h"
+#include "pages.h"
 #include "vmem.h"
 #include "avc_dpb.h"
 #include "hwdbg.h"
@@ -30,12 +31,48 @@ int avc_refill(size_t *at, size_t *pic_at, size_t *pic_end, int pending);
 
 static struct avc_dpb g_dpb;
 
+/*
+ * The next picture is parsed while the engine decodes (ALI_VE_IOCSUBMIT): the picture is submitted, then the one
+ * before it is waited for, so the engine goes on with the new one at once and the CPU has its whole time for the one
+ * after.  A submitted picture keeps its frame store and its bytes in the ring, and it is not shown before it is done:
+ * outputs of the DPB wait in out[].  1080p50 needs this: 18.5 ms in the engine and some 3 ms of CPU, 20 ms to do both.
+ */
+#define PIPE_OUT	20
+static struct {
+	int fd, n, nout, err, off;
+	uint32_t seq;
+	struct {
+		int slot;
+		size_t at;		/* the picture's first byte in the ring window */
+	} q[2];
+	struct avc_dpb_out out[PIPE_OUT];
+} g_pipe;
+
 /* application-level counters (printed at the end of a stream and on failure) */
 static struct {
 	unsigned long pictures, runs, records;
 	unsigned long engine_us, wall_us;
 	unsigned long es_bytes, slots;
+	unsigned long over, max_us;	/* pictures the engine took more than 20 ms for (1080p50), the longest */
 } g_app;
+
+/* the engine time of the pictures in steps of 1 ms: g_hist[n] counts n..n+1 ms, the last one all the longer ones */
+#define HIST_N	64
+static unsigned long g_hist[HIST_N];
+
+static void hist_add(unsigned long us)
+{
+	g_hist[us / 1000 < HIST_N - 1 ? us / 1000 : HIST_N - 1]++;
+}
+
+static void hist_print(void)
+{
+	printf("stats: engine ms:pictures");
+	for (unsigned int i = 0; i < HIST_N; i++)
+		if (g_hist[i])
+			printf(" %u:%lu", i, g_hist[i]);
+	printf("\n");
+}
 
 static void dump_app_stats(void)
 {
@@ -45,6 +82,8 @@ static void dump_app_stats(void)
 	printf("stats: pictures=%lu runs=%lu records=%lu engine=%lums wall=%lums es=%luB slots=%lu\n",
 	       g_app.pictures, g_app.runs, g_app.records, g_app.engine_us / 1000, g_app.wall_us / 1000,
 	       g_app.es_bytes, g_app.slots);
+	printf("stats: engine over 20 ms: %lu of %lu pictures, longest %lu us\n", g_app.over, g_app.pictures, g_app.max_us);
+	hist_print();
 	printf("stats: dpb alloc %lu/%lu ok/fail, free %lu, store %lu (direct %lu bump %lu fail %lu), "
 	       "bump %lu/%lu ok/fail, enqueue %lu (overflow %lu), slide %lu (unmark %lu), output %lu\n",
 	       ds.alloc_ok, ds.alloc_fail, ds.free_calls, ds.store_calls, ds.store_direct, ds.store_bump,
@@ -62,6 +101,20 @@ static void dump_app_stats(void)
 static int g_wait_idr;
 static int g_skip_pic;			/* the picture being parsed is skipped (decided on its first slice) */
 static int g_late_field = -1;		/* frame_num of a skipped late first field: its second field goes too */
+/*
+ * An engine that needs most of a picture's time (1080p50: 19 ms of 20) keeps no reserve: after a run of slow pictures
+ * all the following ones come late and the display drops them.  Then a single non-reference picture (nothing is
+ * predicted from it; the picture before it stays on screen) is skipped whenever the reserve gets low, so that the others
+ * are in time.  "Most of the time" is decided from the engine time and the pts of LEAN_WIN pictures, again for every
+ * window; pictures with time to spare are never skipped this way.
+ */
+#define LEAN_WIN	64
+static struct {
+	int tight, have;
+	unsigned int pics, decoded, skips;
+	unsigned long us;
+	uint64_t top, from;		/* the highest pts so far, and at the start of the window */
+} g_lean;
 static unsigned int g_late_skips;	/* non-reference pictures skipped because their time had passed */
 
 /* the header fields of the last slice that tell where a new picture begins (7.4.1.2.4) */
@@ -71,8 +124,10 @@ static struct {
 	int delta_poc_bottom, delta_poc[2];
 } g_prev;
 
-/* pts sync: a non-reference picture whose time has already passed is not decoded (the engine catches up) */
-static int picture_late(size_t at)
+/* pts sync: a non-reference picture whose time has already passed is not decoded (the engine catches up).  With a tight
+ * engine and a progressive picture: already when less than two picture times are left, as decoding it and the one in the
+ * engine take about that long */
+static int picture_late(size_t at, int progressive)
 {
 	uint64_t pts;
 	int64_t clk;
@@ -84,8 +139,47 @@ static int picture_late(size_t at)
 	{
 		int64_t ahead = (int64_t)(((pts - (uint64_t)clk) & 0x1FFFFFFFFULL) << 31) >> 31;
 
-		return ahead < -(int64_t)disp_frame_ticks;
+		if (ahead < -(int64_t)disp_frame_ticks) {
+			g_late_skips++;
+			return 1;
+		}
+		/* (a held clock stands still: nothing runs out, and the first pictures are not thrown away) */
+		if (progressive && g_lean.tight && !disp_clock_held && ahead < 2 * (int64_t)disp_frame_ticks) {
+			g_lean.skips++;
+			return 1;
+		}
+		return 0;
 	}
+}
+/* a progressive picture starts at at */
+static void lean_picture(size_t at)
+{
+	uint64_t pts, span;
+
+	if (!access("/tmp/avc-all", F_OK) || !es_ring || !disp_sync || !ring_pts(at, &pts))
+		return;
+	if (!g_lean.have || (((pts - g_lean.top) & 0x1FFFFFFFFULL) < 90000 && pts != g_lean.top))
+		g_lean.top = pts;
+	if (!g_lean.have) {
+		g_lean.have = 1;
+		g_lean.from = pts;
+	}
+	if (++g_lean.pics <= LEAN_WIN)
+		return;
+	span = (g_lean.top - g_lean.from) & 0x1FFFFFFFFULL;
+	/* the time of a picture in us: span / LEAN_WIN * 100 / 9; more than 9/10 of it is tight */
+	if (g_lean.decoded >= LEAN_WIN / 2 && span > LEAN_WIN * 1000 && span < LEAN_WIN * 2500) {
+		int tight = g_lean.us / g_lean.decoded > span * 10 / LEAN_WIN;
+
+		if (tight != g_lean.tight)
+			printf("avc: engine %lu us of %lu a picture: non-reference pictures %s\n", g_lean.us / g_lean.decoded,
+			       (unsigned long)(span * 100 / 9 / LEAN_WIN),
+			       tight ? "skipped when the reserve is low" : "all decoded again");
+		g_lean.tight = tight;
+	}
+	g_lean.pics = g_lean.decoded = 0;
+	g_lean.us = 0;
+	g_lean.from = g_lean.top;
 }
 static unsigned int g_pic_off;		/* VBV offset of the picture being decoded (ring mode; 0: copied to the VBV start) */
 static uint64_t g_pts[64];		/* pts of decoded picture n at [n % 64], for the display */
@@ -477,22 +571,38 @@ static void sps_sar(const struct sps *s, unsigned int *w, unsigned int *h)
 	}
 }
 
+/* the coded picture and the part of it to be shown.  7.4.2.1.1: the cropping counts in chroma samples, and in field
+   pairs of rows when the frame has fields */
+static void sps_crop(const struct sps *s, unsigned int *w, unsigned int *h, struct disp_crop *c)
+{
+	unsigned int cx = s->chroma ? 2 : 1, cy = (s->chroma ? 2 : 1) * (2 - s->frame_mbs_only);
+	uint64_t cw = (uint64_t)cx * ((uint64_t)s->vi.crop_l + s->vi.crop_r);
+	uint64_t ch = (uint64_t)cy * ((uint64_t)s->vi.crop_t + s->vi.crop_b);
+
+	*w = s->mbw * 16;
+	*h = s->mbh * 16 * (s->frame_mbs_only ? 1 : 2);
+	*c = (struct disp_crop){ 0, 0, (uint16_t)*w, (uint16_t)*h };
+	if (cw < *w) {			/* (a crop of all of it: not taken) */
+		c->x = (uint16_t)(cx * s->vi.crop_l);
+		c->w = (uint16_t)(*w - cw);
+	}
+	if (ch < *h) {
+		c->y = (uint16_t)(cy * s->vi.crop_t);
+		c->h = (uint16_t)(*h - ch);
+	}
+}
+
 /* what a taken SPS says about the picture, for the daemon's "event info video" (core/info.h) */
 static void avc_info(const struct sps *s)
 {
 	struct info_video v = { .codec = "h264", .cp = s->vi.cp, .tc = s->vi.tc, .mc = s->vi.mc, .range = s->vi.range,
 				.kbps_max = s->vi.kbps, .fps_src = "none" };
-	/* 7.4.2.1.1: the cropping counts in chroma samples, and in field pairs of rows when the frame has fields */
-	unsigned int cx = s->chroma ? 2 : 1, cy = (s->chroma ? 2 : 1) * (2 - s->frame_mbs_only);
-	uint64_t cw, ch;
+	struct disp_crop c;
 	char level[12], profile[12];
 
-	v.coded_w = s->mbw * 16;
-	v.coded_h = s->mbh * 16 * (s->frame_mbs_only ? 1 : 2);
-	cw = (uint64_t)cx * ((uint64_t)s->vi.crop_l + s->vi.crop_r);
-	ch = (uint64_t)cy * ((uint64_t)s->vi.crop_t + s->vi.crop_b);
-	v.w = cw < v.coded_w ? v.coded_w - (unsigned int)cw : v.coded_w;	/* (a crop of all of it: not taken) */
-	v.h = ch < v.coded_h ? v.coded_h - (unsigned int)ch : v.coded_h;
+	sps_crop(s, &v.coded_w, &v.coded_h, &c);
+	v.w = c.w;
+	v.h = c.h;
 	if (s->vi.aspect_idc >= 1 && s->vi.aspect_idc <= 16) {
 		v.sar_w = sar_tab[s->vi.aspect_idc][0];
 		v.sar_h = sar_tab[s->vi.aspect_idc][1];
@@ -522,6 +632,14 @@ static void avc_info(const struct sps *s)
 	else
 		snprintf(level, sizeof(level), "%u.%u", s->level / 10, s->level % 10);
 	v.level = level;
+	if (v.fps_num && v.fps_den) {	/* known before the first picture: the television may change over now */
+		FILE *o = fopen("/tmp/video.fps", "w");
+
+		if (o) {
+			fprintf(o, "%u\n", (unsigned)((uint64_t)v.fps_num * 100 / v.fps_den));
+			fclose(o);
+		}
+	}
 	info_video(&v);
 }
 
@@ -918,7 +1036,7 @@ void avc_close(void)
 		return;
 	for (unsigned int i = 0; i < 256; i++)
 		free(g_wk->ppss[i]);
-	free(g_wk);
+	pages_free(g_wk, sizeof(*g_wk));
 	g_wk = NULL;
 }
 
@@ -931,6 +1049,9 @@ int avc_open(void)
 	g_skip_pic = 0;
 	g_late_field = -1;
 	g_late_skips = 0;
+	memset(&g_lean, 0, sizeof(g_lean));
+	memset(&g_pipe, 0, sizeof(g_pipe));
+	g_pipe.off = !access("/tmp/avc-sync", F_OK);	/* (test) */
 	g_split_drops = 0;
 	g_oversize_drops = 0;
 	memset(&g_prev, 0, sizeof(g_prev));
@@ -938,8 +1059,9 @@ int avc_open(void)
 	g_pes_frames = 0;
 	g_vbv = VBV_MAX;
 	memset(&g_app, 0, sizeof(g_app));
+	memset(g_hist, 0, sizeof(g_hist));
 	memset(g_has_pts, 0, sizeof(g_has_pts));
-	g_wk = calloc(1, sizeof(*g_wk));
+	g_wk = pages_alloc(sizeof(*g_wk));
 	return g_wk ? 0 : -ENOMEM;
 }
 
@@ -1041,6 +1163,76 @@ static void vpo_show(const struct avc_dpb_out *o)
 	disp_show((unsigned int)o->slot, flags, 2, g_has_pts[o->user % 64], g_pts[o->user % 64]);
 }
 
+static unsigned int pipe_busy(void)	/* slots the engine still writes */
+{
+	unsigned int m = 0;
+
+	for (int i = 0; i < g_pipe.n; i++)
+		m |= 1u << g_pipe.q[i].slot;
+	return m;
+}
+
+static unsigned int pipe_held(void)	/* and those decoded or not that wait to be shown */
+{
+	unsigned int m = pipe_busy();
+
+	for (int i = 0; i < g_pipe.nout; i++)
+		m |= 1u << g_pipe.out[i].slot;
+	return m;
+}
+
+size_t avc_keep(size_t keep)	/* what the ring may give back (m2vplay.c) */
+{
+	return g_pipe.n && g_pipe.q[0].at < keep ? g_pipe.q[0].at : keep;
+}
+
+static void pipe_show(void)
+{
+	while (g_pipe.nout && !(pipe_busy() & 1u << g_pipe.out[0].slot)) {
+		vpo_show(&g_pipe.out[0]);
+		memmove(g_pipe.out, g_pipe.out + 1, (unsigned int)--g_pipe.nout * sizeof(g_pipe.out[0]));
+	}
+}
+
+static void pipe_reap(void)	/* wait for the oldest submitted picture */
+{
+	struct ali_ve_done d;
+	ssize_t r;
+	unsigned long us;
+
+	do
+		r = read(g_pipe.fd, &d, sizeof(d));
+	while (r < 0 && errno == EINTR);
+	if (r != (ssize_t)sizeof(d)) {
+		perror("avc: read of a decoded picture");
+		g_pipe.n = 0;		/* (nothing to wait for any more) */
+		g_pipe.err = 1;
+	} else {
+		us = (unsigned long)(d.decode_ns / 1000);
+		g_app.engine_us += us;
+		g_app.over += us > 20000;
+		hist_add(us);
+		if (us > g_app.max_us)
+			g_app.max_us = us;
+		g_lean.us += us;
+		g_lean.decoded++;
+		if (d.error) {
+			printf("avc: picture: engine error %u (mbs %u)\n", d.error, d.mbs);
+			g_pipe.err = 1;
+		}
+		g_pipe.q[0] = g_pipe.q[1];
+		g_pipe.n--;
+	}
+	pipe_show();
+}
+
+static void pipe_drain(void)
+{
+	while (g_pipe.n)
+		pipe_reap();
+	pipe_show();
+}
+
 static void drain_output(void)
 {
 	struct avc_dpb_out o;
@@ -1048,7 +1240,10 @@ static void drain_output(void)
 	while (avc_dpb_output(&g_dpb, &o)) {
 		if (!disp_sync)
 			printf("avc: output picture %lu slot %d poc %d\n", o.user, o.slot, o.poc);
-		vpo_show(&o);
+		if (g_pipe.nout == PIPE_OUT)
+			pipe_drain();
+		g_pipe.out[g_pipe.nout++] = o;
+		pipe_show();
 	}
 }
 
@@ -1057,6 +1252,7 @@ static void avc_dpb_restart(void)
 {
 	struct avc_dpb_sps sps = g_dpb.sps;	/* avc_dpb_init clears the DPB it is given */
 
+	pipe_drain();
 	avc_dpb_flush(&g_dpb);
 	drain_output();
 	avc_dpb_init(&g_dpb, &sps, g_nslots);
@@ -1085,9 +1281,13 @@ static int flush_picture(int fd, const uint8_t *pic, size_t piclen, struct srec 
 		/* a slot the display does not hold: the VPO hands them back as pictures leave the screen (this paces decoding) */
 		for (unsigned int wt = 0;; wt++) {
 			disp_reap(0);
-			g_dpb.held = disp_held;
+			g_dpb.held = disp_held | pipe_held();
 			if (avc_dpb_can_begin(&g_dpb))
 				break;
+			if (g_pipe.n || g_pipe.nout) {
+				pipe_drain();
+				continue;
+			}
 			if (wt == 30) {			/* ~3 s without a frame store: say why */
 				printf("avc: picture %u waits for a frame store: held %#x pend %d clock held %d\n", *frames,
 				       disp_held, g_dpb.pend, (int)disp_clock_held);
@@ -1213,11 +1413,34 @@ static int flush_picture(int fd, const uint8_t *pic, size_t piclen, struct srec 
 			   picture) */
 			uint32_t fl = ALI_VE_AVC_SLOT | *slot << ALI_VE_AVC_SLOT_SHIFT | (g_maf ? ALI_VE_AVC_MAF : 0);
 
+			/* a whole picture of one run, from the ring, without motion data: submitted and not waited for */
+			if (es_ring && disp_on && disp_sync && !g_maf && !g_pipe.off && !n0 && k == ns) {
+				struct ali_ve_submit sub = { .seq = g_pipe.seq++, .codec = ALI_VE_CODEC_H264,
+							     .recon = (uint8_t)*slot, .fwd = ALI_VE_SLOT_NONE,
+							     .bwd = ALI_VE_SLOT_NONE, .count = nw,
+							     .writes = (uint64_t)(uintptr_t)w };
+
+				if (!ioctl(fd, ALI_VE_IOCSUBMIT, &sub)) {
+					g_pipe.q[g_pipe.n].slot = (int)*slot;
+					g_pipe.q[g_pipe.n++].at = (size_t)(pic - es);
+					if (g_pipe.n == 2)
+						pipe_reap();
+					passes++;
+					g_app.runs++;
+					g_app.records += nw;
+					break;
+				}
+				perror("avc: ALI_VE_IOCSUBMIT");
+				g_pipe.off = 1;
+			}
+			pipe_drain();	/* (IOCAVC is refused while pictures are queued) */
 			r = ioctl(fd, ALI_VE_IOCAVC, &(struct ali_ve_avc){ .count = nw, .flags = fl,
 									    .writes = (uint64_t)(uintptr_t)w });
 			dt = us_now() - t1;
+			g_lean.us += dt;
 		}
-		passes++;
+		if (!passes++)
+			g_lean.decoded++;
 		if (r < 0 && es_ring) {
 			/* live input: a damaged picture (lost packets); the engine resets itself, the stream goes on */
 			printf("avc: picture %u: engine error (%s): restarting the DPB at the next IDR\n", *frames,
@@ -1256,11 +1479,23 @@ static int flush_picture(int fd, const uint8_t *pic, size_t piclen, struct srec 
 	}
 	t0 = us_now() - t0;
 	g_app.wall_us += t0;
+	g_app.over += total > 20000;
+	if (total)
+		hist_add(total);	/* (a submitted picture: counted when reaped) */
+	if (total > g_app.max_us)
+		g_app.max_us = total;
 	if (!disp_sync)
 		printf("avc: picture %u: %u slices, %u run(s), engine run %lu us (total %lu us), slot %u\n", *frames, ns, passes, total, t0, *slot);
 	{
 		int rc = avc_dpb_end(&g_dpb, &sr[0].sl.d);
 
+		if (g_pipe.err) {
+			printf("avc: picture %u: restarting the DPB at the next IDR\n", *frames);
+			avc_dpb_restart();
+			g_pipe.err = 0;
+			(*frames)++;
+			return 0;
+		}
 		if (rc && es_ring) {
 			printf("avc: picture %u: DPB end failed (%d): restarting the DPB at the next IDR\n", *frames, rc);
 			avc_dpb_restart();
@@ -1329,10 +1564,12 @@ static int av_setup(int fd, struct sps *s, struct ali_ve_pool *pool)
 		return 1;
 	}
 	if (disp_on) {
-		unsigned int sw, sh, w = s->mbw * 16, h = (2 - s->frame_mbs_only) * s->mbh * 16;
+		unsigned int sw, sh, w, h;
+		struct disp_crop c;
 
-		sps_sar(s, &sw, &sh);	/* display aspect = SAR x the coded size (the layer shows the coded picture) */
-		disp_open(w, h, ALI_VPO_CODEC_H264, sw * w, sh * h);
+		sps_sar(s, &sw, &sh);
+		sps_crop(s, &w, &h, &c);
+		disp_open(w, h, ALI_VPO_CODEC_H264, sw * c.w, sh * c.h, &c);	/* display aspect = SAR x the shown size */
 	}
 	/* The A54 firmware copies a table (A54_maincode.bin[0x7AB458 .. +0x191A0]) to the VE+0x58 region; measured
 	   2026-12-07: not needed - with that region zeroed CAVLC, CABAC, 8x8, MBAFF and 1080i decode bit-exact (it is the
@@ -1381,6 +1618,7 @@ int avc_play(int fd)
 	size_t len = es_len;		/* the window end, reloaded after every refill */
 
 	g_app.es_bytes = len;
+	g_pipe.fd = fd;
 	struct sps s = { 0 };
 	struct pps **ppss = g_wk->ppss;		/* every PPS seen, by id (allocated on demand) */
 	unsigned int ns = 0, slot = 0, frames = 0;
@@ -1416,9 +1654,11 @@ int avc_play(int fd)
 				if (es_seg_closed) {	/* the producer went back to the ring start: the picture ends here */
 					if (ns)
 						FLUSH();
+					pipe_drain();	/* the jump gives the whole old segment back */
 					if (ring_jump(&at))
 						break;
 				} else {
+					pipe_drain();	/* nothing to parse: what is decoded goes on screen */
 					ring_wait();
 				}
 				continue;
@@ -1485,6 +1725,7 @@ int avc_play(int fd)
 				/* another SPS in the stream (a new programme, a splice): what the old one set up goes, the frame
 				   stores and the DPB are set up again from the next slice, decoding starts at an IDR / I picture */
 				printf("avc: the SPS changed: frame stores and DPB set up again\n");
+				pipe_drain();
 				avc_dpb_flush(&g_dpb);
 				drain_output();
 				if (disp_on)
@@ -1534,13 +1775,14 @@ int avc_play(int fd)
 				else if (sl.type == 0)
 					g_wait_idr = 0;
 			}
+			if (s.frame_mbs_only)
+				lean_picture(at);
 			if (!g_skip_pic && !nal_ref) {
 				if (g_late_field >= 0 && sl.field_pic && sl.frame_num == (unsigned int)g_late_field) {
 					g_skip_pic = 1;		/* the second field of a skipped first one */
 					g_late_field = -1;
-				} else if (g_dpb.pend < 0 && picture_late(at)) {	/* never the second field of a decoded first */
+				} else if (g_dpb.pend < 0 && picture_late(at, s.frame_mbs_only)) {	/* never the second field of a decoded first */
 					g_skip_pic = 1;
-					g_late_skips++;
 					g_late_field = sl.field_pic ? (int)sl.frame_num : -1;
 				} else {
 					g_late_field = -1;
@@ -1601,6 +1843,7 @@ advance:
 	if (ns)
 		FLUSH();
 	if (ready) {
+		pipe_drain();
 		avc_dpb_flush(&g_dpb);
 		drain_output();
 		if (disp_on)
@@ -1609,6 +1852,8 @@ advance:
 	printf("avc: %u pictures decoded", frames);
 	if (g_late_skips)
 		printf(", %u late non-reference pictures skipped", g_late_skips);
+	if (g_lean.skips)
+		printf(", %u non-reference pictures skipped (low reserve)", g_lean.skips);
 	if (g_split_drops)
 		printf(", %u pictures of more than %u slices not decoded", g_split_drops, MAX_SLICES);
 	if (g_oversize_drops)

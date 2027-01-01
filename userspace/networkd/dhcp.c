@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/filter.h>
 #include "dhcp.h"
 
 #define BOOTP_LEN	236
@@ -111,6 +112,26 @@ static void restart(struct dhcp *d)
 	schedule(d);
 }
 
+/* The socket sits on every IP packet of the interface: without this, a download is copied to us packet by packet and
+ * wakes us for each.  Only unfragmented UDP to the client's port (68) passes; the data begins at the IP header. */
+static void only_replies(int fd)
+{
+	static struct sock_filter code[] = {
+		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 9),			/* protocol */
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 17, 0, 6),
+		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 6),			/* fragment offset */
+		BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x1FFF, 4, 0),
+		BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),			/* length of the IP header */
+		BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),			/* destination port */
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 68, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, 0xFFFF),
+		BPF_STMT(BPF_RET | BPF_K, 0),
+	};
+	static const struct sock_fprog prog = { sizeof(code) / sizeof(code[0]), code };
+
+	setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog));	/* without: works, only dearer */
+}
+
 int dhcp_start(struct dhcp *d, int ifindex, const uint8_t mac[6], const char *hostname)
 {
 	struct sockaddr_ll ll;
@@ -122,6 +143,7 @@ int dhcp_start(struct dhcp *d, int ifindex, const uint8_t mac[6], const char *ho
 	d->fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_IP));
 	if (d->fd < 0)
 		return -1;
+	only_replies(d->fd);
 	memset(&ll, 0, sizeof(ll));
 	ll.sll_family = AF_PACKET;
 	ll.sll_protocol = htons(ETH_P_IP);

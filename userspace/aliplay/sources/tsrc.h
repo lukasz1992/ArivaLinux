@@ -47,7 +47,9 @@ struct tsrc {
 	int fd;				/* the file (owned by the source) */
 	int64_t duration_ms;		/* -1: not known */
 	uint64_t origin;		/* the 90 kHz timestamp of media time 0; position = (pts - origin) / 90 ms */
-	const char *name;		/* "ts", "mp4", "ps", "mp3", "wav" (messages) */
+	const char *name;		/* "ts", "mp4", "fmp4", "ps", "mp3", "wav" (messages) */
+	int net;			/* 1: its bytes come through the network and may be late */
+	int noseek;			/* 1: nowhere but the start, even for a file */
 };
 
 /* The constructors: fd is a regular file at any position.  They return the source (fd is theirs from then on), or NULL:
@@ -58,6 +60,22 @@ struct tsrc *tsrc_ts_open(int fd);	/* tsrc_ts.c: TS with 188, 192 (M2TS) or 204 
 struct tsrc *tsrc_mp4_open(int fd);	/* mp4.c: MP4 / MOV */
 struct tsrc *tsrc_ps_open(int fd);	/* ps.c: MPEG-1 / MPEG-2 program stream (.mpg, VOB) */
 struct tsrc *tsrc_mp3_open(int fd);	/* mp3_src.c */
+/* stream.c: a pipe or socket with TS, MPEG audio or AAC (ADTS), read once.  fd is the source's when it is returned */
+struct tsrc *tsrc_stream_open(int fd);
+/* mp4.c: fragmented MP4 from one pipe (one track) or two (fd2 >= 0: the other track); pre: the bytes already read from
+   fd.  The descriptors are the source's when it is returned */
+/* a fragmented MP4 source can also give its access units without the TS around them (-1: this source cannot).  next:
+   1 and *u, 0 at the end; then read writes the unit (H.264 as Annex B with the parameter sets, or ADTS frames; at most
+   u->max bytes) and returns its length, -1 on an error.  Not to be mixed with ops->read once it has started */
+struct tsrc_es {
+	int video;
+	uint64_t pts;			/* 90 kHz */
+	size_t max;
+	int64_t ahead;			/* sound: how long before the next picture's decode time it is, 90 kHz (0: no picture) */
+};
+int tsrc_es_next(struct tsrc *s, struct tsrc_es *u);
+ssize_t tsrc_es_read(struct tsrc *s, uint8_t *out);
+struct tsrc *tsrc_fmp4_open(int fd, int fd2, const uint8_t *pre, size_t pre_len);
 struct tsrc *tsrc_wav_open(int fd);	/* wav.c */
 
 /* tries them all (the order matters: the cheap signatures first).  NULL: tsrc_err or "unknown format" */

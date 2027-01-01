@@ -27,7 +27,6 @@ struct m3031_state {
 	u32 symbol_rate;		/* kBaud */
 	u8 id, reg_b, init20[16];
 	u16 rc_freq;			/* 10 kHz units from 0x74/0x75 */
-	int freq_err;			/* real LO - requested, 1/256 MHz */
 	u8 rf_vrms;
 	bool standby;
 	bool awake;			/* initialised and not put to sleep since: init and sleep run once each */
@@ -170,7 +169,6 @@ static int m3031_init(struct dvb_frontend *fe)
 	m->rc_freq = table[0] | table[1] << 8;
 	m->standby = false;
 	m->rf_vrms = init30[0];
-	m->freq_err = 0;
 	if ((ret = decide_rf_vrms(m)) || (ret = fast_settle_rf_agc(m, 0)))
 		return ret;
 	/* no loop-through output on the A54: LT gain off, LT_EN = 0 */
@@ -200,7 +198,6 @@ int ali_m3031_tune(struct dvb_frontend *fe, u32 freq, u32 sym, int *freq_err)
 
 	if (freq < 625 || freq > 2550 || !sym)
 		return -EINVAL;
-	m->freq_err = 0;
 	if ((ret = m3031_wr1(m->client, 0x78, 0)) ||
 	    (ret = m3031_wr1(m->client, 0x5A, speed)))
 		return ret;
@@ -226,7 +223,7 @@ int ali_m3031_tune(struct dvb_frontend *fe, u32 freq, u32 sym, int *freq_err)
 	p_div = 2 << pll_p;			/* /2, /4 */
 	fvco = freq * p_div;
 
-	hp = (freq << 5) + (u32)((m->freq_err >> 2) + 1) / 2;
+	hp = freq << 5;
 	pll_m = (hp * div_freq) >> (pll_p ? 19 : 20);	/* 16.x * 15.x bits fits */
 	if (pll_p == 1)
 		pll_m = (pll_m + 2) & ~3U;
@@ -234,7 +231,6 @@ int ali_m3031_tune(struct dvb_frontend *fe, u32 freq, u32 sym, int *freq_err)
 		pll_m = (pll_m + 1) & ~1U;
 	real_fvco = ((pll_m * M3031_XTAL) << 8) / pll;
 	real_freq = real_fvco / p_div;
-	m->freq_err = (int)real_freq - (int)((freq << 8) + m->freq_err);
 
 	icp = 2 * (fvco - 2500) + 9000;
 	pll_cp = (icp - 3000 + 1500) / 3000;
@@ -284,7 +280,7 @@ int ali_m3031_tune(struct dvb_frontend *fe, u32 freq, u32 sym, int *freq_err)
 	m->frequency = freq * 1000;
 	m->symbol_rate = sym * 1000;
 	m->standby = false;
-	*freq_err = m->freq_err;
+	*freq_err = (int)real_freq - (int)(freq << 8);
 	return 0;
 }
 EXPORT_SYMBOL(ali_m3031_tune);

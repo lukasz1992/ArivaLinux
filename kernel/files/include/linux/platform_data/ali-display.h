@@ -33,6 +33,13 @@ int ali_display_register_notifier(struct notifier_block *nb);
 int ali_display_unregister_notifier(struct notifier_block *nb);
 
 /*
+ * Vertical blank of the output (the video unit's interrupt, ali-vpo.c): ali_display_vsync() is called once per field
+ * or progressive frame, ali_display_wait_vsync() sleeps until the next call (-ETIMEDOUT without one).
+ */
+void ali_display_vsync(void);
+int ali_display_wait_vsync(unsigned int timeout_ms);
+
+/*
  * Layer order, 0xB80061E8 bits 13..0: a 2-bit depth per layer (higher is on top), each of 0..3 exactly once.
  * The only writer is ali_display_set_layer_order() (validation, lock); its one sysfs entry is
  * /sys/devices/platform/ali-vpo/layer_order (the register is in the VPO's block).  The GMA driver sets the default.

@@ -1,0 +1,19 @@
+--- a/drivers/crypto/Makefile
++++ b/drivers/crypto/Makefile
+@@ -1,3 +1,4 @@
++obj-$(CONFIG_ALI_DSC) += ali-dsc.o
+ obj-$(CONFIG_CRYPTO_DEV_ATMEL_AES) += atmel-aes.o
+ obj-$(CONFIG_CRYPTO_DEV_ATMEL_SHA) += atmel-sha.o
+ obj-$(CONFIG_CRYPTO_DEV_ATMEL_TDES) += atmel-tdes.o
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -498,4 +498,9 @@
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called sun4i-ss.
+ 
++config ALI_DSC
++	bool "ALi C3503D DSC engine: CSA, AES, SHA"
++	depends on MIPS_ALI_C3503D
++	default y
++
+ endif # CRYPTO_HW

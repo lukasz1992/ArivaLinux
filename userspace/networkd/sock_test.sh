@@ -1,6 +1,6 @@
 #!/bin/bash
-# Host test of networkd's control socket (ctl.c, proto.h) and of the network client: networkd runs as an
-# ordinary user with a made-up settings file (3 saved networks, static address) and a forced interface that does
+# Host test of networkd's control socket (ctl.c, proto.h): networkd runs as an
+# ordinary user with a made-up settings file (3 saved networks, one of them WEP: skipped; static address) and a forced interface that does
 # not exist (-i nonexist0), so it never touches a real interface.  Cases: commands, status without an interface,
 # empty / too long / NUL / split / pipelined lines, 5 clients (4 max), a client that never reads, events, stdin mode,
 # no secrets in replies or the log.
@@ -17,7 +17,29 @@ fi
 SOCK=$W/networkd.sock
 cd "$H" && make -s CC="cc -DNETWORKD_TEST -DNETD_SOCK=\\\"$SOCK\\\"" BEARSSL="$W/bearssl-$BEARSSL_VER" all 2>&1 | tee "$W/build.log"
 [ -s "$W/build.log" ] && { echo "FAIL: build warnings"; exit 1; }
-mv networkd "$W/networkd-host"; mv network "$W/network-host"; cd "$W" || exit 2
+mv networkd "$W/networkd-host"; cd "$W" || exit 2
+cat > "$W/alisocket" <<'PY'
+#!/usr/bin/env python3
+import socket, sys
+args = sys.argv[2:]
+if args and ("\n" in "".join(args) or "\r" in "".join(args)):
+    print("alisocket: newline in argument", file=sys.stderr); sys.exit(2)
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(30)
+if not args or args == ["-"]:
+    lines = (l if l.endswith(b"\n") else l + b"\n" for l in sys.stdin.buffer)
+else:
+    lines = [(" ".join(args) + "\n").encode()]
+out = s.makefile("rb"); rc = 0
+for line in lines:
+    s.sendall(line)
+    for r in out:
+        sys.stdout.buffer.write(r); sys.stdout.buffer.flush()
+        if r.startswith(b"err"): rc = 1
+        if r.startswith((b"ok", b"err")) and not r.startswith(b"ok stream"):
+            break
+sys.exit(rc)
+PY
+chmod +x "$W/alisocket"
 PSK=TopSecretPass123
 python3 -I - "$PSK" <<'PY'
 import struct, sys
@@ -36,7 +58,7 @@ rm -f "$SOCK"
 ./networkd-host -f settings.bin -o 0 -i nonexist0 > daemon.log 2>&1 &
 D=$!
 for i in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
-N="timeout 25 ./network-host"
+N="timeout 25 ./alisocket $SOCK"
 fails=0
 check() {	# name, expected rc, grep pattern for the output ("" = none), command...
     local name=$1 want=$2 pat=$3 out rc; shift 3
@@ -50,9 +72,9 @@ check "socket mode 0600"           0 '^srw-------' ls -l "$SOCK"
 check "help"                       0 '^ok status' $N help
 check "status without interface"   0 '^\+ iface=none$' $N status
 check "  state down, static, ip"   0 '^\+ ip=none$' bash -c "$N status | grep -E '^\+ (state=down|mode=static|ip=none)$' | wc -l | grep -qx 3 && echo '+ ip=none'"
-check "list: 3 networks"           0 '^ok list 3$' $N list
-check "  quoted SSIDs"             0 'index=3 sec=OPEN_WEP usable=0 ssid="Old\\"WEP"' $N list
-check "scan without wlan0"         1 '^err scan: wlan0 not in use$' $N scan
+check "list: 2 networks, no WEP"   0 '^ok list 2$' $N list
+check "  quoted SSIDs"             0 'index=1 sec=wpa2-psk usable=1 ssid="Home Net"' $N list
+check "scan without wlan0"         1 '^err scan: Wi-Fi not in use$' $N scan
 check "connect without wlan0"      1 '^err connect' $N connect 1
 check "unknown command"            1 '^err unknown command: frobnicate' $N frobnicate
 check "argument to status"         1 '^err status: no arguments$' $N status now
@@ -66,7 +88,7 @@ check "iface wlan0 (absent)"       0 '^ok iface wlan0$' $N iface wlan0
 check "  still no interface"       0 '^\+ iface=none$' $N status
 check "disconnect -> state=off"    0 '^\+ state=off$' bash -c "$N disconnect >/dev/null && $N status"
 check "reconnect -> state=down"    0 '^\+ state=down$' bash -c "$N reconnect >/dev/null && $N status"
-check "stdin mode (pipe)"          0 '^ok list 3$' bash -c "printf 'help\nlist\n' | $N -"
+check "stdin mode (pipe)"          0 '^ok list 2$' bash -c "printf 'help\nlist\n' | $N -"
 check "stdin mode, no argument"    0 '^ok status' bash -c "echo help | $N"
 check "stdin: no final newline"    0 '^ok status' bash -c "printf help | $N -"
 check "stdin: err -> rc 1"         1 '^ok status' bash -c "printf 'nope\nhelp\n' | $N -"
@@ -84,7 +106,7 @@ while b"ok status" not in b: b+=s.recv(999)
 l=b.decode().splitlines(); print(sum(x.startswith("err") for x in l), l[0]); assert l[-1].startswith("ok status")'
 check "line of 255 bytes is accepted" 0 '^err unknown command: a{20}' raw 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"a"*255+b"\n"); s.settimeout(3); print(s.recv(999).decode(),end="")'
 check "NUL byte"                   0 '^err bad line' raw 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"ver\0sion\n"); s.settimeout(3); print(s.recv(999).decode(),end="")'
-check "split + pipelined + CRLF"   0 '^ok list 3' raw 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"he"); time.sleep(0.2); s.sendall(b"lp\r\nlist\n"); s.settimeout(3); b=b""
+check "split + pipelined + CRLF"   0 '^ok list 2' raw 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"he"); time.sleep(0.2); s.sendall(b"lp\r\nlist\n"); s.settimeout(3); b=b""
 while b"ok list" not in b: b+=s.recv(999)
 print(b.decode(),end="")'
 check "5 clients: the 5th refused, then a slot frees" 0 '^refused ok, after close: ok status' raw 'import socket,sys,time

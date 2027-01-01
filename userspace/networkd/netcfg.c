@@ -1,4 +1,5 @@
 /* netcfg.c - IPv4 interface configuration by ioctl (no busybox); rtnetlink only for link events */
+#include <stdlib.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <linux/netlink.h>
@@ -39,7 +40,25 @@ static void set_sin(struct sockaddr *sa, uint32_t a)
 	s->sin_addr.s_addr = a;
 }
 
-int nc_index(const char *ifn) { return (int)if_nametoindex(ifn); }
+/*
+ * 0: no such interface.  From sysfs, not if_nametoindex(): for a name that does not exist that ioctl makes the
+ * kernel run modprobe twice (request_module), and this is asked about eth0 and wlan0..9 all the time.
+ */
+int nc_index(const char *ifn)
+{
+	char path[64], buf[12];
+	int fd, n;
+
+	fmt_sn(path, sizeof(path), "/sys/class/net/%s/ifindex", ifn);
+	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+		return 0;
+	n = (int)read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = 0;
+	return atoi(buf);
+}
 
 int nc_up(const char *ifn)
 {

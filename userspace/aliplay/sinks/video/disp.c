@@ -35,6 +35,7 @@ int disp_set_clock(int64_t stc, int hold)
 }
 
 static unsigned int cfg_w, cfg_h, cfg_codec, cfg_dar;
+static struct disp_crop cfg_crop;
 static int blanked;		/* after disp_blank(): the next disp_open enables the layer again */
 static int clock_fresh;		/* after disp_restart(): the next disp_open starts the clock again */	/* what the layer was configured for */
 
@@ -58,14 +59,19 @@ static unsigned int dar_code(unsigned int num, unsigned int den)
 	return best;
 }
 
-int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsigned int dar_num, unsigned int dar_den)
+int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsigned int dar_num, unsigned int dar_den,
+	      const struct disp_crop *crop)
 {
 	unsigned int dar = dar_code(dar_num, dar_den);
+	struct disp_crop part = { 0, 0, 0, 0 };
 
 	struct ali_vpo_config c;
 	unsigned int on = 1;
 
-	if (vpo >= 0 && width == cfg_w && height == cfg_h && codec == cfg_codec && dar == cfg_dar)
+	if (crop && (crop->w != width || crop->h != height))
+		part = *crop;
+	if (vpo >= 0 && width == cfg_w && height == cfg_h && codec == cfg_codec && dar == cfg_dar &&
+	    !memcmp(&part, &cfg_crop, sizeof(part)))
 		return 0;
 	if (vpo < 0)
 		vpo = open("/dev/alivpo", O_RDWR | O_NONBLOCK);
@@ -80,12 +86,17 @@ int disp_open(unsigned int width, unsigned int height, unsigned int codec, unsig
 	cfg_h = height;
 	cfg_codec = codec;
 	cfg_dar = dar;
+	cfg_crop = part;
 	memset(&c, 0, sizeof(c));
 	c.width = (uint16_t)width;
 	c.height = (uint16_t)height;
+	c.crop_x = part.x;
+	c.crop_y = part.y;
+	c.crop_w = part.w;
+	c.crop_h = part.h;
 	c.codec = (uint8_t)codec;
 	c.dar = (uint8_t)dar;		/* what the layer's sysfs aspect (letterbox, panscan) fits into the window */
-	/* deinterlacer (sysfs deint, auto: MAF, BOB for H.264 wider than SD), window, alpha, layer order, crop,
+	/* deinterlacer (sysfs deint, auto: MAF, BOB for H.264 wider than SD), window, alpha, layer order,
 	 * background, aspect, lip-sync delay: the layer's sysfs attributes */
 	if (ioctl(vpo, ALI_VPO_IOCCONFIG, &c) < 0 || (on && ioctl(vpo, ALI_VPO_IOCENABLE, &on) < 0)) {
 		perror("VPO CONFIG/ENABLE");
@@ -165,6 +176,65 @@ static uint64_t mono_ns(void)
 	return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
 }
 
+/* how far ahead of its time each picture reaches the VPO, in steps of 1 ms from -LEAD_LATE (the first one counts all
+ * the later ones, the last one all the earlier ones), and how many pictures waited in the queue then */
+#define LEAD_LATE	64
+#define LEAD_N		320
+#define QUEUED_N	16
+static unsigned int lead_hist[LEAD_N], queued_hist[QUEUED_N];
+
+static void lead_add(uint64_t pts)
+{
+	struct ali_vpo_status s;
+	uint64_t now, clk;
+	int64_t ms;
+
+	if (ioctl(vpo, ALI_VPO_IOCSTATUS, &s) < 0 || s.stc < 0)
+		return;
+	now = mono_ns();
+	clk = (uint64_t)s.stc;
+	if (!disp_clock_held && now > s.vsync_ns && now - s.vsync_ns < 100000000ULL)
+		clk += (now - s.vsync_ns) * 9 / 100000;
+	ms = ((int64_t)((pts - clk) << 31) >> 31) / 90 + LEAD_LATE;
+	lead_hist[ms < 0 ? 0 : ms >= LEAD_N ? LEAD_N - 1 : ms]++;
+	queued_hist[s.queued < QUEUED_N ? s.queued : QUEUED_N - 1]++;
+}
+
+static void hist_line(const char *name, const unsigned int *h, int n, int first)
+{
+	int k = 0;
+
+	for (int i = 0; i < n; i++) {
+		if (!h[i])
+			continue;
+		if (!k)
+			printf("stats: %s:", name);
+		printf(" %d:%u", i + first, h[i]);
+		if (++k == 10) {	/* (short lines: the log cuts long ones) */
+			printf("\n");
+			k = 0;
+		}
+	}
+	if (k)
+		printf("\n");
+}
+
+/* the application matches the HDMI rate to the picture: told after the first few, from their time stamps, so that the
+ * television changes over as the programme begins and not seconds into it */
+static void rate_tell(void)
+{
+	uint64_t dpts = (rate_pts1 - rate_pts0) & 0x1FFFFFFFFULL;
+	FILE *f;
+
+	if (rate_n < 3 || !dpts || dpts > (uint64_t)(rate_n - 1) * 9000)	/* below 10 fps: a gap, not a rate */
+		return;
+	f = fopen("/tmp/video.fps", "w");
+	if (f) {
+		fprintf(f, "%u\n", (unsigned)((uint64_t)(rate_n - 1) * 9000000ULL / dpts));
+		fclose(f);
+	}
+}
+
 static void rate_check(int final)
 {
 	struct ali_vpo_status s;
@@ -222,6 +292,7 @@ void disp_show(unsigned int slot, unsigned int flags, unsigned int fields, int h
 		}
 		rate_pts1 = pts;
 		rate_n++;
+		lead_add(pts);
 		if (disp_trace < 0)
 			disp_trace = getenv("M2V_DISP_TRACE") != NULL;
 		if (disp_trace && rate_n <= 120) {	/* per picture: how late it reaches the VPO (negative = after its time) */
@@ -236,9 +307,11 @@ void disp_show(unsigned int slot, unsigned int flags, unsigned int fields, int h
 				       fields);
 			trace_prev = now;
 		}
+		if (rate_n == 3 && access("/tmp/video.fps", F_OK))	/* the headers did not say */
+			rate_tell();
 		if (rate_n == 96)
 			rate_check(0);
-		if (rate_n % 25 == 0) {		/* where the pictures get lost: one line when the VPO dropped some meanwhile */
+		if (disp_trace && rate_n % 25 == 0) {		/* where the pictures get lost: one line when the VPO dropped some meanwhile */
 			struct ali_vpo_status st;
 
 			if (ioctl(vpo, ALI_VPO_IOCSTATUS, &st) == 0 && st.dropped != trace_drop) {
@@ -309,6 +382,8 @@ void disp_print_status(void)
 	printf("stats: vpo vsyncs %u queued %u shown %d shown_pts %llu dropped %u repeated %u (this run: %u / %u of %u pictures) stc %lld\n",
 	       s.vsyncs, s.queued, s.shown, (unsigned long long)s.shown_pts, s.dropped, s.repeated, s.dropped - rate_drop0,
 	       s.repeated - rate_rep0, rate_n, (long long)s.stc);
+	hist_line("lead ms:pictures", lead_hist, LEAD_N, -LEAD_LATE);
+	hist_line("queued:pictures", queued_hist, QUEUED_N, 0);
 }
 
 static void disp_forget(void)
@@ -320,6 +395,8 @@ static void disp_forget(void)
 	have_last = have_first = 0;
 	last_pts = 0;
 	rate_n = rate_vs0 = rate_drop0 = rate_rep0 = 0;
+	memset(lead_hist, 0, sizeof(lead_hist));
+	memset(queued_hist, 0, sizeof(queued_hist));
 	rate_pts0 = rate_pts1 = rate_ns0 = 0;
 	rate_warned = 0;
 	trace_drop = 0;
